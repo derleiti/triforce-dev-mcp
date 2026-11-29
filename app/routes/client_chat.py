@@ -257,10 +257,33 @@ def guest_free_model_ids(models) -> List[str]:
     ]
 
 
+# Officially documented text-generation Free Tier models (2026-11-29).
+# https://ai.google.dev/gemini-api/docs/pricing
+# A free price column is not proof that our key's project uses the Free Tier.
+# Operators must explicitly attest that every configured Gemini credential
+# used by the adapter has no billable overage before granting these IDs.
+GEMINI_DOCUMENTED_FREE_TEXT_IDS = frozenset({
+    "gemini/gemini-3.8-flash",
+    "gemini/gemini-3.6-flash",
+    "gemini/gemini-3.5-flash-lite",
+    "gemini/gemini-3.1-flash-lite",
+    "gemini/gemini-2.5-flash-lite",
+})
+
+def is_confirmed_free_gemini(model: str) -> bool:
+    if os.getenv("TRIFORCE_GEMINI_FREE_CONFIRMED", "").lower() not in {"1", "true", "yes"}:
+        return False
+    ids = {value.strip() for value in os.getenv("TRIFORCE_GEMINI_FREE_MODEL_IDS", "").split(",") if value.strip()}
+    return (model in GEMINI_DOCUMENTED_FREE_TEXT_IDS and model in ids
+            and any(os.getenv(k) for k in ("GEMINI_API_KEY", "GOOGLE_AI_STUDIO_KEY", "GOOGLE_API_KEY")))
+
+
 def is_registered_free_model(model: str) -> bool:
     """Registered users may use verified self-hosted models and free providers."""
     if model.startswith("ollama/"):
         return model in FREE_MODELS_OLLAMA or model in LOCAL_OLLAMA_MODELS
+    if model.startswith("gemini/"):
+        return is_confirmed_free_gemini(model)
     if model == OPENROUTER_FREE_ROUTER:
         return bool(os.getenv("OPENROUTER_API_KEY"))
     if model.startswith("openrouter/") and model.endswith(":free"):
@@ -424,8 +447,9 @@ async def call_ollama(
     is_fallback: bool = False,
     tools: Optional[List[dict[str, Any]]] = None,
     tool_choice: Any = "auto",
+    allow_model_fallback: bool = True,
 ) -> dict:
-    """Call Ollama with node failover before model fallback."""
+    """Call Ollama with node failover; model fallback is opt-out for legacy callers."""
 
     from app.services.ollama_node_router import ollama_candidates
 
@@ -477,8 +501,10 @@ async def call_ollama(
                         "Ollama node %s returned HTTP %s for %s",
                         endpoint.node_id, response.status_code, model_name,
                     )
-                    # Try the next node for transport/server/model-availability
-                    # failures before changing the requested model.
+                    # Do not retry an exhausted free-tier request on another
+                    # account/node. Legacy premium/internal behavior is retained.
+                    if not allow_model_fallback and last_status in (402, 429):
+                        break
                     continue
 
                 result = response.json()
@@ -508,6 +534,7 @@ async def call_ollama(
                         },
                     )
 
+                availability_service.mark_success(f"ollama/{model_name}")
                 return {
                     "choices": [{
                         "message": {
@@ -537,6 +564,13 @@ async def call_ollama(
                 logger.warning("Ollama node %s unreachable for %s", endpoint.node_id, model_name)
                 continue
 
+    if last_status in (401, 402, 403, 404, 429):
+        # Record the terminal upstream failure, not a successful fallback.
+        error_kind = ("quota exhausted" if last_status == 429 and
+                      any(word in last_error.lower() for word in ("quota", "exhausted"))
+                      else "upstream rejected request")
+        availability_service.mark_error(f"ollama/{model_name}", last_status, error_kind)
+
     # A pinned self-hosted model must not silently switch to an unrelated
     # Ollama Cloud model (or a different user's GPU node) when it is offline.
     from app.services.ollama_node_router import LOCAL_OLLAMA_PLACEMENT
@@ -551,7 +585,8 @@ async def call_ollama(
     # Existing Cloud-only fallback policy remains unchanged.
     fallback_name = normalize_ollama_model(LOCAL_FALLBACK_MODEL)
     if (
-        not is_fallback
+        allow_model_fallback
+        and not is_fallback
         and model_name != fallback_name
         and not _messages_have_images(messages)
     ):
@@ -669,8 +704,6 @@ async def call_registered_model(
         # broken model disappears from subsequent /client/models responses.
         availability_service.mark_error(model, exc.status_code, str(exc.detail))
         raise
-    else:
-        availability_service.mark_success(model)
 
     content = result.get("content", "")
     tool_calls = result.get("tool_calls") or []
@@ -687,6 +720,7 @@ async def call_registered_model(
         }
         logger.warning("Provider returned empty assistant response: %s", detail)
         raise HTTPException(status_code=502, detail=detail)
+    availability_service.mark_success(model)
     prompt_tokens = sum(len(str(item.get("content", "")).split()) for item in messages)
     completion_tokens = len(content.split())
     return {
@@ -873,8 +907,7 @@ async def client_chat(
     # === GUEST: Ollama + NVIDIA NIM, no MCP tools ===
     if tier == UserTier.GUEST:
         if not is_guest_free_model(model):
-            logger.warning("Guest requested unavailable model %s; using local fallback", model)
-            model = LOCAL_FALLBACK_MODEL
+            raise HTTPException(403, {"error": "free_model_not_entitled", "model": model})
         limit_check = tier_service.check_token_limit(user_id, model)
         if not limit_check["allowed"]:
             raise HTTPException(429, f"Token-Limit erreicht ({limit_check['limit']}/Tag)")
@@ -883,6 +916,7 @@ async def client_chat(
                 model = f"ollama/{model}"
             result = await call_ollama(
                 model=model,
+                allow_model_fallback=False,
                 messages=messages,
                 temperature=request.temperature,
                 max_tokens=request.max_tokens,
@@ -902,8 +936,7 @@ async def client_chat(
     # === REGISTERED: Ollama Cloud/local + configured free-quota providers ===
     elif tier == UserTier.REGISTERED:
         if not is_registered_free_model(model):
-            logger.warning("Registered user requested non-free model %s; using local fallback", model)
-            model = LOCAL_FALLBACK_MODEL
+            raise HTTPException(403, {"error": "free_model_not_entitled", "model": model})
         limit_check = tier_service.check_token_limit(user_id, model)
         if not limit_check["allowed"]:
             raise HTTPException(429, f"Token-Limit erreicht ({limit_check['limit']}/Tag)")
@@ -912,6 +945,7 @@ async def client_chat(
                 model = f"ollama/{model}"
             result = await call_ollama(
                 model=model,
+                allow_model_fallback=False,
                 messages=messages,
                 temperature=request.temperature,
                 max_tokens=request.max_tokens,
@@ -1033,6 +1067,8 @@ async def _stream_ollama_text(
                             "Ollama stream node %s returned HTTP %s for %s",
                             endpoint.node_id, response.status_code, model_name,
                         )
+                        if last_status in (402, 429):
+                            break
                         continue
                     async for line in response.aiter_lines():
                         if not line.strip():
@@ -1099,9 +1135,9 @@ async def client_chat_stream(
 
     model = request.model or get_default_model(tier)
     if tier == UserTier.GUEST and not is_guest_free_model(model):
-        model = LOCAL_FALLBACK_MODEL
+        raise HTTPException(403, {"error": "free_model_not_entitled", "model": model})
     elif tier == UserTier.REGISTERED and not is_registered_free_model(model):
-        model = LOCAL_FALLBACK_MODEL
+        raise HTTPException(403, {"error": "free_model_not_entitled", "model": model})
 
     is_ollama = model.startswith("ollama/") or tier_service.is_ollama_model(model)
     if is_ollama and not model.startswith("ollama/"):
@@ -1150,8 +1186,7 @@ async def client_chat_stream(
             unlimited = tier == UserTier.ENTERPRISE or (tier == UserTier.PRO and is_ollama)
             if user_id != "anonymous" and not unlimited:
                 tier_service.track_tokens(user_id, approx_tokens, model)
-            if model_info is not None:
-                availability_service.mark_success(model)
+            availability_service.mark_success(model)
             yield json.dumps({
                 "type": "done", "model": model, "backend": backend,
                 "latency_ms": int((time.monotonic() - started) * 1000),
@@ -1159,8 +1194,7 @@ async def client_chat_stream(
                 "tokens_unlimited": unlimited,
             }, ensure_ascii=False) + "\n"
         except HTTPException as exc:
-            if model_info is not None:
-                availability_service.mark_error(model, exc.status_code, str(exc.detail))
+            availability_service.mark_error(model, exc.status_code, str(exc.detail))
             yield json.dumps({
                 "type": "error", "status": exc.status_code, "detail": exc.detail,
             }, ensure_ascii=False, default=str) + "\n"
@@ -1224,17 +1258,26 @@ async def get_client_models(
 
     all_models = await registry.list_models()
     by_id = {entry.id: entry for entry in all_models}
+    # The static Ollama catalog must not reinsert a dynamically excluded
+    # model after an upstream quota/auth/availability failure.
+    models = availability_service.filter_available(models)
+    runtime_status = availability_service.get_all_status()
     model_details = []
     for model_id in models:
         entry = by_id.get(model_id)
         if entry is not None:
             detail = entry.to_dict()
+            current = runtime_status.get(model_id, {})
+            if current.get("status") == "available" and current.get("available") is True:
+                detail["availability"] = "ok"
+                detail["availability_source"] = "runtime"
             # Free Endpoint is a NVIDIA Build listing label, not AILinux guest
             # authorization. Clients must not promote it to an entitlement.
             detail["eligible_for_tier"] = True
-            detail["free_badge"] = bool(
+            detail["free_badge"] = entry.free_status != "paid" and bool(
                 entry.free_status == "catalog_free"
                 or (entry.provider == "nvidia" and is_public_free_nvidia_model(entry.id))
+                or (entry.provider == "gemini" and is_confirmed_free_gemini(entry.id))
             )
             model_details.append(detail)
         else:

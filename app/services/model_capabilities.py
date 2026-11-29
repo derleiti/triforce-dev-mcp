@@ -627,7 +627,12 @@ async def refresh_capabilities(
 
         store.put(record)
 
-        # Stage 2: probe candidates
+        # Stage 2: probe candidates. Pinned local Ollama was handled above.
+        # All other Ollama IDs can route to hosted/cloud models; "free" mode
+        # must not automatically generate on those IDs. Catalog GETs remain.
+        if mode == MODE_FREE and provider == "ollama":
+            stats["skipped_probe"] += 1
+            continue
         if provider in PROBE_ENDPOINTS and provider_is_probeable(provider, mode):
             if force or store.needs_probe(mid):
                 to_probe.append((mid, provider))

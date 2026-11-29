@@ -147,10 +147,11 @@ class ModelAvailabilityService:
                 status = None
             else:
                 return False
-        if model_id in KNOWN_WORKING:
-            return True
+        # Actual failures take precedence over historical known-working IDs.
         if status:
             return status.is_available()
+        if model_id in KNOWN_WORKING:
+            return True
         return True  # Unknown = assume available
     
     def mark_error(self, model_id: str, error_code: int, error_msg: str = ""):
