@@ -1,4 +1,5 @@
 """Regression tests for the staged, cost-safe catalog corrections."""
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -12,6 +13,7 @@ from app.services.model_registry import ModelInfo
 
 def test_gemini_requires_explicit_project_confirmation(monkeypatch):
     monkeypatch.setenv("GOOGLE_AI_STUDIO_KEY", "synthetic")
+    monkeypatch.setattr(c.registry, "_cache", [ModelInfo(id="gemini/"+i, provider="gemini", capabilities=["chat"]) for i in ("gemini-3.8-flash", "gemini-4-argon", "gemini-3.1-flash-lite")])
     monkeypatch.delenv("TRIFORCE_GEMINI_FREE_CONFIRMED", raising=False)
     monkeypatch.setenv("TRIFORCE_GEMINI_FREE_MODEL_IDS",
                        "gemini/gemini-3.8-flash,gemini/gemini-4-argon")
@@ -30,7 +32,9 @@ async def test_free_catalog_does_not_reinsert_failed_ollama(monkeypatch):
     rows = [ModelInfo(id=m,provider="ollama",capabilities=["chat"],availability="ok") for m in (bad,good)]
     monkeypatch.setattr(c.registry,"list_models",AsyncMock(return_value=rows))
     monkeypatch.setattr(c,"get_user_and_tier_from_headers",lambda *a:("anonymous",c.UserTier.GUEST))
-    monkeypatch.setattr(c.availability_service,"filter_available",lambda ids:[i for i in ids if i!=bad])
+    monkeypatch.setenv("TRIFORCE_OLLAMA_FREE_CONFIRMED", "1")
+    monkeypatch.setenv("TRIFORCE_OLLAMA_FREE_MODEL_IDS", f"{bad},{good}")
+    monkeypatch.setattr(c.availability_service,"is_available",lambda model: model != bad)
     result = await c.get_client_models()
     assert bad not in result.models
     assert good in result.models
@@ -40,6 +44,7 @@ async def test_free_catalog_does_not_reinsert_failed_ollama(monkeypatch):
 @pytest.mark.asyncio
 async def test_explicit_denied_free_model_does_not_dispatch(monkeypatch):
     monkeypatch.setattr(c,"get_user_and_tier_from_headers",lambda *a:("anonymous",c.UserTier.GUEST))
+    monkeypatch.setattr(c.registry,"list_models",AsyncMock(return_value=[]))
     dispatch=AsyncMock(side_effect=AssertionError("Unexpected inference"))
     monkeypatch.setattr(c,"call_ollama",dispatch)
     monkeypatch.setattr(c,"call_registered_model",dispatch)
@@ -92,7 +97,7 @@ async def test_free_capability_refresh_never_probes_ollama_cloud(monkeypatch,tmp
 async def test_runtime_success_visible_to_clients(monkeypatch):
     name = "openrouter/vendor/test:free"
     row = ModelInfo(id=name, provider="openrouter", capabilities=["chat", "tools"],
-                    availability="unknown", free_status="catalog_free")
+                    availability="unknown", free_status="catalog_free", pricing={"prompt":"0","completion":"0"}, pricing_checked_at=time.time())
     monkeypatch.setenv("OPENROUTER_API_KEY", "synthetic")
     monkeypatch.setattr(c.registry, "list_models", AsyncMock(return_value=[row]))
     monkeypatch.setattr(c, "get_user_and_tier_from_headers", lambda *a: ("demo",c.UserTier.REGISTERED))
@@ -107,6 +112,9 @@ async def test_runtime_success_visible_to_clients(monkeypatch):
 @pytest.mark.asyncio
 async def test_ollama_stream_failure_recorded(monkeypatch):
     name="ollama/glm-5.3-flash:cloud"
+    monkeypatch.setenv("TRIFORCE_OLLAMA_FREE_CONFIRMED", "1")
+    monkeypatch.setenv("TRIFORCE_OLLAMA_FREE_MODEL_IDS", name)
+    monkeypatch.setattr(c.registry,"list_models",AsyncMock(return_value=[ModelInfo(id=name,provider="ollama",capabilities=["chat"])]))
     monkeypatch.setattr(c, "get_user_and_tier_from_headers", lambda *a: ("anonymous",c.UserTier.GUEST))
     async def failed(*a, **kw):
         raise HTTPException(402,"payment required")

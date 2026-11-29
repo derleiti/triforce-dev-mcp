@@ -185,6 +185,9 @@ class ModelAvailabilityService:
         elif error_code in (401, 403):
             status.status = AvailabilityStatus.API_ERROR
             status.retry_after = datetime.now() + timedelta(hours=1)
+        elif error_code in (408, 500, 502, 503, 504, 524):
+            status.status = AvailabilityStatus.API_ERROR
+            status.retry_after = datetime.now() + timedelta(seconds=30)
     
     def mark_quota_exhausted(
         self,

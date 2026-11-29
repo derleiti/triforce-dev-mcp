@@ -24,7 +24,6 @@ from ..services.user_tiers import (
 from ..services.model_registry import OPENROUTER_FREE_ROUTER, registry
 from ..services.provider_chat import chat_completion, normalize_tools, stream_completion
 from ..services.model_availability import availability_service
-from ..services.nvidia_public_access import is_public_free_nvidia_model
 from ..mcp.agent_instructions import merge_system_policy
 
 logger = logging.getLogger("ailinux.client_chat")
@@ -123,7 +122,7 @@ class ChatRequest(BaseModel):
     model: Optional[str] = None
     system_prompt: Optional[str] = None
     temperature: Optional[float] = 0.7
-    max_tokens: Optional[int] = 4096
+    max_tokens: Optional[int] = Field(default=4096, ge=1)
     tools: Optional[List[dict[str, Any]]] = None
     tool_choice: Any = "auto"
 
@@ -201,106 +200,60 @@ def chat_capable_model_ids(models) -> List[str]:
     ]
 
 
-GUEST_FREE_PROVIDER_KEYS = {
-    "mistral": "MISTRAL_API_KEY",
-    "nvidia": "NVIDIA_API_KEY",
-}
+from ..services.free_model_policy import (
+    FREE_TIERS, cached_model_allowed, evaluate, free_model_ids,
+)
 
-NVIDIA_AICODER_FREE_MODELS = {
-    "nvidia/poolside/laguna-xs-2.1",
-    "nvidia/z-ai/glm-5.2",
-    "nvidia/minimaxai/minimax-m3",
-    "nvidia/openai/gpt-oss-120b",
-    "nvidia/openai/gpt-oss-20b",
-    "nvidia/nvidia/nemotron-3-super-120b-a12b",
-    "nvidia/nvidia/nemotron-3-ultra-550b-a55b",
-    "nvidia/nvidia/nemotron-3-nano-30b-a3b",
-    "nvidia/nvidia/nemotron-nano-3-30b-a3b",
-    "nvidia/nvidia/nvidia-nemotron-nano-9b-v2",
-    "nvidia/ibm/granite-34b-code-instruct",
-    "nvidia/ibm/granite-8b-code-instruct",
-    "nvidia/google/codegemma-7b",
-    "nvidia/google/codegemma-1.1-7b",
-    "nvidia/deepseek-ai/deepseek-coder-6.7b-instruct",
-    "nvidia/bigcode/starcoder2-15b",
-    "nvidia/meta/codellama-70b",
-}
-
-REGISTERED_FREE_PROVIDER_KEYS = {
-    "mistral": "MISTRAL_API_KEY",
-    "groq": "GROQ_API_KEY",
-    "cerebras": "CEREBRAS_API_KEY",
-    "nvidia": "NVIDIA_API_KEY",
-    "cloudflare": "CLOUDFLARE_AI_WORKERS_API",
-    "huggingface": "HUGGINGFACE_API_KEY",
-}
 
 def is_guest_free_model(model: str) -> bool:
-    """Guest policy: curated Ollama plus configured Mistral/NVIDIA chat models."""
-    if model.startswith("ollama/"):
-        return model in FREE_MODELS_OLLAMA
-    provider = model.split("/", 1)[0]
-    env_name = GUEST_FREE_PROVIDER_KEYS.get(provider)
-    if not env_name or not os.getenv(env_name):
-        return False
-    if provider == "mistral":
-        return True
-    if provider == "nvidia":
-        return is_public_free_nvidia_model(model)
-    return False
+    return cached_model_allowed(model, UserTier.GUEST)
+
 
 def guest_free_model_ids(models) -> List[str]:
-    return [
-        model.id for model in models
-        if "chat" in (getattr(model, "capabilities", None) or set())
-        and is_guest_free_model(model.id)
-    ]
+    return free_model_ids(models, UserTier.GUEST)
 
-
-# Officially documented text-generation Free Tier models (2026-11-29).
-# https://ai.google.dev/gemini-api/docs/pricing
-# A free price column is not proof that our key's project uses the Free Tier.
-# Operators must explicitly attest that every configured Gemini credential
-# used by the adapter has no billable overage before granting these IDs.
-GEMINI_DOCUMENTED_FREE_TEXT_IDS = frozenset({
-    "gemini/gemini-3.8-flash",
-    "gemini/gemini-3.6-flash",
-    "gemini/gemini-3.5-flash-lite",
-    "gemini/gemini-3.1-flash-lite",
-    "gemini/gemini-2.5-flash-lite",
-})
 
 def is_confirmed_free_gemini(model: str) -> bool:
-    if os.getenv("TRIFORCE_GEMINI_FREE_CONFIRMED", "").lower() not in {"1", "true", "yes"}:
-        return False
-    ids = {value.strip() for value in os.getenv("TRIFORCE_GEMINI_FREE_MODEL_IDS", "").split(",") if value.strip()}
-    return (model in GEMINI_DOCUMENTED_FREE_TEXT_IDS and model in ids
-            and any(os.getenv(k) for k in ("GEMINI_API_KEY", "GOOGLE_AI_STUDIO_KEY", "GOOGLE_API_KEY")))
+    return model.startswith("gemini/") and cached_model_allowed(model, UserTier.REGISTERED)
 
 
 def is_registered_free_model(model: str) -> bool:
-    """Registered users may use verified self-hosted models and free providers."""
-    if model.startswith("ollama/"):
-        return model in FREE_MODELS_OLLAMA or model in LOCAL_OLLAMA_MODELS
-    if model.startswith("gemini/"):
-        return is_confirmed_free_gemini(model)
-    if model == OPENROUTER_FREE_ROUTER:
-        return bool(os.getenv("OPENROUTER_API_KEY"))
-    if model.startswith("openrouter/") and model.endswith(":free"):
-        return bool(os.getenv("OPENROUTER_API_KEY"))
-    provider = model.split("/", 1)[0]
-    if provider == "nvidia":
-        return is_public_free_nvidia_model(model)
-    env_name = REGISTERED_FREE_PROVIDER_KEYS.get(provider)
-    return bool(env_name and (os.getenv(env_name) or (env_name == "HUGGINGFACE_API_KEY" and os.getenv("HF_TOKEN"))))
+    return cached_model_allowed(model, UserTier.REGISTERED)
 
 
 def registered_free_model_ids(models) -> List[str]:
-    return [
-        model.id for model in models
-        if "chat" in (getattr(model, "capabilities", None) or set())
-        and is_registered_free_model(model.id)
-    ]
+    return free_model_ids(models, UserTier.REGISTERED)
+
+
+async def _free_request_model(requested: str | None, tier: UserTier) -> str:
+    """Re-evaluate the exact model against current pricing and runtime status.
+
+    A caller who explicitly chose a model never receives an implicit substitute.
+    Only an omitted model may select an entitled default.
+    """
+    rows = await registry.list_models()
+    if requested:
+        entry = next((m for m in rows if m.id == requested), None)
+        if entry is None:
+            raise HTTPException(403, {"error": "free_model_not_entitled", "model": requested})
+        decision = evaluate(entry, tier)
+        if not decision.eligible_for_tier:
+            raise HTTPException(403, {"error": "free_model_not_entitled", "model": requested})
+        if not decision.routable:
+            code = 429 if decision.quota_status in {"quota_exhausted", "rate_limited"} else 503
+            raise HTTPException(code, {"error": "free_model_unavailable", "model": requested,
+                                       "quota_status": decision.quota_status,
+                                       "retry_after": decision.retry_after})
+        return requested
+    ids = free_model_ids(rows, tier)
+    if OPENROUTER_FREE_ROUTER in ids:
+        return OPENROUTER_FREE_ROUTER
+    cloud = [i for i in ids if i.startswith("openrouter/")]
+    if cloud:
+        return cloud[0]
+    if ids:
+        return ids[0]
+    raise HTTPException(503, {"error": "no_verified_free_model"})
 
 
 def get_default_ollama_model() -> str:
@@ -679,6 +632,7 @@ async def call_registered_model(
     max_tokens: int = 4096,
     tools: Optional[List[dict[str, Any]]] = None,
     tool_choice: Any = "auto",
+    free_only: bool = False,
 ) -> dict:
     """Call any chat-capable registry model through the normalized adapter."""
     model_info = await registry.get_model(model)
@@ -696,6 +650,7 @@ async def call_registered_model(
             max_tokens=max_tokens,
             tools=tools,
             tool_choice=tool_choice,
+            **({"free_only": True} if free_only else {}),
         )
     except HTTPException as exc:
         # Provider discovery can advertise models that the configured account
@@ -719,6 +674,7 @@ async def call_registered_model(
             "provider_diagnostics": provider_diagnostics,
         }
         logger.warning("Provider returned empty assistant response: %s", detail)
+        availability_service.mark_error(model, 502, "empty_provider_response")
         raise HTTPException(status_code=502, detail=detail)
     availability_service.mark_success(model)
     prompt_tokens = sum(len(str(item.get("content", "")).split()) for item in messages)
@@ -729,7 +685,8 @@ async def call_registered_model(
             "content": content,
             "tool_calls": tool_calls,
         }, "finish_reason": provider_diagnostics.get("finish_reason")}],
-        "usage": {"total_tokens": result.get("usage_total") or prompt_tokens + completion_tokens},
+        "usage": {"total_tokens": result.get("usage_total") or prompt_tokens + completion_tokens,
+                  "estimated": not bool(result.get("usage_total"))},
         "model_used": result.get("model_used") or model,
         "is_fallback": False,
         "tool_transport": result.get("tool_transport", "native" if tools else "none"),
@@ -746,6 +703,33 @@ def _default_provider_retry_after(status: int) -> int | None:
     if int(status) == 524:
         return 15
     return None
+
+
+async def _reserve_free_quota(user_id: str, tier: UserTier, messages: list[dict],
+                              tools: list[dict] | None, max_tokens: int) -> str:
+    from ..services.free_quota import QuotaExceeded, estimate_reservation
+    from ..services.user_tiers import TIER_CONFIGS
+    import sqlite3
+    # Use the verified JWT identity; unsigned headers cannot mint quota buckets.
+    subject = "anonymous" if tier == UserTier.GUEST else user_id
+    limit = TIER_CONFIGS[tier].daily_token_limit
+    try:
+        budget = estimate_reservation(messages, tools, max_tokens)
+        return await asyncio.to_thread(tier_service.free_quota.reserve, subject, budget, limit)
+    except QuotaExceeded as exc:
+        raise HTTPException(429, {"error": "daily_free_quota_exhausted", "limit": limit}) from exc
+    except (sqlite3.Error, OSError) as exc:
+        raise HTTPException(503, {"error": "free_quota_unavailable"}) from exc
+
+
+async def _settle_free_quota(reservation: str, actual: int | None) -> None:
+    import sqlite3
+    try:
+        await asyncio.to_thread(tier_service.free_quota.settle, reservation, actual)
+    except (sqlite3.Error, OSError):
+        # A failed settlement retains the original reservation, never grants
+        # additional budget. Do not retry a completed provider request.
+        logger.exception("Free quota settlement failed; reservation retained")
 
 
 @router.post("/chat", response_model=ChatResponse)
@@ -902,67 +886,35 @@ async def client_chat(
         _validate_chat_content(item.get("content"))
 
     # Model bestimmen
-    model = request.model or get_default_model(tier)
+    model = (await _free_request_model(request.model, tier) if tier.value in FREE_TIERS
+             else request.model or get_default_model(tier))
 
-    # === GUEST: Ollama + NVIDIA NIM, no MCP tools ===
-    if tier == UserTier.GUEST:
-        if not is_guest_free_model(model):
-            raise HTTPException(403, {"error": "free_model_not_entitled", "model": model})
-        limit_check = tier_service.check_token_limit(user_id, model)
-        if not limit_check["allowed"]:
-            raise HTTPException(429, f"Token-Limit erreicht ({limit_check['limit']}/Tag)")
-        if model.startswith("ollama/") or tier_service.is_ollama_model(model):
-            if not model.startswith("ollama/"):
-                model = f"ollama/{model}"
-            result = await call_ollama(
-                model=model,
-                allow_model_fallback=False,
-                messages=messages,
-                temperature=request.temperature,
-                max_tokens=request.max_tokens,
-            )
-            backend = "ollama"
-        else:
-            result = await call_registered_model(
-                model=model,
-                messages=messages,
-                temperature=request.temperature,
-                max_tokens=request.max_tokens,
-                tools=None,
-                tool_choice="none",
-            )
-            backend = model.split("/", 1)[0]
-
-    # === REGISTERED: Ollama Cloud/local + configured free-quota providers ===
-    elif tier == UserTier.REGISTERED:
-        if not is_registered_free_model(model):
-            raise HTTPException(403, {"error": "free_model_not_entitled", "model": model})
-        limit_check = tier_service.check_token_limit(user_id, model)
-        if not limit_check["allowed"]:
-            raise HTTPException(429, f"Token-Limit erreicht ({limit_check['limit']}/Tag)")
-        if model.startswith("ollama/") or tier_service.is_ollama_model(model):
-            if not model.startswith("ollama/"):
-                model = f"ollama/{model}"
-            result = await call_ollama(
-                model=model,
-                allow_model_fallback=False,
-                messages=messages,
-                temperature=request.temperature,
-                max_tokens=request.max_tokens,
-                tools=request.tools,
-                tool_choice=request.tool_choice,
-            )
-            backend = "ollama"
-        else:
-            result = await call_registered_model(
-                model=model,
-                messages=messages,
-                temperature=request.temperature,
-                max_tokens=request.max_tokens,
-                tools=request.tools,
-                tool_choice=request.tool_choice,
-            )
-            backend = model.split("/", 1)[0]
+    if tier.value in FREE_TIERS:
+        tools = request.tools if tier == UserTier.REGISTERED else None
+        max_tokens = request.max_tokens or 4096
+        reservation = await _reserve_free_quota(user_id, tier, messages, tools, max_tokens)
+        actual = None
+        try:
+            if model.startswith("ollama/"):
+                result = await call_ollama(
+                    model=model, allow_model_fallback=False, messages=messages,
+                    temperature=request.temperature, max_tokens=max_tokens,
+                    tools=tools, tool_choice=request.tool_choice if tools else "none",
+                )
+                backend = "ollama"
+            else:
+                result = await call_registered_model(
+                    model=model, messages=messages, temperature=request.temperature,
+                    max_tokens=max_tokens, tools=tools,
+                    tool_choice=request.tool_choice if tools else "none", free_only=True,
+                )
+                backend = model.split("/", 1)[0]
+            usage = result.get("usage", {})
+            value = usage.get("total_tokens")
+            if isinstance(value, int) and value > 0 and usage.get("estimated") is not True:
+                actual = value
+        finally:
+            await _settle_free_quota(reservation, actual)
 
     # === PRO / ENTERPRISE: all configured chat providers ===
     else:
@@ -1010,7 +962,7 @@ async def client_chat(
     is_unlimited = (tier in (UserTier.PRO, UserTier.ENTERPRISE) and is_ollama) or tier == UserTier.ENTERPRISE
 
     # Tokens tracken - NUR bei erfolgreicher Operation und NICHT für unlimited Ollama
-    if tokens and user_id != "anonymous" and (response_text or tool_calls):
+    if tier.value not in FREE_TIERS and tokens and user_id != "anonymous" and (response_text or tool_calls):
         # Pro mit Ollama = nicht tracken (unlimited)
         if not (tier == UserTier.PRO and is_ollama):
             tier_service.track_tokens(user_id, tokens, model)
@@ -1133,17 +1085,14 @@ async def client_chat_stream(
     for item in messages:
         _validate_chat_content(item.get("content"))
 
-    model = request.model or get_default_model(tier)
-    if tier == UserTier.GUEST and not is_guest_free_model(model):
-        raise HTTPException(403, {"error": "free_model_not_entitled", "model": model})
-    elif tier == UserTier.REGISTERED and not is_registered_free_model(model):
-        raise HTTPException(403, {"error": "free_model_not_entitled", "model": model})
+    model = (await _free_request_model(request.model, tier) if tier.value in FREE_TIERS
+             else request.model or get_default_model(tier))
 
     is_ollama = model.startswith("ollama/") or tier_service.is_ollama_model(model)
     if is_ollama and not model.startswith("ollama/"):
         model = f"ollama/{model}"
 
-    if tier != UserTier.ENTERPRISE:
+    if tier not in (UserTier.ENTERPRISE, UserTier.GUEST, UserTier.REGISTERED):
         limit_check = tier_service.check_token_limit(user_id, model)
         if not limit_check["allowed"]:
             raise HTTPException(429, f"Token-Limit erreicht ({limit_check['limit']}/Tag)")
@@ -1157,23 +1106,25 @@ async def client_chat_stream(
             raise HTTPException(400, f"Selected model does not support vision: {model}")
 
     backend = "ollama" if is_ollama else str(model_info.provider)
+    reservation = (await _reserve_free_quota(user_id, tier, messages, None, request.max_tokens or 4096)
+                   if tier.value in FREE_TIERS else None)
 
     async def ndjson_stream():
         started = time.monotonic()
         full: list[str] = []
-        yield json.dumps({"type": "start", "model": model, "backend": backend}, ensure_ascii=False) + "\n"
         try:
+            yield json.dumps({"type": "start", "model": model, "backend": backend}, ensure_ascii=False) + "\n"
             source = (
                 _stream_ollama_text(
                     model, messages,
                     temperature=request.temperature,
-                    max_tokens=request.max_tokens,
+                    max_tokens=request.max_tokens or 4096,
                 )
                 if is_ollama else
                 stream_completion(
                     model_info, model, messages,
                     temperature=request.temperature,
-                    max_tokens=request.max_tokens,
+                    max_tokens=request.max_tokens or 4096,
                 )
             )
             async for text in source:
@@ -1184,7 +1135,7 @@ async def client_chat_stream(
                 raise HTTPException(502, {"error": "empty_stream_response", "model": model})
             approx_tokens = max(1, len(combined.split()) + sum(len(str(m.get("content", "")).split()) for m in messages))
             unlimited = tier == UserTier.ENTERPRISE or (tier == UserTier.PRO and is_ollama)
-            if user_id != "anonymous" and not unlimited:
+            if tier.value not in FREE_TIERS and user_id != "anonymous" and not unlimited:
                 tier_service.track_tokens(user_id, approx_tokens, model)
             availability_service.mark_success(model)
             yield json.dumps({
@@ -1192,6 +1143,7 @@ async def client_chat_stream(
                 "latency_ms": int((time.monotonic() - started) * 1000),
                 "tokens_used": None if unlimited else approx_tokens,
                 "tokens_unlimited": unlimited,
+                "quota_accounting": "reserved" if reservation else "estimated",
             }, ensure_ascii=False) + "\n"
         except HTTPException as exc:
             availability_service.mark_error(model, exc.status_code, str(exc.detail))
@@ -1203,6 +1155,9 @@ async def client_chat_stream(
             if model_info is not None:
                 availability_service.mark_error(model, 502, str(exc))
             yield json.dumps({"type": "error", "status": 502, "detail": str(exc)[:1000]}, ensure_ascii=False) + "\n"
+        finally:
+            if reservation:
+                await _settle_free_quota(reservation, None)
 
     return StreamingResponse(
         ndjson_stream(), media_type="application/x-ndjson",
@@ -1229,65 +1184,38 @@ async def get_client_models(
     user_id, tier = get_user_and_tier_from_headers(authorization, x_user_id)
     logger.debug(f"Models request: user={user_id}")
     
+    all_models = await registry.list_models()
     config = tier_service.get_tier_info(tier)
-
-    if tier == UserTier.GUEST:
-        all_models = await registry.list_models()
-        free_cloud = availability_service.filter_available(
-            guest_free_model_ids(all_models)
-        )
-        models = list(FREE_MODELS_OLLAMA)
-        models.extend(model for model in free_cloud if model not in models)
-        backend = "mixed-free"
-    elif tier == UserTier.REGISTERED:
-        all_models = await registry.list_models()
-        free_cloud = availability_service.filter_available(
-            registered_free_model_ids(all_models)
-        )
-        models = list(FREE_MODELS_OLLAMA)
-        models.extend(model for model in free_cloud if model not in models)
-        backend = "mixed-free"
+    if tier.value in FREE_TIERS:
+        models = free_model_ids(all_models, tier)
+        backend = "ollama" if tier == UserTier.GUEST and all(i.startswith("ollama/") for i in models) else "mixed-free"
     else:
-        all_models = await registry.list_models()
-        all_ids = chat_capable_model_ids(all_models)
-        models = availability_service.filter_available(all_ids)
+        models = availability_service.filter_available(chat_capable_model_ids(all_models))
+        # Preserve the existing paid-tier list and IDs.
         for om in FREE_MODELS_OLLAMA:
             if om not in models:
                 models.append(om)
+        models = availability_service.filter_available(models)
         backend = "mixed"
 
-    all_models = await registry.list_models()
     by_id = {entry.id: entry for entry in all_models}
-    # The static Ollama catalog must not reinsert a dynamically excluded
-    # model after an upstream quota/auth/availability failure.
-    models = availability_service.filter_available(models)
     runtime_status = availability_service.get_all_status()
     model_details = []
     for model_id in models:
         entry = by_id.get(model_id)
         if entry is not None:
             detail = entry.to_dict()
-            current = runtime_status.get(model_id, {})
-            if current.get("status") == "available" and current.get("available") is True:
-                detail["availability"] = "ok"
-                detail["availability_source"] = "runtime"
-            # Free Endpoint is a NVIDIA Build listing label, not AILinux guest
-            # authorization. Clients must not promote it to an entitlement.
-            detail["eligible_for_tier"] = True
-            detail["free_badge"] = entry.free_status != "paid" and bool(
-                entry.free_status == "catalog_free"
-                or (entry.provider == "nvidia" and is_public_free_nvidia_model(entry.id))
-                or (entry.provider == "gemini" and is_confirmed_free_gemini(entry.id))
-            )
+            detail.update(evaluate(entry, tier, runtime=runtime_status).metadata())
             model_details.append(detail)
         else:
             provider = model_id.split("/", 1)[0] if "/" in model_id else "other"
             model_details.append({
-                "id": model_id,
-                "provider": provider,
-                "capabilities": ["chat"],
-                "roles": ["assistant"],
-                "api_method": "generateContent",
+                "id": model_id, "provider": provider, "capabilities": ["chat"],
+                "roles": ["assistant"], "api_method": "generateContent",
+                "availability": "unknown", "free_status": "unknown",
+                "pricing_status": "unknown", "free_badge": False,
+                "entitlement_verified": False, "free_tier_verified": False,
+                "eligible_for_tier": True, "quota_status": "unknown",
             })
 
     return ModelsResponse(
@@ -1349,27 +1277,17 @@ async def analyze_file(
     }
 
     prompt = prompts.get(action, prompts["analyze"])
+    if tier.value in FREE_TIERS:
+        response = await client_chat(ChatRequest(message=prompt), authorization, x_user_id, None, "")
+        return {"action": action, "filename": filename, "model": response.model,
+                "tier": tier.value, "backend": response.backend, "result": response.response}
+    # Preserve the paid-tier legacy route.
     model = get_default_model(tier)
-    messages = [{"role": "user", "content": prompt}]
-
-    # Free: Ollama, Pro+: OpenRouter
-    if tier == UserTier.GUEST:
-        result = await call_ollama(model, messages)
-        backend = "ollama"
-    else:
-        result = await call_openrouter(normalize_openrouter_model(model), messages)
-        backend = "openrouter"
-
-    response_text = result.get("choices", [{}])[0].get("message", {}).get("content", "")
-
-    return {
-        "action": action,
-        "filename": filename,
-        "model": model,
-        "tier": tier.value,
-        "backend": backend,
-        "result": response_text
-    }
+    result = await call_openrouter(normalize_openrouter_model(model),
+                                  [{"role": "user", "content": prompt}])
+    return {"action": action, "filename": filename, "model": model,
+            "tier": tier.value, "backend": "openrouter",
+            "result": result.get("choices", [{}])[0].get("message", {}).get("content", "")}
 
 
 @router.get("/ollama/status")
@@ -1446,4 +1364,4 @@ async def get_current_user_token_usage(
 ):
     """Hole eigenen Token-Verbrauch"""
     user_id, tier = get_user_and_tier_from_headers(authorization, x_user_id)
-    return tier_service.get_token_usage(user_id)
+    return tier_service.get_token_usage("anonymous" if tier == UserTier.GUEST else user_id, tier=tier)

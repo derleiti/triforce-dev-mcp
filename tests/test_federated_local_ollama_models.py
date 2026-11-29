@@ -38,6 +38,8 @@ def test_pinned_models_are_not_cloud_catalog_entries():
 
 
 def test_guest_cannot_use_local_compute_but_registered_can(monkeypatch):
+    from app.services.model_registry import registry, ModelInfo
+    monkeypatch.setattr(registry, "_cache", [ModelInfo(id=i,provider="ollama",capabilities=["chat"],availability="ok") for i in LOCAL_OLLAMA_MODELS])
     for model in LOCAL_OLLAMA_MODELS:
         assert not is_guest_free_model(model)
         assert is_registered_free_model(model)

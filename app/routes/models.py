@@ -57,12 +57,17 @@ async def shared_model_catalog(
     Never publish models without a successful availability verification.
     """
     discovered = await registry.list_models(force_refresh=force_refresh)
-    available = [m for m in discovered if m.availability == "ok" and availability_service.is_available(m.id)]
+    from ..services.free_model_policy import evaluate
     if free_only:
-        available = [m for m in available if m.free_status == "catalog_free"]
+        available = [m for m in discovered if evaluate(m, "registered").routable]
+    else:
+        available = [m for m in discovered if m.availability == "ok" and availability_service.is_available(m.id)]
     if capability:
         available = [m for m in available if capability in m.capabilities]
     result = registry.model_catalog(available)
+    decisions = {m.id: evaluate(m, "registered").metadata() for m in available}
+    for item in result["data"]:
+        item.update(decisions[item["id"]])
     result["filtered"] = True
     result["free_only"] = free_only
     result["capability_filter"] = capability

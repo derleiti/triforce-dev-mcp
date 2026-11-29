@@ -253,12 +253,14 @@ async def _post(
                 "error": "provider_unreachable", "provider": provider,
                 "retryable": True, "retry_after": 5,
             }) from exc
-        if _sampling_parameters_rejected(response):
+        # Free requests get one attempt: failed calls consume provider quota.
+        strict_free = provider == "openrouter" and bool((current.get("provider") or {}).get("max_price"))
+        if not strict_free and _sampling_parameters_rejected(response):
             current = dict(current)
             for key in ("temperature", "top_p", "top_k"):
                 current.pop(key, None)
             response = await client.post(url, headers=headers, json=current)
-        if response.status_code in (400, 404, 422) and current.get("tools"):
+        if not strict_free and response.status_code in (400, 404, 422) and current.get("tools"):
             current = dict(current)
             for key in ("tools", "tool_choice", "parallel_tool_calls"):
                 current.pop(key, None)
@@ -457,6 +459,7 @@ async def _anthropic(
 async def _gemini(
     model: str, messages: list[dict], tools: list[dict],
     tool_choice: Any, temperature: float | None, max_tokens: int,
+    *, free_only: bool = False,
 ) -> dict[str, Any]:
     settings = get_settings()
     # Production historically used GOOGLE_AI_STUDIO_KEY while Settings only
@@ -493,7 +496,7 @@ async def _gemini(
             fallback.pop("toolConfig", None)
             tool_transport = "text_fallback"
             response = await client.post(url, headers=headers, json=fallback)
-        if response.status_code in (401, 403):
+        if not free_only and response.status_code in (401, 403):
             # Keep Gemini direct: if the canonical credential is stale, retry once
             # with the separately configured AI Studio credential. Never route an
             # authentication failure through OpenRouter.
@@ -583,6 +586,43 @@ async def _cohere(
     }
 
 
+def _apply_openrouter_free_guard(payload: dict[str, Any]) -> bool:
+    """Explicit free variants never fall back to a paid model or endpoint."""
+    from .free_model_policy import is_openrouter_free_id
+    model = str(payload.get("model") or "")
+    if not is_openrouter_free_id("openrouter/" + model):
+        return False
+    provider = dict(payload.get("provider") or {})
+    provider.update({
+        "max_price": {k: 0 for k in ("prompt", "completion", "request", "image")},
+        "allow_fallbacks": False,
+    })
+    payload["provider"] = provider
+    payload["plugins"] = [{"id": name, "enabled": False} for name in ("web", "file-parser", "response-healing")]
+    payload["modalities"] = ["text"]
+    if payload.get("stream"):
+        payload["stream_options"] = {"include_usage": True}
+    payload.pop("models", None)
+    return True
+
+
+def _check_openrouter_free_response(requested: str, data: dict) -> None:
+    """Reject a mismatched model or positive reported spend; never retry paid."""
+    from decimal import Decimal, InvalidOperation
+    actual = data.get("model")
+    if actual and ((requested != "openrouter/free" and actual != requested)
+                   or (requested == "openrouter/free" and actual != requested and not str(actual).endswith(":free"))):
+        raise HTTPException(502, {"error": "free_model_identity_mismatch"})
+    cost = (data.get("usage") or {}).get("cost")
+    if cost is not None:
+        try:
+            valid = Decimal(str(cost)).is_finite() and Decimal(str(cost)) == 0
+        except (InvalidOperation, ValueError, TypeError):
+            valid = False
+        if not valid:
+            raise HTTPException(502, {"error": "free_model_cost_violation"})
+
+
 async def _compatible(
     provider: str, model: str, messages: list[dict], tools: list[dict],
     tool_choice: Any, temperature: float | None, max_tokens: int,
@@ -626,6 +666,7 @@ async def _compatible(
         payload.update({"tools": tools, "tool_choice": tool_choice or "auto"})
         if provider == "openrouter":
             payload["provider"] = {"require_parameters": True}
+    strict_free = provider == "openrouter" and _apply_openrouter_free_guard(payload)
     try:
         data = await _post(
             provider, base.rstrip("/") + "/chat/completions",
@@ -640,6 +681,8 @@ async def _compatible(
                 tool_choice, temperature, max_tokens,
             )
         raise
+    if strict_free:
+        _check_openrouter_free_response(model, data)
     return _standard(data, model)
 
 
@@ -683,6 +726,7 @@ async def chat_completion(
     max_tokens: int = 4096,
     tools: Iterable[dict[str, Any]] | None = None,
     tool_choice: Any = "auto",
+    free_only: bool = False,
 ) -> dict[str, Any]:
     """Call any chat registry provider and normalize text, tools and usage."""
     provider = model_info.provider
@@ -693,7 +737,7 @@ async def chat_completion(
     if provider == "anthropic":
         return await _anthropic(model, messages, schemas, tool_choice, temperature, max_tokens)
     if provider == "gemini":
-        return await _gemini(model, messages, schemas, tool_choice, temperature, max_tokens)
+        return await _gemini(model, messages, schemas, tool_choice, temperature, max_tokens, free_only=True) if free_only else await _gemini(model, messages, schemas, tool_choice, temperature, max_tokens)
     if provider == "cloudflare":
         return await _cloudflare(model, messages, schemas, tool_choice, temperature, max_tokens)
     if provider == "cohere":
@@ -734,6 +778,13 @@ async def _stream_sse_request(
                         data = json.loads(raw)
                     except json.JSONDecodeError:
                         continue
+                    if provider == "openrouter" and (payload.get("provider") or {}).get("max_price"):
+                        if data.get("error"):
+                            err = data["error"]
+                            code = err.get("code") if isinstance(err, dict) else None
+                            raise HTTPException(code if isinstance(code, int) and 400 <= code <= 599 else 502,
+                                                {"error": "free_stream_provider_error"})
+                        _check_openrouter_free_response(str(payload["model"]), data)
                     text = event_text(data)
                     if text:
                         yield str(text)
@@ -911,6 +962,8 @@ async def stream_completion(
     payload = {"model": model, "messages": messages, "max_tokens": max_tokens, "stream": True}
     if temperature is not None:
         payload["temperature"] = temperature
+    if provider == "openrouter":
+        _apply_openrouter_free_guard(payload)
     async for text in _stream_sse_request(
         provider, base.rstrip("/") + "/chat/completions", headers, payload, timeout,
         _compatible_stream_text,

@@ -413,7 +413,12 @@ async def _get_initial_response(
     settings,
 ) -> str:
     chunks = []
-    if model.provider == "ollama":
+    from .free_model_policy import is_openrouter_free_id
+    if model.provider == "openrouter" and is_openrouter_free_id(model.id):
+        from .provider_chat import stream_completion
+        async for chunk in stream_completion(model, model.id, messages, temperature=temperature):
+            chunks.append(chunk)
+    elif model.provider == "ollama":
         async for chunk in _stream_ollama(
             request_model,
             messages,

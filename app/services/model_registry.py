@@ -144,6 +144,7 @@ class ModelInfo:
     free_status: str = "unknown"  # catalog_free | paid | unknown; never implies successful inference
     pricing: dict = field(default_factory=dict)
     free_endpoint: bool = False  # NVIDIA Build label; not commercial free entitlement
+    pricing_checked_at: float | None = None  # Unix time of live provider price discovery
 
     def to_dict(self) -> Dict[str, object]:
         return {
@@ -157,6 +158,7 @@ class ModelInfo:
             "free_status": self.free_status,
             "pricing": self.pricing,
             "free_endpoint": self.free_endpoint,
+            "pricing_checked_at": self.pricing_checked_at,
         }
 
     @property
@@ -273,6 +275,7 @@ class ModelRegistry:
             free_status=entry.free_status,
             pricing=dict(entry.pricing),
             free_endpoint=entry.free_endpoint,
+            pricing_checked_at=entry.pricing_checked_at,
         )
 
     def normalize_model_id(self, model_id: str) -> str:
@@ -424,6 +427,7 @@ class ModelRegistry:
                         free_status=existing.free_status if existing.free_status != "unknown" else normalized.free_status,
                         pricing=dict(existing.pricing or normalized.pricing),
                         free_endpoint=existing.free_endpoint or normalized.free_endpoint,
+                        pricing_checked_at=existing.pricing_checked_at or normalized.pricing_checked_at,
                     )
                 else:
                     deduped[normalized.id] = normalized
@@ -1406,6 +1410,7 @@ class ModelRegistry:
                 api_method=api_method,
                 free_status=free_status,
                 pricing={k: str(v) for k, v in pricing.items()} if isinstance(pricing, dict) else {},
+                pricing_checked_at=time.time(),
             ))
 
         if models:

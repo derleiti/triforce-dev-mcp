@@ -209,28 +209,44 @@ def test_model_catalog_exposes_only_chat_capable_registry_entries():
 
 
 def test_registered_free_policy(monkeypatch):
-    monkeypatch.setenv("MISTRAL_API_KEY", "configured")
-    monkeypatch.setenv("GROQ_API_KEY", "configured")
-    monkeypatch.setenv("NVIDIA_API_KEY", "configured")
-    monkeypatch.setenv("OPENROUTER_API_KEY", "configured")
-    assert client_chat.is_registered_free_model("ollama/qwen3.5:cloud")
-    assert client_chat.is_registered_free_model("mistral/mistral-large-latest")
-    assert client_chat.is_registered_free_model("mistral/mistral-code-latest")
-    assert client_chat.is_registered_free_model("groq/llama-3.3-70b-versatile")
-    assert not client_chat.is_registered_free_model("nvidia/meta/llama-3.3-70b-instruct")  # no public entitlement
-    assert client_chat.is_registered_free_model("openrouter/vendor/model:free")
-    assert client_chat.is_registered_free_model("openrouter/openrouter/free")
-    assert not client_chat.is_registered_free_model("openrouter/vendor/paid")
+    from app.services.model_registry import ModelInfo
+    import time
+    ids = ["ollama/qwen3.5:cloud", "mistral/mistral-large-latest",
+           "mistral/mistral-code-latest", "groq/llama-3.3-70b-versatile",
+           "nvidia/meta/llama-3.3-70b-instruct", "openrouter/vendor/model:free",
+           "openrouter/openrouter/free", "openrouter/vendor/paid"]
+    rows = [ModelInfo(id=i, provider=i.split("/")[0], capabilities=["chat"]) for i in ids]
+    rows[5].free_status = "catalog_free"
+    rows[5].pricing = {"prompt":"0","completion":"0"}
+    rows[5].pricing_checked_at = time.time()
+    monkeypatch.setattr(client_chat.registry, "_cache", rows)
+    for provider in ("MISTRAL", "GROQ", "NVIDIA", "OPENROUTER"):
+        monkeypatch.setenv(provider+"_API_KEY", "configured")
+    for i in ids[:5]:
+        assert not client_chat.is_registered_free_model(i)
+    assert client_chat.is_registered_free_model(ids[5])
+    assert not client_chat.is_registered_free_model(ids[6])  # no fresh price metadata
+    assert not client_chat.is_registered_free_model(ids[7])
+    for provider, model in (("OLLAMA", ids[0]), ("MISTRAL", ids[1]), ("GROQ", ids[3])):
+        monkeypatch.setenv(f"TRIFORCE_{provider}_FREE_CONFIRMED", "1")
+        monkeypatch.setenv(f"TRIFORCE_{provider}_FREE_MODEL_IDS", model)
+        assert client_chat.is_registered_free_model(model)
+    assert not client_chat.is_registered_free_model(ids[2])
+    assert not client_chat.is_guest_free_model(ids[3])
 
 
-def test_mistral_free_policy_requires_configured_key(monkeypatch):
+def test_mistral_free_policy_requires_configured_key_and_attestation(monkeypatch):
+    from app.services.model_registry import ModelInfo
+    name = "mistral/mistral-large-latest"
+    monkeypatch.setattr(client_chat.registry, "_cache", [ModelInfo(id=name,provider="mistral",capabilities=["chat"])])
+    monkeypatch.setenv("TRIFORCE_MISTRAL_FREE_CONFIRMED", "1")
+    monkeypatch.setenv("TRIFORCE_MISTRAL_FREE_MODEL_IDS", name)
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
-    assert not client_chat.is_registered_free_model("mistral/mistral-large-latest")
-    assert not client_chat.is_guest_free_model("mistral/mistral-large-latest")
-
+    assert not client_chat.is_registered_free_model(name)
+    assert not client_chat.is_guest_free_model(name)
     monkeypatch.setenv("MISTRAL_API_KEY", "configured")
-    assert client_chat.is_registered_free_model("mistral/mistral-large-latest")
-    assert client_chat.is_guest_free_model("mistral/mistral-large-latest")
+    assert client_chat.is_registered_free_model(name)
+    assert client_chat.is_guest_free_model(name)
 
 
 def test_free_ollama_catalog_matches_current_cloud_generation_set():
@@ -244,11 +260,17 @@ def test_free_ollama_catalog_matches_current_cloud_generation_set():
     assert "ollama/llama3.2:latest" not in client_chat.FREE_MODELS_OLLAMA
 
 
-def test_free_ollama_policy_rejects_retired_or_arbitrary_tags():
-    assert client_chat.is_guest_free_model("ollama/qwen3.5:cloud")
-    assert client_chat.is_registered_free_model("ollama/qwen3.5:cloud")
-    assert not client_chat.is_guest_free_model("ollama/retired-model:cloud")
-    assert not client_chat.is_registered_free_model("ollama/retired-model:cloud")
+def test_free_ollama_policy_rejects_retired_or_arbitrary_tags(monkeypatch):
+    from app.services.model_registry import ModelInfo
+    names = ["ollama/qwen3.5:cloud", "ollama/retired-model:cloud", "ollama/llama3.2:latest"]
+    monkeypatch.setattr(client_chat.registry, "_cache", [ModelInfo(id=i,provider="ollama",capabilities=["chat"]) for i in names])
+    monkeypatch.setenv("TRIFORCE_OLLAMA_FREE_CONFIRMED", "1")
+    monkeypatch.setenv("TRIFORCE_OLLAMA_FREE_MODEL_IDS", ",".join(names))
+    assert client_chat.is_guest_free_model(names[0])
+    assert client_chat.is_registered_free_model(names[0])
+    for name in names[1:]:
+        assert not client_chat.is_guest_free_model(name)
+        assert not client_chat.is_registered_free_model(name)
 
 
 def test_mcp_schema_is_normalized_for_provider_tool_calling():

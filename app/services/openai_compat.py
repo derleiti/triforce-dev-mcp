@@ -132,7 +132,7 @@ async def _strict_provider_response(model_info, resolved_model, messages, payloa
 
 
 def _strict_route(model_info, messages):
-    return any(isinstance(m["content"], list) for m in messages) or (model_info.provider == "openrouter" and model_info.id.endswith(":free"))
+    return any(isinstance(m["content"], list) for m in messages) or (model_info.provider == "openrouter" and (model_info.id.endswith(":free") or model_info.id == "openrouter/openrouter/free"))
 
 
 async def create_chat_completion(payload: OpenAIChatCompletionRequest) -> dict[str, object]:

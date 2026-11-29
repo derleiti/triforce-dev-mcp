@@ -14,6 +14,7 @@ import json
 from pathlib import Path
 
 from app.paths import VAULT_DIR
+from .free_quota import QuotaLedger
 
 class UserTier(str, Enum):
     GUEST = "guest"
@@ -105,7 +106,7 @@ TIER_CONFIGS: Dict[UserTier, TierConfig] = {
         priority_queue=False, support_level="none",
         daily_token_limit=50_000,
         ollama_unlimited=False,
-        features=[f"{len(OLLAMA_MODELS)} freie Ollama-Modelle", "50k Tokens/Tag", "Kein MCP", "🐻 Brumo dabei"]
+        features=["Verifizierte Free-Modelle", "50k Tokens/Tag", "Kein MCP", "🐻 Brumo dabei"]
     ),
     UserTier.REGISTERED: TierConfig(
         name="registered", display_name="Registriert",
@@ -114,7 +115,7 @@ TIER_CONFIGS: Dict[UserTier, TierConfig] = {
         priority_queue=False, support_level="community",
         daily_token_limit=100_000,
         ollama_unlimited=False,
-        features=[f"{len(OLLAMA_MODELS)} freie Ollama-Modelle + Free-Provider", "MCP Tools ✓", "CLI Agents ✓", "100k Tokens/Tag", "Community Support"]
+        features=["Verifizierte Free-Provider + lokale Modelle", "MCP Tools ✓", "CLI Agents ✓", "100k Tokens/Tag", "Community Support"]
     ),
     UserTier.PRO: TierConfig(
         name="pro", display_name="Pro",
@@ -141,6 +142,7 @@ class UserTierService:
         self.users_path = users_path or (VAULT_DIR / "users")
         self.users_path.mkdir(parents=True, exist_ok=True)
         self._token_usage: Dict[str, Dict] = {}
+        self.free_quota = QuotaLedger(self.users_path.parent / "free-quota.sqlite3")
     
     def get_user_tier(self, user_id: str = None) -> UserTier:
         # Leere, anonymous oder None IDs = GUEST
@@ -170,14 +172,14 @@ class UserTierService:
         except: return False
     
     def get_allowed_models(self, user_id: str = None) -> Union[List[str], str]:
-        """Gibt erlaubte Modelle zurück - 'all' für Pro/Enterprise"""
-        cfg = TIER_CONFIGS[self.get_user_tier(user_id)]
-        if cfg.models == "ollama_only":
-            if self.get_user_tier(user_id) == UserTier.REGISTERED:
-                return OLLAMA_MODELS + list(LOCAL_OLLAMA_MODELS)
-            return OLLAMA_MODELS
-        return "all"  # Pro/Enterprise: Alle Server-Modelle
-    
+        """Read the same cached cost-safe catalog used by the client API."""
+        tier = self.get_user_tier(user_id)
+        if tier not in (UserTier.GUEST, UserTier.REGISTERED):
+            return "all"
+        from .model_registry import registry
+        from .free_model_policy import free_model_ids
+        return free_model_ids(list(registry._cache or ()), tier)
+
     def get_model_backend(self, user_id: str = None) -> str:
         """Backend basierend auf Tier"""
         tier = self.get_user_tier(user_id)
@@ -193,22 +195,11 @@ class UserTierService:
         return TIER_CONFIGS[self.get_user_tier(user_id)].cli_agents
     
     def is_model_allowed(self, user_id: str, model: str) -> bool:
-        """Exact-match free tier access; verified NVIDIA free IDs are dynamic."""
-        a = self.get_allowed_models(user_id)
-        if a == "all":
+        tier = self.get_user_tier(user_id)
+        if tier not in (UserTier.GUEST, UserTier.REGISTERED):
             return True
-        requested = model.strip().lower()
-        if requested in {m.lower() for m in a}:
-            return True
-        if not requested.startswith("nvidia/"):
-            return False
-        # Never infer free status from the NVIDIA provider or a public listing.
-        from .model_registry import registry
-        from .model_availability import availability_service
-        return any(m.id.lower() == requested and m.provider == "nvidia"
-                   and m.free_status == "catalog_free" and m.availability == "ok"
-                   and availability_service.is_available(m.id)
-                   for m in (registry._cache or []))
+        from .free_model_policy import cached_model_allowed
+        return cached_model_allowed(model, tier)
 
     def is_ollama_model(self, model: str) -> bool:
         """Prüft ob Modell ein Ollama-Modell ist"""
@@ -283,6 +274,7 @@ class UserTierService:
         """Reset Token-Usage für einen User (Admin-Funktion)"""
         today = datetime.now().strftime("%Y-%m-%d")
         old_usage = self._token_usage.get(user_id, {}).get(today, 0)
+        old_usage += self.free_quota.reset(user_id)
         
         if user_id in self._token_usage:
             self._token_usage[user_id][today] = 0
@@ -295,12 +287,14 @@ class UserTierService:
             "date": today
         }
     
-    def get_token_usage(self, user_id: str) -> Dict:
+    def get_token_usage(self, user_id: str, tier: UserTier | None = None) -> Dict:
         """Hole aktuellen Token-Verbrauch für einen User"""
         today = datetime.now().strftime("%Y-%m-%d")
-        tier = self.get_user_tier(user_id)
+        tier = tier or self.get_user_tier(user_id)
         cfg = TIER_CONFIGS[tier]
-        used = self._token_usage.get(user_id, {}).get(today, 0)
+        used = (self.free_quota.used("anonymous" if tier == UserTier.GUEST else user_id)
+                if tier in (UserTier.GUEST, UserTier.REGISTERED)
+                else self._token_usage.get(user_id, {}).get(today, 0))
         limit = cfg.daily_token_limit
         
         return {
@@ -317,7 +311,9 @@ class UserTierService:
     def get_tier_info(self, tier: UserTier) -> Dict:
         cfg = TIER_CONFIGS[tier]
         # Model count: freie Ollama-Liste oder alle Server-Modelle
-        cnt = len(OLLAMA_MODELS) if cfg.models == "ollama_only" else "all"
+        from .model_registry import registry
+        from .free_model_policy import free_model_ids
+        cnt = len(free_model_ids(list(registry._cache or ()), tier)) if cfg.models == "ollama_only" else "all"
         return {
             "tier": tier.value,
             "name": cfg.display_name,
