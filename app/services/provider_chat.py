@@ -498,7 +498,8 @@ async def _gemini(
             # with the separately configured AI Studio credential. Never route an
             # authentication failure through OpenRouter.
             alternate_key = resolve_ai_studio_key()
-            if alternate_key and alternate_key != api_key:
+            from .free_catalog_policy import quota_confirmed
+            if alternate_key and alternate_key != api_key and not quota_confirmed("gemini/" + model):
                 headers = {
                     "x-goog-api-key": alternate_key,
                     "Content-Type": "application/json",
@@ -626,6 +627,8 @@ async def _compatible(
         payload.update({"tools": tools, "tool_choice": tool_choice or "auto"})
         if provider == "openrouter":
             payload["provider"] = {"require_parameters": True}
+    if provider == "openrouter" and (model.endswith(":free") or model == "openrouter/free"):
+        payload.setdefault("provider", {})["max_price"] = {"prompt": 0, "completion": 0}
     try:
         data = await _post(
             provider, base.rstrip("/") + "/chat/completions",
@@ -911,6 +914,8 @@ async def stream_completion(
     payload = {"model": model, "messages": messages, "max_tokens": max_tokens, "stream": True}
     if temperature is not None:
         payload["temperature"] = temperature
+    if provider == "openrouter" and (model.endswith(":free") or model == "openrouter/free"):
+        payload["provider"] = {"max_price": {"prompt": 0, "completion": 0}}
     async for text in _stream_sse_request(
         provider, base.rstrip("/") + "/chat/completions", headers, payload, timeout,
         _compatible_stream_text,

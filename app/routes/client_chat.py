@@ -25,6 +25,7 @@ from ..services.model_registry import OPENROUTER_FREE_ROUTER, registry
 from ..services.provider_chat import chat_completion, normalize_tools, stream_completion
 from ..services.model_availability import availability_service
 from ..services.nvidia_public_access import is_public_free_nvidia_model
+from ..services import free_catalog_policy as free_policy
 from ..mcp.agent_instructions import merge_system_policy
 
 logger = logging.getLogger("ailinux.client_chat")
@@ -126,6 +127,7 @@ class ChatRequest(BaseModel):
     max_tokens: Optional[int] = 4096
     tools: Optional[List[dict[str, Any]]] = None
     tool_choice: Any = "auto"
+    free_only: bool = False  # opt-in cost-restricted route, never substitute another model
 
 
 class ChatResponse(BaseModel):
@@ -151,6 +153,9 @@ class ModelsResponse(BaseModel):
     model_details: List[dict[str, Any]] = Field(default_factory=list)
     backend: str
     upgrade_available: bool
+    free_only: bool = False
+    free_policy_version: str = free_policy.VERSION
+    strict_free_count: int = 0
 
 
 SUPPORTED_CHAT_PROVIDERS = {
@@ -261,6 +266,8 @@ def is_registered_free_model(model: str) -> bool:
     """Registered users may use verified self-hosted models and free providers."""
     if model.startswith("ollama/"):
         return model in FREE_MODELS_OLLAMA or model in LOCAL_OLLAMA_MODELS
+    if model.startswith("gemini/"):
+        return free_policy.google_free_model(model)
     if model == OPENROUTER_FREE_ROUTER:
         return bool(os.getenv("OPENROUTER_API_KEY"))
     if model.startswith("openrouter/") and model.endswith(":free"):
@@ -278,6 +285,31 @@ def registered_free_model_ids(models) -> List[str]:
         if "chat" in (getattr(model, "capabilities", None) or set())
         and is_registered_free_model(model.id)
     ]
+
+
+def strict_free_eligible(entry, tier: UserTier) -> bool:
+    # No broadened anonymous access. Registered and paying users may elect
+    # the same restricted catalog; paying never implies automatic consent.
+    allowed = is_guest_free_model if tier == UserTier.GUEST else is_registered_free_model
+    return bool(
+        "chat" in (getattr(entry, "capabilities", None) or ())
+        and entry.provider in SUPPORTED_CHAT_PROVIDERS
+        and (free_policy.google_configured() if entry.provider == "gemini" else provider_is_configured(entry.provider))
+        and allowed(entry.id)
+        and free_policy.strict_cost_allowed(entry)
+        and getattr(entry, "availability", "unknown") in {"ok", "unknown"}
+        and availability_service.is_available(entry.id)
+    )
+
+
+async def require_strict_free_model(model, tier):
+    if not model:
+        raise HTTPException(400, "free_only requires an explicit model")
+    entry = await registry.get_model(model)
+    if entry is None or entry.id != model or not strict_free_eligible(entry, tier):
+        raise HTTPException(403, {"error": "free_model_not_eligible", "model": model,
+                                  "message": "No confirmed free route for this login; no fallback"})
+    return model
 
 
 def get_default_ollama_model() -> str:
@@ -424,8 +456,9 @@ async def call_ollama(
     is_fallback: bool = False,
     tools: Optional[List[dict[str, Any]]] = None,
     tool_choice: Any = "auto",
+    allow_model_fallback: bool = True,
 ) -> dict:
-    """Call Ollama with node failover before model fallback."""
+    """Call Ollama with node failover before optional model fallback."""
 
     from app.services.ollama_node_router import ollama_candidates
 
@@ -551,7 +584,8 @@ async def call_ollama(
     # Existing Cloud-only fallback policy remains unchanged.
     fallback_name = normalize_ollama_model(LOCAL_FALLBACK_MODEL)
     if (
-        not is_fallback
+        allow_model_fallback
+        and not is_fallback
         and model_name != fallback_name
         and not _messages_have_images(messages)
     ):
@@ -868,11 +902,14 @@ async def client_chat(
         _validate_chat_content(item.get("content"))
 
     # Model bestimmen
-    model = request.model or get_default_model(tier)
+    model = (await require_strict_free_model(request.model, tier) if request.free_only
+             else request.model or get_default_model(tier))
 
     # === GUEST: Ollama + NVIDIA NIM, no MCP tools ===
     if tier == UserTier.GUEST:
         if not is_guest_free_model(model):
+            if request.free_only:
+                raise HTTPException(403, "Free model entitlement changed")
             logger.warning("Guest requested unavailable model %s; using local fallback", model)
             model = LOCAL_FALLBACK_MODEL
         limit_check = tier_service.check_token_limit(user_id, model)
@@ -886,6 +923,7 @@ async def client_chat(
                 messages=messages,
                 temperature=request.temperature,
                 max_tokens=request.max_tokens,
+                **({"allow_model_fallback": False} if request.free_only else {}),
             )
             backend = "ollama"
         else:
@@ -902,6 +940,8 @@ async def client_chat(
     # === REGISTERED: Ollama Cloud/local + configured free-quota providers ===
     elif tier == UserTier.REGISTERED:
         if not is_registered_free_model(model):
+            if request.free_only:
+                raise HTTPException(403, "Free model entitlement changed")
             logger.warning("Registered user requested non-free model %s; using local fallback", model)
             model = LOCAL_FALLBACK_MODEL
         limit_check = tier_service.check_token_limit(user_id, model)
@@ -917,6 +957,7 @@ async def client_chat(
                 max_tokens=request.max_tokens,
                 tools=request.tools,
                 tool_choice=request.tool_choice,
+                **({"allow_model_fallback": False} if request.free_only else {}),
             )
             backend = "ollama"
         else:
@@ -942,6 +983,7 @@ async def client_chat(
                 max_tokens=request.max_tokens,
                 tools=request.tools,
                 tool_choice=request.tool_choice,
+                **({"allow_model_fallback": False} if request.free_only else {}),
             )
             backend = "ollama"
         else:
@@ -1097,10 +1139,15 @@ async def client_chat_stream(
     for item in messages:
         _validate_chat_content(item.get("content"))
 
-    model = request.model or get_default_model(tier)
+    model = (await require_strict_free_model(request.model, tier) if request.free_only
+             else request.model or get_default_model(tier))
     if tier == UserTier.GUEST and not is_guest_free_model(model):
+        if request.free_only:
+            raise HTTPException(403, "Free model entitlement changed")
         model = LOCAL_FALLBACK_MODEL
     elif tier == UserTier.REGISTERED and not is_registered_free_model(model):
+        if request.free_only:
+            raise HTTPException(403, "Free model entitlement changed")
         model = LOCAL_FALLBACK_MODEL
 
     is_ollama = model.startswith("ollama/") or tier_service.is_ollama_model(model)
@@ -1179,7 +1226,8 @@ async def client_chat_stream(
 @router.get("/models", response_model=ModelsResponse)
 async def get_client_models(
     authorization: str = Header(None, alias="Authorization"),
-    x_user_id: str = Header(None, alias="X-User-ID")
+    x_user_id: str = Header(None, alias="X-User-ID"),
+    free_only: bool = False,
 ):
     """
     Hole verfügbare Modelle für den Client
@@ -1197,8 +1245,8 @@ async def get_client_models(
     
     config = tier_service.get_tier_info(tier)
 
+    all_models = await registry.list_models()
     if tier == UserTier.GUEST:
-        all_models = await registry.list_models()
         free_cloud = availability_service.filter_available(
             guest_free_model_ids(all_models)
         )
@@ -1206,7 +1254,6 @@ async def get_client_models(
         models.extend(model for model in free_cloud if model not in models)
         backend = "mixed-free"
     elif tier == UserTier.REGISTERED:
-        all_models = await registry.list_models()
         free_cloud = availability_service.filter_available(
             registered_free_model_ids(all_models)
         )
@@ -1214,7 +1261,6 @@ async def get_client_models(
         models.extend(model for model in free_cloud if model not in models)
         backend = "mixed-free"
     else:
-        all_models = await registry.list_models()
         all_ids = chat_capable_model_ids(all_models)
         models = availability_service.filter_available(all_ids)
         for om in FREE_MODELS_OLLAMA:
@@ -1222,8 +1268,10 @@ async def get_client_models(
                 models.append(om)
         backend = "mixed"
 
-    all_models = await registry.list_models()
     by_id = {entry.id: entry for entry in all_models}
+    strict_ids = {entry.id for entry in all_models if strict_free_eligible(entry, tier)}
+    if free_only:
+        models = [mid for mid in models if mid in strict_ids]
     model_details = []
     for model_id in models:
         entry = by_id.get(model_id)
@@ -1232,8 +1280,10 @@ async def get_client_models(
             # Free Endpoint is a NVIDIA Build listing label, not AILinux guest
             # authorization. Clients must not promote it to an entitlement.
             detail["eligible_for_tier"] = True
+            detail["cost_basis"] = free_policy.cost_basis(entry)
+            detail["strict_free_eligible"] = entry.id in strict_ids
             detail["free_badge"] = bool(
-                entry.free_status == "catalog_free"
+                entry.id in strict_ids
                 or (entry.provider == "nvidia" and is_public_free_nvidia_model(entry.id))
             )
             model_details.append(detail)
@@ -1254,7 +1304,8 @@ async def get_client_models(
         models=models,
         model_details=model_details,
         backend=backend,
-        upgrade_available=(tier in (UserTier.GUEST, UserTier.REGISTERED))
+        upgrade_available=(tier in (UserTier.GUEST, UserTier.REGISTERED)),
+        free_only=free_only, strict_free_count=len(strict_ids.intersection(models)),
     )
 
 
