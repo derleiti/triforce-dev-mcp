@@ -115,7 +115,7 @@ TASK_CONFIGS: List[Dict] = [
         "name": "WordPress Content Engine",
         "interval_seconds": 3600,
         "type": "agent_call",
-        "agent": "gemini-mcp",
+        "agent": "aicoder-nim",
         "prompt_template": "content_wp",
         "enabled": True,
         "description": "Stündlicher WordPress-Post via content_agent",
@@ -126,7 +126,7 @@ TASK_CONFIGS: List[Dict] = [
         "name": "Flarum Content Engine",
         "interval_seconds": 7200,
         "type": "agent_call",
-        "agent": "gemini-mcp",
+        "agent": "aicoder-nim",
         "prompt_template": "content_flarum",
         "enabled": True,
         "description": "2-stündlicher Flarum-Discussion-Post via content_agent",
@@ -137,10 +137,10 @@ TASK_CONFIGS: List[Dict] = [
         "name": "Codebase Research Scan",
         "interval_seconds": 21600,
         "type": "agent_call",
-        "agent": "codex-mcp",
+        "agent": "aicoder-research",
         "prompt_template": "research_scan",
         "enabled": True,
-        "description": "6-stündlicher Code-Scan via research_agent → Mail an nova@",
+        "description": "6-stündlicher Code-Scan via research_agent → interner Bericht",
         "on_result": "log_only",
     },
     {
@@ -170,7 +170,7 @@ TASK_CONFIGS: List[Dict] = [
         "name": "Daily Changelog Post",
         "interval_seconds": 86400,
         "type": "agent_call",
-        "agent": "claude-mcp",
+        "agent": "aicoder-nim",
         "prompt": (
             "Schau dir die letzten Git-Commits von heute an (git_ops action=log lines=10) "
             "und erstelle einen WordPress-Post der die wichtigsten Änderungen zusammenfasst. "
@@ -361,7 +361,7 @@ class TaskScheduler:
                     "1. app/services/ — Performance und Fehler-Handling\n"
                     "2. app/routes/ — Security und Validierung\n"
                     "3. app/mcp/ — Tool-Definitionen und Edge-Cases\n\n"
-                    "Sende Findings per Mail an nova@ailinux.me.\n"
+                    "Gib Findings ausschließlich als internen Bericht zurück.\n"
                     "Betreff: [RESEARCH] <Thema>\n"
                     "Maximal 3 Findings pro Scan (Fokus auf High-Impact)."
                 )
@@ -377,7 +377,7 @@ class TaskScheduler:
                 from app.routes.mcp import MCP_HANDLERS
                 agent_call = MCP_HANDLERS.get("agent_call") or MCP_HANDLERS.get("cli-agents_call")
                 if agent_call:
-                    agent_id = task.config.get("agent", "claude-mcp")
+                    agent_id = task.config.get("agent", "aicoder-nim")
                     msg      = prompt.format(date=time.strftime("%Y-%m-%d"))
                     return await asyncio.wait_for(
                         agent_call({"agent_id": agent_id, "message": msg}), timeout=60

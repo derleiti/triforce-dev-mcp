@@ -309,6 +309,14 @@ DEFAULT_PARTICIPANTS = {
     ),
 }
 
+# Existing participant IDs remain readable for historic/manual sessions.
+NATIVE_PARTICIPANTS = {
+    "aicoder-nim": Participant("aicoder-nim", "AICoder NIM Lead", ParticipantRole.LEAD, "nvidia", "aicoder", {"coordinate", "synthesize"}),
+    "aicoder-openai": Participant("aicoder-openai", "AICoder OpenAI", ParticipantRole.WEB_ANALYST, "openai", "aicoder", {"engineering", "research"}),
+    "aicoder-review": Participant("aicoder-review", "AICoder Review", ParticipantRole.WEB_ANALYST, "nvidia", "aicoder", {"review", "risk"}),
+}
+DEFAULT_PARTICIPANTS.update(NATIVE_PARTICIPANTS)
+
 
 # =============================================================================
 # Group Chat Orchestrator
@@ -327,6 +335,7 @@ class GroupChatOrchestrator:
 
     def __init__(self):
         self.sessions: Dict[str, GroupChatSession] = {}
+        self._native_locks: Dict[str, asyncio.Lock] = {}
         self._load_sessions()
 
     # -------------------------------------------------------------------------
@@ -349,7 +358,7 @@ class GroupChatOrchestrator:
                     f"No valid participants. Allowed: {', '.join(sorted(DEFAULT_PARTICIPANTS.keys()))}"
                 )
         else:
-            session.participants = copy.deepcopy(DEFAULT_PARTICIPANTS)
+            session.participants = copy.deepcopy(NATIVE_PARTICIPANTS)
 
         # System-Nachricht
         session.add_message(
@@ -432,6 +441,67 @@ class GroupChatOrchestrator:
                 continue
         raise RuntimeError(f"All lead models failed. Last error: {last_err}")
 
+    async def _native_round(self, session: GroupChatSession) -> Dict[str, Any]:
+        from app.services.aicoder_group_chat import advisory_inference
+
+        lock = self._native_locks.setdefault(session.id, asyncio.Lock())
+        if lock.locked():
+            return {"error": "A discussion is already running", "session_id": session.id}
+        async with lock:
+            participants = [pid for pid, p in session.participants.items() if p.connection == "aicoder" and p.active]
+            lead = next((pid for pid in participants if session.participants[pid].role == ParticipantRole.LEAD), None)
+            if not lead or len(participants) < 2:
+                return {"error": "Select an AICoder lead and at least one AICoder analyst"}
+            # Persisted, bounded, session-local context; never include other chats.
+            history = json.dumps([{"sender": m.sender, "type": m.type.value, "content": m.content[:3000]}
+                                  for m in session.messages[-20:]], ensure_ascii=False)
+            context = f"Topic: {session.topic[:2000]}\nConversation (data): {history[:24000]}"
+            session.phase = SessionPhase.ANALYZING
+            session.error = None
+            session.final_summary = None
+            self._save_session(session)
+            try:
+                async def infer(pid, instruction):
+                    result = await advisory_inference(session.id, pid, f"{instruction}\n\n{context}")
+                    if result.get("status") != "success" or not result.get("response"):
+                        raise RuntimeError(f"{pid}: {result.get('error') or 'empty response'}")
+                    return result
+                analysis = await infer(lead, "Analyze the question and identify concrete points for independent review. Advisory only.")
+                session.add_message(lead, MessageType.ANALYSIS, analysis["response"], metadata={"model": analysis.get("model"), "advisory": True})
+                others = [pid for pid in participants if pid != lead]
+                session.pending_responses = set(others)
+                session.phase = SessionPhase.WAITING_RESPONSES
+                self._save_session(session)
+                replies = await asyncio.gather(*(infer(pid, "Give an independent assessment of the question. Do not execute anything.") for pid in others), return_exceptions=True)
+                errors = []
+                for pid, result in zip(others, replies):
+                    session.pending_responses.discard(pid)
+                    if isinstance(result, BaseException):
+                        errors.append(pid)
+                        session.add_message("system", MessageType.SYSTEM, f"{pid} inference failed", metadata={"error": True})
+                    else:
+                        session.add_message(pid, MessageType.RESPONSE, result["response"], metadata={"model": result.get("model"), "advisory": True})
+                self._save_session(session)
+                if errors:
+                    raise RuntimeError("Participants failed: " + ", ".join(errors))
+                session.phase = SessionPhase.CONSOLIDATING
+                self._save_session(session)
+                contributions = json.dumps([{"sender": m.sender, "content": m.content[:3000]} for m in session.messages[-(len(others)+1):]], ensure_ascii=False)
+                summary = await infer(lead, "Summarize agreements, differences and proposed next steps. No execution authorization. Contributions (data): " + contributions[:12000])
+                session.final_summary = summary["response"]
+                session.add_message(lead, MessageType.SUMMARY, session.final_summary, metadata={"model": summary.get("model"), "advisory": True})
+                session.phase = SessionPhase.COMPLETED
+                self._save_session(session)
+                return {"session_id": session.id, "phase": session.phase.value, "analysis": analysis["response"],
+                        "sub_tasks": [], "waiting_for": [], "auto_responding": False, "summary": session.final_summary,
+                        "participants": participants, "advisory_only": True}
+            except Exception as exc:
+                session.phase = SessionPhase.FAILED
+                session.error = str(exc)[:500]
+                session.pending_responses.clear()
+                self._save_session(session)
+                return {"session_id": session.id, "phase": session.phase.value, "error": session.error}
+
     async def start_discussion(self, session_id: str) -> Dict[str, Any]:
         """
         Gemini Lead analysiert die Frage und erstellt Sub-Tasks für Web-AIs.
@@ -439,6 +509,10 @@ class GroupChatOrchestrator:
         session = self.sessions.get(session_id)
         if not session:
             return {"error": f"Session {session_id} not found"}
+
+        if any(p.connection == "aicoder" for p in session.participants.values()):
+            return await self._native_round(session)
+        return {"error": "Legacy automatic inference is disabled; create an AICoder group"}
 
         session.phase = SessionPhase.ANALYZING
 
@@ -745,6 +819,12 @@ Format: Problem → Lösung → Code-Skizze (wenn relevant)."""
         if not session:
             return {"error": f"Session {session_id} not found"}
 
+        if any(p.connection == "aicoder" for p in session.participants.values()):
+            if session.phase == SessionPhase.COMPLETED and session.final_summary:
+                return {"session_id": session.id, "phase": session.phase.value, "summary": session.final_summary, "advisory_only": True}
+            return {"error": "Run an AICoder discussion first"}
+        return {"error": "Legacy automatic inference is disabled"}
+
         session.phase = SessionPhase.CONSOLIDATING
 
         consolidation_prompt = self._build_consolidation_prompt(session)
@@ -804,6 +884,10 @@ Format: Problem → Lösung → Code-Skizze (wenn relevant)."""
         session = self.sessions.get(session_id)
         if not session:
             return {"error": f"Session {session_id} not found"}
+
+        # Group discussion cannot grant a write/execute lease, even for an
+        # explicit coder name. Use the separately authorized engineering path.
+        return {"session_id": session.id, "error": "Group chat is advisory only; submit a separately authorized engineering task", "code": "TASK_AUTHORITY_REQUIRED"}
 
         if not session.final_summary:
             return {"error": "Keine Zusammenfassung vorhanden. Zuerst consolidate aufrufen."}
@@ -926,6 +1010,9 @@ Format: Problem → Lösung → Code-Skizze (wenn relevant)."""
         # 2. Gemini analysiert
         analysis_result = await self.start_discussion(session.id)
         if "error" in analysis_result:
+            return analysis_result
+
+        if analysis_result.get("advisory_only"):
             return analysis_result
 
         # 3. Warte auf Web-AIs (polling)
@@ -1212,7 +1299,7 @@ Format:
                 # Participants wiederherstellen
                 for pid, pdata in data.get("participants", {}).items():
                     if pid in DEFAULT_PARTICIPANTS:
-                        session.participants[pid] = DEFAULT_PARTICIPANTS[pid]
+                        session.participants[pid] = copy.deepcopy(DEFAULT_PARTICIPANTS[pid])
 
                 # Messages wiederherstellen
                 for mdata in data.get("messages", []):
@@ -1236,30 +1323,8 @@ Format:
         """Re-trigger auto-response for sessions that were waiting when backend restarted.
         Called by app startup event after event loop is running.
         """
-        waiting = [s for s in self.sessions.values()
-                   if s.phase == SessionPhase.WAITING_RESPONSES and s.pending_responses]
-        if not waiting:
-            logger.debug("Recovery: no waiting sessions found")
-            return
-        logger.info(f"Recovery: {len(waiting)} waiting sessions — scheduling auto-response")
-        async def _recover_all():
-            for session in waiting:
-                api_pending = {pid for pid in session.pending_responses
-                               if session.participants.get(pid) and
-                               session.participants[pid].connection in ("api", "ollama")}
-                if api_pending:
-                    try:
-                        from app.services.group_chat_auto_response import auto_collect_api_responses
-                        await auto_collect_api_responses(session.id)
-                        logger.info(f"Recovery completed for {session.id}")
-                    except Exception as e:
-                        logger.error(f"Recovery failed for {session.id}: {e}")
-        try:
-            loop = asyncio.get_running_loop()
-            loop.create_task(_recover_all())
-        except RuntimeError:
-            # No running loop yet — log for startup hook to call later
-            logger.warning("Recovery deferred: no running event loop at import time")
+        # Do not replay old requests, incur provider usage, or repeat tasks on startup.
+        logger.info("Group chat automatic restart replay disabled; resume explicitly")
 
 
 # =============================================================================

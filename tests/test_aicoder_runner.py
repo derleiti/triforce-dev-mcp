@@ -308,6 +308,7 @@ def _configure_idle_provider_test(monkeypatch, tmp_path: Path, *, profile_cursor
         home.mkdir(parents=True, exist_ok=True)
         return home
 
+    monkeypatch.setattr(idle_worker, "DEFAULT_PROFILES", ("codex-mcp", "claude-mcp", "gemini-mcp", "opencode-mcp"))
     models = {
         "codex-mcp": "account:chatgpt/gpt-5.6-terra",
         "claude-mcp": "account:claude/sonnet",

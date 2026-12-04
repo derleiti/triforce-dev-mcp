@@ -3,7 +3,7 @@
 The router is intentionally cheap: routing a small task must never require
 another LLM call.  Native CLI agents handle ordinary reads/fixes directly;
 AICoder is reserved for genuinely multi-step coding work and team runtime is
-reserved for explicit requests or high-complexity tasks.
+disabled for TriForce-managed AICoder agents.
 """
 from __future__ import annotations
 
@@ -66,6 +66,7 @@ def classify_agent_task(
     *,
     requested_mode: str | AgentExecutionMode | None = None,
     supports_direct: bool = True,
+    supports_team: bool = False,
 ) -> TaskRoutingDecision:
     """Choose the cheapest execution mode that safely fits *message*.
 
@@ -77,12 +78,14 @@ def classify_agent_task(
 
     if requested is not AgentExecutionMode.AUTO:
         mode = requested
+        if mode is AgentExecutionMode.TEAM and not supports_team:
+            return TaskRoutingDecision(AgentExecutionMode.AICODER, 0, ("nested team runtime disabled",))
         if mode is AgentExecutionMode.DIRECT and not supports_direct:
             return TaskRoutingDecision(AgentExecutionMode.AICODER, 0, ("direct runtime unavailable",))
         return TaskRoutingDecision(mode, 0, ("explicit execution mode",))
 
     if _EXPLICIT_TEAM.search(text):
-        return TaskRoutingDecision(AgentExecutionMode.TEAM, 10, ("explicit team request",))
+        return TaskRoutingDecision(AgentExecutionMode.TEAM if supports_team else AgentExecutionMode.AICODER, 10, ("explicit team request" if supports_team else "nested team runtime disabled",))
     if _EXPLICIT_AICODER.search(text):
         return TaskRoutingDecision(AgentExecutionMode.AICODER, 6, ("explicit AICoder request",))
     if _EXPLICIT_DIRECT.search(text):
@@ -105,7 +108,7 @@ def classify_agent_task(
 
     if not supports_direct:
         return TaskRoutingDecision(AgentExecutionMode.AICODER, score, tuple(reasons or ["direct runtime unavailable"]))
-    if score >= 8:
+    if score >= 8 and supports_team:
         return TaskRoutingDecision(AgentExecutionMode.TEAM, score, tuple(reasons))
     if score >= 4:
         return TaskRoutingDecision(AgentExecutionMode.AICODER, score, tuple(reasons))

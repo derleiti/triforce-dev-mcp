@@ -381,6 +381,22 @@ BUILTIN_AICODER_PROFILE_DEFAULTS: Dict[str, Dict[str, Any]] = {
     "mistral-mcp": {"model": "mistral/mistral-medium-latest", "approval_mode": "autopilot"},
 }
 
+# Only live-qualified models enter the new default pool. Optional providers
+# remain operator-configurable after independent inference qualification.
+NATIVE_POOL = {
+    "aicoder-openai": ("account:chatgpt/gpt-5.6-terra", "implementation_agent"),
+    "aicoder-nim": ("nvidia/nvidia/nemotron-3.5-lightning-30b-a3b", "swarm_coordinator"),
+    "aicoder-research": ("account:chatgpt/gpt-5.6-terra", "research_agent"),
+    "aicoder-support": ("nvidia/nvidia/nemotron-3.5-lightning-30b-a3b", "support_agent"),
+    "aicoder-ops": ("account:chatgpt/gpt-5.6-terra", "ops_worker"),
+    "aicoder-review": ("nvidia/nvidia/nemotron-3.5-lightning-30b-a3b", "research_agent"),
+}
+for _id, (_model, _role) in NATIVE_POOL.items():
+    DEFAULT_AGENTS.append({"agent_id": _id, "agent_type": "aicoder", "name": _id,
+                           "command": ["/usr/bin/aicoder"], "runtime": "aicoder", "env": {}})
+    BUILTIN_AICODER_PROFILE_DEFAULTS[_id] = {"model": _model, "approval_mode": "never",
+        "role": _role, "enabled_tools": [], "tool_mode": "off"}
+
 
 def _ensure_builtin_aicoder_profiles(
     profile_root: str | Path = TRISTAR_DIR / "agents" / "profiles",
@@ -402,11 +418,14 @@ def _ensure_builtin_aicoder_profiles(
             "workspace": workspace,
             "team_mode": "off",
             "approval_mode": defaults["approval_mode"],
-            "system_prompt": build_agent_system_prompt(agent_id),
+            "system_prompt": build_agent_system_prompt(defaults.get("role", agent_id)),
             "system_prompt_source": "triforce",
             "system_prompt_version": 2,
             "timeout": 180,
         }
+        for key in ("enabled_tools", "tool_mode"):
+            if key in defaults:
+                payload[key] = defaults[key]
         tmp = path.with_name(path.name + ".tmp")
         tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         os.chmod(tmp, 0o600)
@@ -1026,7 +1045,7 @@ class AgentController:
         routing = classify_agent_task(
             message,
             requested_mode=execution_mode,
-            supports_direct=instance.config.agent_type != AgentType.AICODER,
+            supports_direct=not uses_aicoder_runtime,
         )
         direct_one_shot = uses_aicoder_runtime and routing.mode == AgentExecutionMode.DIRECT
 
@@ -1041,7 +1060,7 @@ class AgentController:
                             agent_id,
                             message,
                             timeout_override=timeout,
-                            team_mode_override="on" if routing.mode == AgentExecutionMode.TEAM else "off",
+                            team_mode_override="off",
                         )
                 try:
                     notification = await record_aicoder_run(result)

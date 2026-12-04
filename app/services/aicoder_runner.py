@@ -423,8 +423,8 @@ class AICoderRunner:
         command = [*launch_prefix, "agent", effective_prompt, "--json-events"]
         if model:
             command += ["--model", model]
-        if team_mode:
-            command += ["--team-mode", team_mode]
+        # TriForce orchestrates agents itself; never start nested AICoder teams.
+        command += ["--team-mode", "off"]
 
         env = os.environ.copy()
         env.update(extra_env or {})
@@ -590,7 +590,7 @@ async def run_profile(
 ) -> AICoderRunResult:
     profile = load_profile(profile_id, profile_root)
     home = prepare_instance_home(profile_id, source_home=source_home, instance_root=instance_root)
-    apply_profile_state(home, profile)
+    apply_profile_state(home, {**profile, "team_mode": "off"})
     workspace = Path(str(profile.get("workspace") or "/home/zombie/workspace/triforce")).resolve()
     effective_timeout = int(timeout_override or profile.get("timeout") or 120)
     return await (runner or AICoderRunner()).run(
@@ -600,6 +600,6 @@ async def run_profile(
         workspace=workspace,
         home=home,
         timeout=effective_timeout,
-        team_mode=(team_mode_override if team_mode_override is not None else str(profile.get("team_mode") or "") or None),
+        team_mode="off",
         system_prompt=str(profile.get("system_prompt") or ""),
     )

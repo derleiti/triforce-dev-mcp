@@ -29,7 +29,7 @@ STATE_LOCK_FILE = Path(os.environ.get("TRISTAR_IDLE_STATE_LOCK_FILE", str(TRISTA
 WORKER_LOCK_FILE = Path(os.environ.get("TRISTAR_IDLE_WORKER_LOCK_FILE", str(TRISTAR_DIR / "agents" / "idle-worker.lock")))
 SNAPSHOT_ROOT = Path(os.environ.get("TRISTAR_IDLE_SNAPSHOT_ROOT", str(TRISTAR_DIR / "agents" / "idle-snapshots")))
 READ_ONLY_TOOLS = ["file_read", "file_tree", "code_read", "code_tree", "code_search", "code_grep"]
-DEFAULT_PROFILES = ("codex-mcp", "claude-mcp", "gemini-mcp", "opencode-mcp")
+DEFAULT_PROFILES = ("aicoder-openai", "aicoder-nim", "aicoder-research", "aicoder-review")
 
 
 _PROVIDER_FALLBACK_MARKERS = (
@@ -344,7 +344,7 @@ async def run_idle_once(*, workspace: str | Path = DEFAULT_WORKSPACE, profile_id
                 async with lease_coordinator.idle(str(root), provider):
                     home = prepare_instance_home(f"idle-{candidate}")
                     isolated = dict(profile)
-                    isolated.update({"workspace": str(snapshot), "enabled_tools": READ_ONLY_TOOLS, "approval_mode": "never", "team_mode": "off"})
+                    isolated.update({"workspace": str(snapshot), "enabled_tools": READ_ONLY_TOOLS, "approval_mode": "never", "team_mode": "off", "tool_mode": "off"})
                     apply_profile_state(home, isolated)
                     result = await AICoderRunner().run(
                         profile_id=f"idle-{candidate}", prompt=prompt, model=model or None,

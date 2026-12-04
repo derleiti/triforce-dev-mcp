@@ -153,6 +153,8 @@ async def auto_collect_api_responses(session_id: str) -> Dict[str, Any]:
     if not session:
         return {"error": f"Session {session_id} not found"}
 
+    return {"collected": 0, "status": "disabled", "reason": "Use an explicit AICoder discussion round"}
+
     # Nur API-Agents die noch pending sind
     api_pending = {
         pid for pid in session.pending_responses

@@ -389,7 +389,7 @@ class AgentSpawner:
         self,
         topic:         str,
         custom_prompt: str,
-        agent_id:      str = "claude-mcp",
+        agent_id:      str = "aicoder-support",
         model_id:      Optional[str] = None,
     ) -> Dict:
         session_id = f"user-{uuid.uuid4().hex[:8]}"
@@ -423,28 +423,19 @@ class AgentSpawner:
             if not session.agent_id:
                 raise ValueError(f"agent_id fehlt für Session {session.session_id}")
 
-            init_msg = (
-                f"[SYSTEM_INIT]\n{session.system_prompt}\n[/SYSTEM_INIT]\n\n"
-                f"Session-ID: {session.session_id}\n"
-                f"Bestätige mit 'BEREIT' und warte auf die Aufgabe."
-            )
-            result = await agent_call({"agent_id": session.agent_id, "message": init_msg})
-            session.messages.append({"role": "system_init", "content": init_msg,
-                                      "result": str(result)[:200]})
-            session.status = "initialized"
-            logger.info(f"Session {session.session_id}: {session.agent_id} initialisiert")
-
-            await asyncio.sleep(3)
-
+            # AICoder calls are independent: include role and task in one request.
             investigation = self._build_investigation_prompt(session.issue_type, initial_context)
-            result2 = await agent_call({"agent_id": session.agent_id, "message": investigation})
-            response_text = str(result2) if result2 else ""
-            session.messages.append({"role": "investigation", "content": investigation,
-                                      "result": response_text[:500]})
-            session.last_response = response_text  # für Content-Engine abrufbar
-            session.status   = "working"
+            prompt = f"[Role]\n{session.system_prompt}\n[Task]\n{investigation}"
+            result2 = await agent_call({"agent_id": session.agent_id, "message": prompt, "execution_mode": "aicoder"})
+            if not isinstance(result2, dict) or result2.get("status") != "success":
+                session.status = "error"
+                session.last_response = str(result2)[:500]
+                return
+            response_text = str(result2.get("response", ""))
+            session.messages.append({"role": "investigation", "content": investigation, "result": response_text[:12000]})
+            session.last_response = response_text
+            session.status = "working"
             session.last_active = time.time()
-            logger.info(f"Session {session.session_id}: Auftrag gesendet, Agent arbeitet")
 
             # TASK_COMPLETE Signal — Agent hat Aufgabe abgeschlossen
             if "TASK_COMPLETE" in response_text:
@@ -474,21 +465,21 @@ class AgentSpawner:
 
     def _select_agent(self, issue_type: str) -> str:
         mapping = {
-            "bug_hunter":           "opencode-coder",
-            "code_analyst":         "opencode-coder",
-            "research_agent":       "opencode-reasoning",
-            "implementation_agent": "opencode-coder",
-            "ops_handler":          "claude-mcp",
-            "system_error":         "claude-mcp",
-            "support_handler":      "claude-mcp",
-            "support_agent":        "claude-mcp",
-            "marketing_agent":      "claude-mcp",
-            "content_agent":        "gemini-mcp",
-            "swarm_coordinator":   "gemini-mcp",
-            "swarm_needed":        "gemini-mcp",
-            "user_specialist":      "claude-mcp",
+            "bug_hunter":           "aicoder-openai",
+            "code_analyst":         "aicoder-openai",
+            "research_agent":       "aicoder-research",
+            "implementation_agent": "aicoder-openai",
+            "ops_handler":          "aicoder-ops",
+            "system_error":         "aicoder-ops",
+            "support_handler":      "aicoder-support",
+            "support_agent":        "aicoder-support",
+            "marketing_agent":      "aicoder-support",
+            "content_agent":        "aicoder-nim",
+            "swarm_coordinator":   "aicoder-nim",
+            "swarm_needed":        "aicoder-nim",
+            "user_specialist":      "aicoder-support",
         }
-        return mapping.get(issue_type, "claude-mcp")
+        return mapping.get(issue_type, "aicoder-support")
 
     # ── Session Management ────────────────────────────────────────────────────
 
@@ -631,7 +622,7 @@ async def init_system_agents() -> dict:
     """Initialisiert Tier-1 Agents mit System-Prompts. Aufgerufen aus main.py."""
     spawner = get_agent_spawner()
     results = {}
-    for agent_id in ("claude-mcp", "gemini-mcp", "codex-mcp"):
+    for agent_id in ("aicoder-ops", "aicoder-nim", "aicoder-openai"):
         try:
             prompt = build_agent_system_prompt(
                 agent_id,

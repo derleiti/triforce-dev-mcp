@@ -147,112 +147,29 @@ def test_initialize_reconciles_defaults_and_profiles_in_own_data_dir(tmp_path):
         asyncio.run(controller.shutdown())
 
 
-def test_native_cli_profile_auto_routes_simple_task_direct_without_aicoder(tmp_path):
+def test_aicoder_profile_never_bypasses_runner(tmp_path):
     controller = AgentController(data_dir=str(tmp_path / "agents"))
     controller._initialized = True
     controller.agents["gemini-mcp"] = AgentInstance(config=AgentConfig(
         agent_id="gemini-mcp", agent_type=AgentType.GEMINI, name="Gemini",
-        command=["/home/zombie/workspace/triforce/triforce/bin/agy-triforce"], runtime="aicoder",
-        working_dir=str(tmp_path),
+        command=["/home/zombie/workspace/triforce/triforce/bin/agy-triforce"],
+        runtime="aicoder", working_dir=str(tmp_path),
     ))
-
-    class FakeProcess:
-        returncode = 0
-        async def communicate(self):
-            return b"DIRECT_OK", b""
-        def kill(self):
-            pass
-
-    async def fake_create(*args, **kwargs):
-        return FakeProcess()
-
-    async def forbidden_run_profile(*args, **kwargs):
-        raise AssertionError("simple task must not start AICoder")
-
-    with patch("app.services.tristar.agent_controller.asyncio.create_subprocess_exec", fake_create), \
-         patch("app.services.tristar.agent_controller.load_profile", return_value={"id": "gemini-mcp", "model": "account:gemini/test"}), \
-         patch("app.services.tristar.agent_controller.query_account_provider_quota", return_value={"quota_exhausted": False}), \
-         patch("app.services.tristar.agent_controller.run_profile", forbidden_run_profile):
-        result = asyncio.run(controller.call_agent("gemini-mcp", "lies README.md", timeout=45))
-
-    assert result["status"] == "success"
-    assert result["response"] == "DIRECT_OK"
-    assert result["routing"]["mode"] == "direct"
-
-
-def test_gemini_direct_print_timeout_is_not_reported_as_success(tmp_path):
-    controller = AgentController(data_dir=str(tmp_path / "agents"))
-    controller._initialized = True
-    controller.agents["gemini-mcp"] = AgentInstance(config=AgentConfig(
-        agent_id="gemini-mcp", agent_type=AgentType.GEMINI, name="Gemini",
-        command=["/home/zombie/workspace/triforce/triforce/bin/agy-triforce"], runtime="aicoder",
-        working_dir=str(tmp_path),
-    ))
-
-    class FakeProcess:
-        returncode = 0
-        async def communicate(self):
-            return b"[agy] print timeout after 40s with turn in progress; returning partial output", b""
-        def kill(self):
-            pass
-
-    async def fake_create(*args, **kwargs):
-        return FakeProcess()
-
-    with patch("app.services.tristar.agent_controller.asyncio.create_subprocess_exec", fake_create), \
-         patch("app.services.tristar.agent_controller.load_profile", return_value={"id": "gemini-mcp", "model": "account:gemini/test"}), \
-         patch("app.services.tristar.agent_controller.query_account_provider_quota", return_value={"quota_exhausted": False}):
-        result = asyncio.run(controller.call_agent("gemini-mcp", "lies README.md", timeout=45))
-
-    assert result["status"] == "timeout"
-    assert "print timeout after 40s" in result["error"]
-    assert result["routing"]["mode"] == "direct"
-
-
-
-def test_gemini_direct_quota_preflight_fails_fast_without_starting_provider(tmp_path):
-    controller = AgentController(data_dir=str(tmp_path / "agents"))
-    controller._initialized = True
-    controller.agents["gemini-mcp"] = AgentInstance(config=AgentConfig(
-        agent_id="gemini-mcp", agent_type=AgentType.GEMINI, name="Gemini",
-        command=["/home/zombie/workspace/triforce/triforce/bin/agy-triforce"], runtime="aicoder",
-        working_dir=str(tmp_path),
-    ))
-
     async def forbidden_create(*args, **kwargs):
-        raise AssertionError("quota-limited provider must not be started")
+        raise AssertionError("AICoder profile must not launch legacy CLI")
+    async def fake_run(profile_id, prompt, **kwargs):
+        return AICoderRunResult(profile_id=profile_id, status="success", response="NATIVE_OK")
+    with patch("app.services.tristar.agent_controller.asyncio.create_subprocess_exec", forbidden_create), \
+         patch("app.services.tristar.agent_controller.run_profile", fake_run), \
+         patch("app.services.tristar.agent_controller.record_aicoder_run", return_value={}):
+        for mode, prompt in [("auto", "lies README.md"), ("direct", "check status"), ("auto", "/direct check status")]:
+            result = asyncio.run(controller.call_agent("gemini-mcp", prompt, timeout=45, execution_mode=mode))
+            assert result["status"] == "success"
+            assert result["response"] == "NATIVE_OK"
+            assert result["routing"]["mode"] == "aicoder"
 
-    quota = {
-        "quota_exhausted": True,
-        "quota_retry_after_seconds": 3600,
-        "quota_reset_at": "2026-09-12T12:00:00+02:00",
-    }
-    notification = {"kind": "quota_limited", "emitted": True, "mailed": False}
-    profile = {"id": "gemini-mcp", "model": "account:gemini/gemini-3.8-flash-high"}
 
-    with patch("app.services.tristar.agent_controller.query_account_provider_quota", return_value=quota), \
-         patch("app.services.tristar.agent_controller.load_profile", return_value=profile), \
-         patch("app.services.tristar.agent_controller.record_agent_quota_limited", return_value=notification) as record_quota, \
-         patch("app.services.tristar.agent_controller.asyncio.create_subprocess_exec", forbidden_create), \
-         patch("app.services.model_availability.availability_service.mark_quota_exhausted") as mark_quota:
-        result = asyncio.run(controller.call_agent("gemini-mcp", "lies README.md", timeout=45))
-
-    assert result["status"] == "error"
-    assert result["error_code"] == "quota_exhausted"
-    assert result["provider"] == "gemini"
-    assert result["model"] == "account:gemini/gemini-3.8-flash-high"
-    assert result["quota_retry_after_seconds"] == 3600
-    assert result["quota_reset_at"] == "2026-09-12T12:00:00+02:00"
-    assert result["routing"]["mode"] == "direct"
-    assert result["notification"]["kind"] == "quota_limited"
-    mark_quota.assert_called_once_with(
-        "account:gemini/gemini-3.8-flash-high",
-        "Gemini/Antigravity quota exhausted until 2026-09-12T12:00:00+02:00",
-        retry_after_seconds=3600,
-    )
-    record_quota.assert_awaited_once()
-
-def test_native_cli_profile_explicit_team_routes_aicoder_team_on(tmp_path):
+def test_native_cli_profile_explicit_team_routes_aicoder_single(tmp_path):
     controller = AgentController(data_dir=str(tmp_path / "agents"))
     controller._initialized = True
     controller.agents["gemini-mcp"] = AgentInstance(config=AgentConfig(
@@ -271,8 +188,8 @@ def test_native_cli_profile_explicit_team_routes_aicoder_team_on(tmp_path):
         result = asyncio.run(controller.call_agent("gemini-mcp", "team run: refaktor das Modul", timeout=45))
 
     assert result["status"] == "success"
-    assert result["routing"]["mode"] == "team"
-    assert seen["team_mode_override"] == "on"
+    assert result["routing"]["mode"] == "aicoder"
+    assert seen["team_mode_override"] == "off"
 
 
 def test_cli_agent_memory_records_lifecycle_without_prompt_leak(tmp_path):
@@ -367,3 +284,25 @@ def test_local_summary_opt_in_requires_explicit_agent_allowlist(monkeypatch, tmp
         assert queued.call_count == 1
         asyncio.run(controller.call_agent("codex-mcp", "metadata only"))
         assert queued.call_count == 1
+
+
+def test_native_pool_profiles_are_bounded_and_do_not_overwrite_operator(tmp_path):
+    import json
+    from app.services.tristar.agent_controller import NATIVE_POOL, _ensure_builtin_aicoder_profiles
+    _ensure_builtin_aicoder_profiles(tmp_path, workspace=str(tmp_path))
+    for agent_id, (model, _) in NATIVE_POOL.items():
+        data = json.loads((tmp_path / (agent_id + '.json')).read_text())
+        assert data['model'] == model
+        assert data['enabled_tools'] == []
+        assert data['tool_mode'] == 'off'
+        assert data['team_mode'] == 'off'
+    p = tmp_path / 'aicoder-nim.json'
+    p.write_text('{"id":"aicoder-nim","model":"operator-choice"}')
+    _ensure_builtin_aicoder_profiles(tmp_path)
+    assert json.loads(p.read_text())['model'] == 'operator-choice'
+
+
+def test_triforce_router_never_automatically_enables_team():
+    from app.services.aicoder_task_router import classify_agent_task, AgentExecutionMode
+    for mode, prompt in [("team", "test"), ("auto", "/team test"), ("auto", "repo-wide migration security regression deployment")]:
+        assert classify_agent_task(prompt, requested_mode=mode, supports_direct=False).mode == AgentExecutionMode.AICODER

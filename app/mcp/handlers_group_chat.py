@@ -166,7 +166,7 @@ async def handle_group_chat_create(params: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "ok": True,
         "session": session.to_dict(),
-        "hint": f"Session {session.id} erstellt. Nutze group_chat_ask um Gemini die Analyse starten zu lassen.",
+        "hint": f"Session {session.id} erstellt. Nutze group_chat_ask um die AICoder-Diskussion zu starten.",
     }
 
 
