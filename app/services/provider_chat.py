@@ -235,6 +235,7 @@ async def _post(
     headers: dict[str, str],
     payload: dict[str, Any],
     timeout: float,
+    *, retry_controls: bool = True,
 ) -> dict[str, Any]:
     """Retry safely when a model rejects sampling controls or native tools."""
     async with httpx.AsyncClient(timeout=timeout) as client:
@@ -253,12 +254,12 @@ async def _post(
                 "error": "provider_unreachable", "provider": provider,
                 "retryable": True, "retry_after": 5,
             }) from exc
-        if _sampling_parameters_rejected(response):
+        if retry_controls and _sampling_parameters_rejected(response):
             current = dict(current)
             for key in ("temperature", "top_p", "top_k"):
                 current.pop(key, None)
             response = await client.post(url, headers=headers, json=current)
-        if response.status_code in (400, 404, 422) and current.get("tools"):
+        if retry_controls and response.status_code in (400, 404, 422) and current.get("tools"):
             current = dict(current)
             for key in ("tools", "tool_choice", "parallel_tool_calls"):
                 current.pop(key, None)
@@ -586,6 +587,8 @@ async def _cohere(
 async def _compatible(
     provider: str, model: str, messages: list[dict], tools: list[dict],
     tool_choice: Any, temperature: float | None, max_tokens: int,
+    *, nvidia_compact_json: bool = False,
+    nvidia_json_schema: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     settings = get_settings()
     configs = {
@@ -616,6 +619,20 @@ async def _compatible(
     if provider == "openrouter":
         headers.update({"HTTP-Referer": "https://ailinux.me", "X-Title": "AILinux ai-coder"})
     payload: dict[str, Any] = {"model": model, "messages": messages, "max_tokens": max_tokens}
+    if nvidia_compact_json:
+        if provider != "nvidia" or model not in {
+            "nvidia/nemotron-3.5-lightning-30b-a3b",
+            "nvidia/nemotron-3-ultra-550b-a55b",
+        } or tools:
+            raise ValueError("Compact NVIDIA JSON mode is restricted to tool-free Nemotron requests")
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
+        payload["response_format"] = (
+            {"type": "json_object"} if nvidia_json_schema is None else
+            {"type": "json_schema", "json_schema": {
+                "name": "compact_decision", "strict": True,
+                "schema": nvidia_json_schema,
+            }}
+        )
     if provider == "nvidia" and model.startswith("openai/gpt-oss"):
         effort = os.getenv("NVIDIA_REASONING_EFFORT", "low").strip().lower()
         if effort in {"low", "medium", "high"}:
@@ -630,6 +647,7 @@ async def _compatible(
         data = await _post(
             provider, base.rstrip("/") + "/chat/completions",
             headers, payload, timeout,
+            **({"retry_controls": False} if nvidia_compact_json else {}),
         )
     except HTTPException as exc:
         if provider == "github" and exc.status_code in (401, 403, 404) and _key(
@@ -683,9 +701,15 @@ async def chat_completion(
     max_tokens: int = 4096,
     tools: Iterable[dict[str, Any]] | None = None,
     tool_choice: Any = "auto",
+    nvidia_compact_json: bool = False,
+    nvidia_json_schema: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Call any chat registry provider and normalize text, tools and usage."""
     provider = model_info.provider
+    if nvidia_json_schema is not None and not nvidia_compact_json:
+        raise ValueError("JSON schema requires compact mode")
+    if nvidia_compact_json and provider != "nvidia":
+        raise ValueError("Compact JSON mode requires NVIDIA")
     model = _model(request_model, provider)
     schemas = normalize_tools(tools)
     if provider == "openai":
@@ -703,7 +727,9 @@ async def chat_completion(
         "fireworks", "huggingface", "github", "kimi",
     }:
         return await _compatible(
-            provider, model, messages, schemas, tool_choice, temperature, max_tokens
+            provider, model, messages, schemas, tool_choice, temperature, max_tokens,
+            **({"nvidia_compact_json": True, "nvidia_json_schema": nvidia_json_schema}
+               if nvidia_compact_json else {}),
         )
     raise HTTPException(400, f"Provider not supported by ai-coder chat: {provider}")
 
