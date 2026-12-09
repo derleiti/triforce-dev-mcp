@@ -1,0 +1,262 @@
+"""Loopback-only AudioSocket telephone pilot. No private history or tools."""
+import asyncio
+import collections
+import hmac
+import json
+import logging
+import os
+from pathlib import Path
+import struct
+import time
+import uuid
+
+ROOT = Path(__file__).resolve().parents[2]
+VOICE = ROOT / 'integrations/ailinux-discord-voice-mcp'
+PROMPTS = Path('/var/lib/triforce-phone/prompts')
+PIN_FILE = Path('/var/lib/triforce-phone/pin')
+MODEL_DIR = Path.home() / '.cache/ailinux-discord-voice-model-stage/models--Systran--faster-whisper-small/snapshots/536b0662742c02347bc0e980a01041f333bce120'
+PORT = 9019
+FRAME = 320
+MAX_TURNS = 10
+MAX_CALL_SECONDS = 480
+LOG = logging.getLogger('nova-phone')
+
+
+def packet(kind, payload=b''):
+    return struct.pack('!BH', kind, len(payload)) + payload
+
+
+async def receive(reader):
+    kind, length = struct.unpack('!BH', await reader.readexactly(3))
+    if length > 8192:
+        raise ValueError('Oversize frame')
+    return kind, await reader.readexactly(length)
+
+
+async def child(args, input_data=None, timeout=35):
+    proc = await asyncio.create_subprocess_exec(*map(str, args), stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(input_data), timeout)
+        if proc.returncode != 0:
+            if input_data is not None:
+                try:
+                    detail = json.loads(out).get('error', '')
+                except (ValueError, AttributeError):
+                    detail = ''
+                if isinstance(detail, str) and detail.isidentifier() and len(detail) < 70:
+                    LOG.warning('chat subprocess failed: %s', detail)
+            else:
+                LOG.warning('audio subprocess failed: %s', Path(str(args[0])).name)
+            raise RuntimeError('Child failed')
+        return out
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+
+
+async def synthesize(text):
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix='nova-phone-') as tmp:
+        mp3 = Path(tmp) / 'speech.mp3'
+        await child([os.sys.executable, VOICE / 'tts.py', mp3, text[:380]], timeout=30)
+        return await child(['/usr/bin/ffmpeg', '-nostdin', '-v', 'error', '-i', mp3,
+                            '-ac', '1', '-ar', '8000', '-f', 's16le', 'pipe:1'], timeout=10)
+
+
+class Bridge:
+    def __init__(self, pin, recognize, chat, speak=synthesize):
+        self.pin = pin
+        self.recognize = recognize
+        self.chat = chat
+        self.speak = speak
+        self.active = False
+        self.failures = collections.deque()
+
+    async def handle(self, reader, writer):
+        now = time.monotonic()
+        while self.failures and now - self.failures[0] > 600:
+            self.failures.popleft()
+        if self.active or len(self.failures) >= 5:
+            writer.close()
+            await writer.wait_closed()
+            return
+        self.active = True
+        try:
+            await asyncio.wait_for(self.session(reader, writer), MAX_CALL_SECONDS)
+        except (asyncio.IncompleteReadError, ConnectionError, asyncio.TimeoutError):
+            pass
+        except Exception as exc:
+            LOG.warning('call ended: %s', type(exc).__name__)
+        finally:
+            self.active = False
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except ConnectionError:
+                pass
+
+    async def session(self, reader, writer):
+        kind, data = await asyncio.wait_for(receive(reader), 5)
+        if kind != 1 or len(data) != 16:
+            return
+        uuid.UUID(bytes=data)
+        digits = asyncio.Queue(maxsize=32)
+        audio = asyncio.Queue(maxsize=150)
+        ended = asyncio.Event()
+        listening = False
+
+        async def collect():
+            try:
+                while True:
+                    typ, payload = await receive(reader)
+                    if typ in (0, 255):
+                        break
+                    if typ == 3 and len(payload) == 1 and not digits.full():
+                        digits.put_nowait(payload.decode('ascii', errors='ignore'))
+                    if listening and typ == 16 and len(payload) % 2 == 0 and not audio.full():
+                        audio.put_nowait(payload)
+            except (asyncio.IncompleteReadError, ConnectionError, ValueError):
+                pass
+            finally:
+                ended.set()
+                if not digits.full():
+                    digits.put_nowait('')
+                if not audio.full():
+                    audio.put_nowait(b'')
+
+        pump = asyncio.create_task(collect())
+
+        async def play(pcm):
+            if not pcm:
+                return
+            deadline = time.monotonic()
+            for i in range(0, len(pcm), FRAME):
+                if ended.is_set():
+                    return
+                part = pcm[i:i+FRAME].ljust(FRAME, b'\x00')
+                writer.write(packet(16, part))
+                await writer.drain()
+                deadline += 0.02
+                await asyncio.sleep(max(0, deadline - time.monotonic()))
+
+        async def prompt(name):
+            await play((PROMPTS / (name + '.pcm')).read_bytes())
+
+        async def utterance():
+            import numpy as np
+            nonlocal listening
+            listening = True
+            while not audio.empty():
+                audio.get_nowait()
+            chunks = []
+            voiced = 0
+            quiet = 0
+            start = time.monotonic()
+            try:
+                while not ended.is_set() and time.monotonic() - start < 25:
+                    data = await asyncio.wait_for(audio.get(), 5)
+                    if not data:
+                        break
+                    samples = np.frombuffer(data, dtype='<i2').astype('float32')
+                    ms = len(samples) / 8
+                    rms = float(np.sqrt(np.mean(samples*samples))) if len(samples) else 0
+                    if rms > 380:
+                        voiced += ms
+                        quiet = 0
+                        chunks.append(data)
+                    elif chunks:
+                        quiet += ms
+                        chunks.append(data)
+                    if voiced > 240 and quiet >= 850:
+                        break
+                    if sum(map(len, chunks)) >= 192000:
+                        break
+                return b''.join(chunks) if voiced >= 240 else b''
+            finally:
+                listening = False
+
+        try:
+            await prompt('pin')
+            entered = ''
+            confirmed = False
+            deadline = time.monotonic() + 30
+            try:
+                for _ in range(10):
+                    digit = await asyncio.wait_for(digits.get(), max(0.01, deadline-time.monotonic()))
+                    if digit == '#':
+                        confirmed = True
+                        break
+                    if not digit or digit not in '0123456789':
+                        break
+                    entered += digit
+            except asyncio.TimeoutError:
+                pass
+            if not confirmed or not hmac.compare_digest(entered, self.pin):
+                self.failures.append(time.monotonic())
+                await prompt('denied')
+                return
+            LOG.info('authenticated telephone session')
+            await prompt('ready')
+            history = []
+            for _ in range(MAX_TURNS):
+                if ended.is_set():
+                    break
+                pcm = await utterance()
+                if not pcm:
+                    break
+                question = await asyncio.to_thread(self.recognize, pcm)
+                if ended.is_set():
+                    break
+                if not question:
+                    await prompt('repeat')
+                    continue
+                history.append({'role':'user','content':question[:550]})
+                try:
+                    LOG.info('voice chat started')
+                    answer = await self.chat(history)
+                    LOG.info('voice chat completed')
+                    history.append({'role':'assistant','content':answer[:550]})
+                    pcm_reply = await self.speak(answer)
+                    LOG.info('voice synthesis completed')
+                    await play(pcm_reply)
+                    LOG.info('voice turn completed')
+                except Exception as exc:
+                    LOG.warning('voice turn failed: %s', type(exc).__name__)
+                    await prompt('error')
+                    break
+            if not ended.is_set():
+                writer.write(packet(0))
+                await writer.drain()
+        finally:
+            pump.cancel()
+            await asyncio.gather(pump, return_exceptions=True)
+
+
+async def main():
+    from faster_whisper import WhisperModel
+    import numpy as np
+    pin = PIN_FILE.read_text().strip()
+    if len(pin) != 8 or not pin.isascii() or not pin.isdigit():
+        raise RuntimeError('Invalid phone PIN configuration')
+    model = WhisperModel(str(MODEL_DIR), device='cpu', compute_type='int8', cpu_threads=4, local_files_only=True)
+    def recognize(pcm):
+        samples = np.frombuffer(pcm, dtype='<i2').astype('float32') / 32768
+        if len(samples) < 2000:
+            return ''
+        samples = np.interp(np.arange(2*len(samples))/2, np.arange(len(samples)), samples).astype('float32')
+        segments, _ = model.transcribe(samples, language='de', beam_size=3, condition_on_previous_text=False, no_speech_threshold=0.65)
+        return ' '.join(s.text.strip() for s in segments if s.no_speech_prob < 0.8)[:550].strip()
+    async def chat(history):
+        out = await child([ROOT/'.venv/bin/python', ROOT/'integrations/ailinux-phone-voice/chat.py'], json.dumps(history).encode(), 35)
+        return json.loads(out)['text']
+    bridge = Bridge(pin, recognize, chat)
+    server = await asyncio.start_server(bridge.handle, '127.0.0.1', PORT, limit=16384)
+    LOG.info('AudioSocket listening on loopback; STT ready')
+    async with server:
+        await server.serve_forever()
+
+if __name__ == '__main__':
+    logging.basicConfig(level=logging.INFO, format='%(levelname)s %(message)s')
+    asyncio.run(main())

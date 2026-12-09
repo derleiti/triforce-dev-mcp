@@ -1,0 +1,40 @@
+[Unit]
+Description=TriForce Nova telephone AudioSocket bridge
+After=network-online.target triforce.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=zombie
+Group=zombie
+WorkingDirectory=/home/zombie/workspace/triforce
+ExecStart=/home/zombie/.local/share/triforce-phone/venv/bin/python /home/zombie/workspace/triforce/integrations/ailinux-phone-voice/bridge.py
+Environment=HOME=/home/zombie
+Environment=TRIFORCE_STATE_DIR=/run/triforce-phone-voice
+Environment=TRIFORCE_LOG_DIR=/run/triforce-phone-voice/logs
+RuntimeDirectory=triforce-phone-voice
+RuntimeDirectoryMode=0700
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=HF_HUB_OFFLINE=1
+Environment=TRANSFORMERS_OFFLINE=1
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryMax=3G
+CPUQuota=400%
+TasksMax=120
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
