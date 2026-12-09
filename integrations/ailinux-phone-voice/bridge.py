@@ -258,6 +258,7 @@ class Bridge:
                 LOG.info('authenticated telephone session')
                 await prompt('ready')
             history = []
+            last_provider = None
             for _ in range(MAX_TURNS):
                 if ended.is_set():
                     break
@@ -274,9 +275,17 @@ class Bridge:
                 try:
                     LOG.info('voice chat started')
                     allowed = None
+                    provider = None
                     if self.scoped_chat:
                         result = await self.scoped_chat(history, call_id)
                         answer = result['text']
+                        provider = result.get('provider')
+                        if provider in ('chatgpt','groq','local'):
+                            LOG.info('telephone answer provider: %s',provider)
+                        if result.get('private') and provider != last_provider:
+                            if provider == 'chatgpt': answer = 'Du sprichst jetzt mit Nova ueber dein ChatGPT-Kontingent. '+answer
+                            elif provider == 'groq': answer = 'ChatGPT ist nicht verbunden oder gerade nicht verfuegbar. Ich nutze die bisherige Sprach-KI. '+answer
+                        last_provider = provider
                         if result.get('private'):
                             from phone_admin import Approval
                             control = Approval()
@@ -287,7 +296,7 @@ class Bridge:
                     else:
                         answer = await self.chat(history)
                     LOG.info('voice chat completed')
-                    history.append({'role':'assistant','content':answer[:550]})
+                    history.append({'role':'assistant','content':answer[:550], 'private':bool(allowed),'provider':provider})
                     pcm_reply = await self.speak(answer)
                     LOG.info('voice synthesis completed')
                     await play(pcm_reply, allowed)

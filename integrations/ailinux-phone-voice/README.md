@@ -103,3 +103,83 @@ Tests: run `test_live_voice` with the core TriForce Python and `test_bridge`
 with the dedicated speech venv. The new service and dialplan may be rolled
 back independently; do not merge secrets or local owner number configuration
 into the repository. The public bridge must remain enabled for fallback.
+
+## Private Sign in with ChatGPT provider (preview)
+
+This optional integration uses the official OSS Sign in with ChatGPT (SIWC)
+OAuth registration and public Responses API. It is not a ChatGPT web session,
+not a connection to an existing ChatGPT conversation or memory, and not an
+API-credit bypass. Account/plan/workspace eligibility and the user-approved
+usage limits still apply. The connected personal account is never used for
+public callers or for a number match without a valid local approval. Do not
+turn this owner-only deployment into a remotely hosted subscription-sharing
+service for other users without appropriate OpenAI approval.
+
+The `siwc-mode.conf` service drop-in enables the optional provider and creates
+an owner-only `/var/lib/triforce-phone-siwc` state directory. No account is
+connected by installation. Stable host ID, account profiles, model choice,
+access/refresh tokens and expiry are separate from the repository. OAuth
+credentials use owner-only files with atomic writes and a serialized refresh
+lock. The authorization flow uses fresh PKCE S256, state, nonce and validated
+RS256 ID tokens against the official issuer JWKS. No ChatGPT password, browser
+cookies, private backend endpoints or API key are used. Select only models
+returned by the signed-in account; prefer the eligible GPT-6.2 slug. Each
+request sends only the bounded current call's text and permitted context using
+`store=false` and `stream=true`, and must reach `response.completed`. No
+persistent conversation transcripts are added. Account errors never trigger
+paid OpenAI API-key requests. If no account is connected, the original Groq
+provider remains available. If a connected ChatGPT request fails, its private
+turn is not retried on another provider. Edge TTS still receives reply text.
+
+### Connect your own account
+
+Use a trusted SSH session from the desktop to the self-hosted master, with a
+loopback-only SSH port forward so the desktop browser can reach the same local
+callback listener without exposing any public HTTP port:
+
+```sh
+ssh -t -L 127.0.0.1:1455:127.0.0.1:1455 -o ExitOnForwardFailure=yes ailinux 'cd ~/workspace/triforce/integrations/ailinux-phone-voice && ../../.venv/bin/python siwc_account.py login --no-browser'
+```
+
+Open the printed official OpenAI authorization URL in your desktop browser.
+Choose your own eligible account/workspace and explicitly approve ChatGPT plan
+usage. Never paste the callback URL, authorization code, tokens, cookies or
+password into support chats. The TLS-protected token exchange occurs on the
+master, and the callback is only accessible over loopback/SSH. This SSH tunnel
+is the deployment's chosen loopback transport; the official self-hosted VM
+guide also documents local sign-in and secure transfer of protected credentials.
+
+After sign-in, use the core runtime from the integration directory:
+
+```sh
+../../.venv/bin/python siwc_account.py status
+../../.venv/bin/python siwc_account.py models
+../../.venv/bin/python siwc_account.py model ELIGIBLE_MODEL_SLUG
+../../.venv/bin/python siwc_account.py test
+```
+
+The last command sends one synthetic text request using the selected account's
+plan. Review and manage app access, plan limits and optional credit usage at
+https://chatgpt.com/settings/usage. `accounts` lists separate registrations,
+`select PROFILE_ID` selects an existing one, `login --profile PROFILE_ID`
+reauthorizes it, and `login --new` starts a different registration. Ordinary
+`login` reuses the active registration, if present. `logout` attempts remote
+refresh-token revocation and removes local tokens even if revocation cannot be
+confirmed. If necessary, disconnect the app in ChatGPT settings. For phone use,
+call from the configured owner number and use the existing `phone_admin.py`
+local confirmation for that call. The private account is not unlocked merely
+by caller ID. The spoken response identifies a switch to the ChatGPT provider.
+
+Roll back only the SIWC provider by removing its dedicated service drop-in and
+restarting `triforce-phone-voice` when idle; revoke the account separately if
+it was connected. Do not copy credential records into Git or ordinary source
+backups. Run `../../.venv/bin/python -m unittest -v test_siwc_account` for the
+mocked protocol, storage, signature, refresh, SSE and owner-gate tests. Real
+account authorization and live ChatGPT inference require the owner's consent.
+
+Official documentation:
+- https://developers.openai.com/siwc/token-sharing-open-source/sign-in
+- https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions
+- https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference
+- https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations
+- https://developers.openai.com/siwc/token-sharing-open-source/self-hosted-vms
