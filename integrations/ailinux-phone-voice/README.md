@@ -65,3 +65,41 @@ Asterisk again to return to registration-only operation. Do not copy the backup
 or live PIN/config into Git. Restore only after checking no calls are active.
 Do not restart TriForce for changes to this independent service. No changes were
 made to the private Zombie SIP account or other federation nodes.
+
+## Owner-number support and optional OpenAI Live
+
+Asterisk trusts provider-supplied caller identification for display and routing,
+not authentication. The local `nova-phone-owner.conf` includes the explicit
+owner-number variants in the globals section. Unknown, hidden or unmatched
+numbers use the public 9019 bridge. Matched numbers use loopback port 9020;
+caller ID alone grants no private privileges. Both routes are limited to one
+simultaneous call via Asterisk. The owner bridge forwards to the existing
+Whisper/Groq/TTS bridge by default. It preserves the Asterisk-generated UUID
+as trusted local call metadata; spoken text is never used for authorization.
+
+During a matched call, run `python phone_admin.py status` in the authenticated
+server SSH session, verify that it is your own current call, then run
+`python phone_admin.py approve <challenge>`. Only that call receives fixed
+read-only diagnostics (allowlisted service states, disk usage and load), for at
+most five minutes. `python phone_admin.py revoke` revokes the grant. Grants
+expire and are removed when the call ends, with no admin shell, arbitrary MCP
+execution, credentials, data access or write operations. Public support is
+limited to general project information and an HTTP health check. The model
+never sees the approval challenge or phone number.
+
+The optional `triforce-phone-live.service` uses the existing TriForce OpenAI key
+through the canonical settings loader and the official GPT-Live primary
+WebSocket. It sends a spoken AI/provider disclosure before caller audio, and
+handles only the fixed diagnostic delegation. Live is disabled by default:
+`TRIFORCE_PHONE_LIVE_ENABLED=0`. After the operator has verified API credit and
+consented to cost, enable it explicitly in a service drop-in. A persistent
+budget permits at most three 300-second Live attempts per rolling 24 hours;
+when disabled, unavailable at startup or budget-exhausted, the original
+scoped voice backend remains available. No caller audio, transcripts or
+credentials are retained by this implementation. Live sends audio to OpenAI;
+fallback sends transcribed text to Groq and reply text to the existing TTS.
+
+Tests: run `test_live_voice` with the core TriForce Python and `test_bridge`
+with the dedicated speech venv. The new service and dialplan may be rolled
+back independently; do not merge secrets or local owner number configuration
+into the repository. The public bridge must remain enabled for fallback.

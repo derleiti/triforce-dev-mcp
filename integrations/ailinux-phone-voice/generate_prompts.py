@@ -6,6 +6,7 @@ from pathlib import Path
 from bridge import PROMPTS, synthesize
 
 TEXTS = {
+    'live': 'Hallo, hier ist Nova. Ich bin eine KI. Deine Sprache wird fuer dieses Gespraech ueber OpenAI verarbeitet.',
     'public': 'Hallo, hier ist Nova, eine KI-Sprachassistenz. Was moechtest du mich fragen?',
     'pin': 'Hallo, hier ist Nova, die KI-Sprachassistenz. Bitte gib deine achtstellige Telefon-PIN ein und bestaetige mit der Raute.',
     'ready': 'Anmeldung erfolgreich. Hallo! Was moechtest du mich fragen?',

@@ -1,0 +1,39 @@
+[Unit]
+Description=TriForce owner-number Nova Live voice bridge
+After=network-online.target triforce-phone-voice.service
+Wants=network-online.target triforce-phone-voice.service
+
+[Service]
+Type=simple
+User=zombie
+Group=zombie
+WorkingDirectory=/home/zombie/workspace/triforce
+ExecStart=/home/zombie/workspace/triforce/.venv/bin/python /home/zombie/workspace/triforce/integrations/ailinux-phone-voice/live_voice.py
+Environment=HOME=/home/zombie
+Environment=TRIFORCE_PHONE_LIVE_ENABLED=0
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+RuntimeDirectory=triforce-phone-live
+RuntimeDirectoryMode=0700
+StateDirectory=triforce-phone-live
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryMax=1G
+CPUQuota=200%
+TasksMax=80
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

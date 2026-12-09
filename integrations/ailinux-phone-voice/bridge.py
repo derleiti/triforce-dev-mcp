@@ -75,11 +75,12 @@ def require_pin_from_env():
 
 
 class Bridge:
-    def __init__(self, pin, recognize, chat, speak=synthesize):
+    def __init__(self, pin, recognize, chat, speak=synthesize, scoped_chat=None):
         self.pin = pin
         self.recognize = recognize
         self.chat = chat
         self.speak = speak
+        self.scoped_chat = scoped_chat
         self.active = False
         self.failures = collections.deque()
         self.public_calls = collections.deque()
@@ -116,7 +117,7 @@ class Bridge:
         kind, data = await asyncio.wait_for(receive(reader), 5)
         if kind != 1 or len(data) != 16:
             return
-        uuid.UUID(bytes=data)
+        call_id = str(uuid.UUID(bytes=data))
         if self.pin is None:
             self.public_calls.append(time.monotonic())
         LOG.info("telephone session started: %s", "public" if self.pin is None else "PIN required")
@@ -177,13 +178,13 @@ class Bridge:
 
         heartbeat = asyncio.create_task(keepalive())
 
-        async def play(pcm):
+        async def play(pcm, allowed=None):
             if not pcm:
                 return
             async with send_lock:
                 deadline = time.monotonic()
                 for i in range(0, len(pcm), FRAME):
-                    if ended.is_set():
+                    if ended.is_set() or (allowed is not None and not allowed()):
                         return
                     part = pcm[i:i+FRAME].ljust(FRAME, b'\x00')
                     writer.write(packet(16, part))
@@ -272,12 +273,27 @@ class Bridge:
                 history.append({'role':'user','content':question[:550]})
                 try:
                     LOG.info('voice chat started')
-                    answer = await self.chat(history)
+                    allowed = None
+                    if self.scoped_chat:
+                        result = await self.scoped_chat(history, call_id)
+                        answer = result['text']
+                        if result.get('private'):
+                            from phone_admin import Approval
+                            control = Approval()
+                            allowed = lambda: control.authorized(call_id)
+                            if not allowed():
+                                history.clear()
+                                break
+                    else:
+                        answer = await self.chat(history)
                     LOG.info('voice chat completed')
                     history.append({'role':'assistant','content':answer[:550]})
                     pcm_reply = await self.speak(answer)
                     LOG.info('voice synthesis completed')
-                    await play(pcm_reply)
+                    await play(pcm_reply, allowed)
+                    if allowed is not None and not allowed():
+                        history.clear()
+                        break
                     LOG.info('voice turn completed')
                 except Exception as exc:
                     LOG.warning('voice turn failed: %s', type(exc).__name__)
@@ -312,10 +328,11 @@ async def main():
         samples = np.interp(np.arange(2*len(samples))/2, np.arange(len(samples)), samples).astype('float32')
         segments, _ = model.transcribe(samples, language='de', beam_size=3, condition_on_previous_text=False, no_speech_threshold=0.65)
         return ' '.join(s.text.strip() for s in segments if s.no_speech_prob < 0.8)[:550].strip()
-    async def chat(history):
-        out = await child([ROOT/'.venv/bin/python', ROOT/'integrations/ailinux-phone-voice/chat.py'], json.dumps(history).encode(), 35)
-        return json.loads(out)['text']
-    bridge = Bridge(pin, recognize, chat)
+    async def scoped_chat(history, call_id):
+        payload = {'history': history[-8:], 'call_id': call_id}
+        out = await child([ROOT/'.venv/bin/python', ROOT/'integrations/ailinux-phone-voice/chat.py'], json.dumps(payload).encode(), 35)
+        return json.loads(out)
+    bridge = Bridge(pin, recognize, None, scoped_chat=scoped_chat)
     server = await asyncio.start_server(bridge.handle, '127.0.0.1', PORT, limit=16384)
     LOG.info('AudioSocket listening on loopback; STT ready; mode=%s', 'public' if pin is None else 'PIN')
     async with server:
