@@ -127,19 +127,44 @@ class Bridge:
                     audio.put_nowait(b'')
 
         pump = asyncio.create_task(collect())
+        send_lock = asyncio.Lock()
+        silence = packet(16, bytes(FRAME))
+
+        async def keepalive():
+            # AudioSocket disconnects after 2 seconds without channel/socket
+            # activity. Keep sending paced PCM silence during PIN, STT and
+            # model waits, but never mix it with prompt or reply playback.
+            try:
+                while not ended.is_set():
+                    await asyncio.sleep(0.02)
+                    if ended.is_set() or send_lock.locked():
+                        continue
+                    async with send_lock:
+                        if not ended.is_set():
+                            writer.write(silence)
+                            await writer.drain()
+            except (ConnectionError, OSError):
+                ended.set()
+                if not digits.full():
+                    digits.put_nowait('')
+                if not audio.full():
+                    audio.put_nowait(b'')
+
+        heartbeat = asyncio.create_task(keepalive())
 
         async def play(pcm):
             if not pcm:
                 return
-            deadline = time.monotonic()
-            for i in range(0, len(pcm), FRAME):
-                if ended.is_set():
-                    return
-                part = pcm[i:i+FRAME].ljust(FRAME, b'\x00')
-                writer.write(packet(16, part))
-                await writer.drain()
-                deadline += 0.02
-                await asyncio.sleep(max(0, deadline - time.monotonic()))
+            async with send_lock:
+                deadline = time.monotonic()
+                for i in range(0, len(pcm), FRAME):
+                    if ended.is_set():
+                        return
+                    part = pcm[i:i+FRAME].ljust(FRAME, b'\x00')
+                    writer.write(packet(16, part))
+                    await writer.drain()
+                    deadline += 0.02
+                    await asyncio.sleep(max(0, deadline - time.monotonic()))
 
         async def prompt(name):
             await play((PROMPTS / (name + '.pcm')).read_bytes())
@@ -226,12 +251,16 @@ class Bridge:
                     LOG.warning('voice turn failed: %s', type(exc).__name__)
                     await prompt('error')
                     break
-            if not ended.is_set():
-                writer.write(packet(0))
-                await writer.drain()
+            async with send_lock:
+                if not ended.is_set():
+                    ended.set()
+                    writer.write(packet(0))
+                    await writer.drain()
         finally:
+            ended.set()
+            heartbeat.cancel()
             pump.cancel()
-            await asyncio.gather(pump, return_exceptions=True)
+            await asyncio.gather(heartbeat, pump, return_exceptions=True)
 
 
 async def main():
