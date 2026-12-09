@@ -19,6 +19,8 @@ PORT = 9019
 FRAME = 320
 MAX_TURNS = 10
 MAX_CALL_SECONDS = 480
+PUBLIC_CALL_LIMIT = 20
+PUBLIC_CALL_WINDOW = 3600
 LOG = logging.getLogger('nova-phone')
 
 
@@ -65,6 +67,13 @@ async def synthesize(text):
                             '-ac', '1', '-ar', '8000', '-f', 's16le', 'pipe:1'], timeout=10)
 
 
+def require_pin_from_env():
+    value = os.environ.get("TRIFORCE_PHONE_REQUIRE_PIN", "1")
+    if value not in ("0", "1"):
+        raise RuntimeError("Invalid TRIFORCE_PHONE_REQUIRE_PIN; expected 0 or 1")
+    return value == "1"
+
+
 class Bridge:
     def __init__(self, pin, recognize, chat, speak=synthesize):
         self.pin = pin
@@ -73,12 +82,18 @@ class Bridge:
         self.speak = speak
         self.active = False
         self.failures = collections.deque()
+        self.public_calls = collections.deque()
 
     async def handle(self, reader, writer):
         now = time.monotonic()
         while self.failures and now - self.failures[0] > 600:
             self.failures.popleft()
-        if self.active or len(self.failures) >= 5:
+        while self.public_calls and now - self.public_calls[0] >= PUBLIC_CALL_WINDOW:
+            self.public_calls.popleft()
+        limited = (len(self.failures) >= 5 if self.pin is not None
+                   else len(self.public_calls) >= PUBLIC_CALL_LIMIT)
+        if self.active or limited:
+            LOG.info("telephone session rejected: %s", "busy" if self.active else "rate limit")
             writer.close()
             await writer.wait_closed()
             return
@@ -102,19 +117,29 @@ class Bridge:
         if kind != 1 or len(data) != 16:
             return
         uuid.UUID(bytes=data)
+        if self.pin is None:
+            self.public_calls.append(time.monotonic())
+        LOG.info("telephone session started: %s", "public" if self.pin is None else "PIN required")
+        audio_frames = 0
+        dtmf_frames = 0
         digits = asyncio.Queue(maxsize=32)
         audio = asyncio.Queue(maxsize=150)
         ended = asyncio.Event()
         listening = False
 
         async def collect():
+            nonlocal audio_frames, dtmf_frames
             try:
                 while True:
                     typ, payload = await receive(reader)
                     if typ in (0, 255):
                         break
-                    if typ == 3 and len(payload) == 1 and not digits.full():
-                        digits.put_nowait(payload.decode('ascii', errors='ignore'))
+                    if typ == 3 and len(payload) == 1:
+                        dtmf_frames += 1
+                        if self.pin is not None and not digits.full():
+                            digits.put_nowait(payload.decode('ascii', errors='ignore'))
+                    if typ == 16 and len(payload) % 2 == 0:
+                        audio_frames += 1
                     if listening and typ == 16 and len(payload) % 2 == 0 and not audio.full():
                         audio.put_nowait(payload)
             except (asyncio.IncompleteReadError, ConnectionError, ValueError):
@@ -181,7 +206,11 @@ class Bridge:
             start = time.monotonic()
             try:
                 while not ended.is_set() and time.monotonic() - start < 25:
-                    data = await asyncio.wait_for(audio.get(), 5)
+                    try:
+                        data = await asyncio.wait_for(audio.get(), 5)
+                    except asyncio.TimeoutError:
+                        LOG.info("telephone audio wait timed out")
+                        break
                     if not data:
                         break
                     samples = np.frombuffer(data, dtype='<i2').astype('float32')
@@ -203,27 +232,30 @@ class Bridge:
                 listening = False
 
         try:
-            await prompt('pin')
-            entered = ''
-            confirmed = False
-            deadline = time.monotonic() + 30
-            try:
-                for _ in range(10):
-                    digit = await asyncio.wait_for(digits.get(), max(0.01, deadline-time.monotonic()))
-                    if digit == '#':
-                        confirmed = True
-                        break
-                    if not digit or digit not in '0123456789':
-                        break
-                    entered += digit
-            except asyncio.TimeoutError:
-                pass
-            if not confirmed or not hmac.compare_digest(entered, self.pin):
-                self.failures.append(time.monotonic())
-                await prompt('denied')
-                return
-            LOG.info('authenticated telephone session')
-            await prompt('ready')
+            if self.pin is None:
+                await prompt('public')
+            else:
+                await prompt('pin')
+                entered = ''
+                confirmed = False
+                deadline = time.monotonic() + 30
+                try:
+                    for _ in range(10):
+                        digit = await asyncio.wait_for(digits.get(), max(0.01, deadline-time.monotonic()))
+                        if digit == '#':
+                            confirmed = True
+                            break
+                        if not digit or digit not in '0123456789':
+                            break
+                        entered += digit
+                except asyncio.TimeoutError:
+                    pass
+                if not confirmed or not hmac.compare_digest(entered, self.pin):
+                    self.failures.append(time.monotonic())
+                    await prompt('denied')
+                    return
+                LOG.info('authenticated telephone session')
+                await prompt('ready')
             history = []
             for _ in range(MAX_TURNS):
                 if ended.is_set():
@@ -261,14 +293,17 @@ class Bridge:
             heartbeat.cancel()
             pump.cancel()
             await asyncio.gather(heartbeat, pump, return_exceptions=True)
+            LOG.info("telephone session ended: PCM frames=%d, DTMF frames=%d", audio_frames, dtmf_frames)
 
 
 async def main():
     from faster_whisper import WhisperModel
     import numpy as np
-    pin = PIN_FILE.read_text().strip()
-    if len(pin) != 8 or not pin.isascii() or not pin.isdigit():
-        raise RuntimeError('Invalid phone PIN configuration')
+    pin = None
+    if require_pin_from_env():
+        pin = PIN_FILE.read_text().strip()
+        if len(pin) != 8 or not pin.isascii() or not pin.isdigit():
+            raise RuntimeError('Invalid phone PIN configuration')
     model = WhisperModel(str(MODEL_DIR), device='cpu', compute_type='int8', cpu_threads=4, local_files_only=True)
     def recognize(pcm):
         samples = np.frombuffer(pcm, dtype='<i2').astype('float32') / 32768
@@ -282,7 +317,7 @@ async def main():
         return json.loads(out)['text']
     bridge = Bridge(pin, recognize, chat)
     server = await asyncio.start_server(bridge.handle, '127.0.0.1', PORT, limit=16384)
-    LOG.info('AudioSocket listening on loopback; STT ready')
+    LOG.info('AudioSocket listening on loopback; STT ready; mode=%s', 'public' if pin is None else 'PIN')
     async with server:
         await server.serve_forever()
 

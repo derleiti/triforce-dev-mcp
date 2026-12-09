@@ -8,8 +8,10 @@ credentials. TLS and mandatory SDES-SRTP are required. No outbound dialplan.
 
 ## Layout
 
-- `bridge.py`: bounded one-call AudioSocket server, 8-digit PIN + #, 5 failed
-  PIN attempts per 10 minutes, up to 10 voice turns and 8 minutes per call.
+- `bridge.py`: bounded one-call AudioSocket server, optional 8-digit PIN + #
+  (default required), 5 failed PIN attempts per 10 minutes in PIN mode, or
+  20 public sessions per rolling hour (per process) in explicitly enabled public
+  mode. Both modes allow up to 10 voice turns and 8 minutes per call.
 - `chat.py`: existing TriForce provider routing, German telephone prompt,
   in-memory session history only, no MCP tools or Discord history.
 - `generate_prompts.py`: pre-generates fixed non-sensitive neural TTS prompts.
@@ -28,12 +30,26 @@ is sent to the configured Groq model, and generated replies to the configured
 Edge TTS service. Asterisk/provider call metadata may still be retained. No
 recording or persistent transcription history is implemented by this bridge.
 
+## Public telephone mode
+
+For a deliberately public, tool-free telephone pilot, set
+`Environment=TRIFORCE_PHONE_REQUIRE_PIN=0` in a dedicated systemd service
+drop-in. Pre-generate the fixed `public.pcm` greeting before enabling this
+mode. Callers hear an AI greeting and can speak without keypad entry. Do not
+expose AudioSocket beyond loopback. SIP authentication and TLS/SRTP remain
+unchanged. Anyone able to reach the number can converse with the restricted
+agent and consume provider resources within its limits; do not attach private
+history, data or administrative tools. To revert, set the value to `1` (or
+remove the drop-in) and restart the phone service when no call is active.
+
 ## Test and operational checks
 
 `python -m unittest -v test_bridge` uses mocked providers and checks malformed
-frames, busy rejection, PIN rejection, lockout and an authenticated audio turn.
+frames, busy rejection, PIN rejection, lockout, authenticated and public audio
+turns, public call limits and the safe default mode.
 `smoke_live.py` requires an already running local service and local access to the
-PIN; sends only synthetic speech (arithmetic question), calls configured providers,
+PIN in the default mode, or `--public` for public mode; sends only synthetic
+speech (arithmetic question), calls configured providers,
 and asserts the spoken answer by offline STT. It never dials a telephone number.
 Run it manually, not as ordinary CI. The deployed service passed both test types.
 The internal Asterisk Local channel test established the AudioSocket connection

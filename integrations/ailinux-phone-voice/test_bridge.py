@@ -10,8 +10,8 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.prompts = Path(self.tmp.name)
-        self.frames = {name: bytes([i])*320 for i,name in enumerate(('pin','ready','repeat','denied','error','reply'),1)}
-        for name in ('pin','ready','repeat','denied','error'):
+        self.frames = {name: bytes([i])*320 for i,name in enumerate(('pin','ready','repeat','denied','error','reply','public'),1)}
+        for name in ('pin','ready','repeat','denied','error','public'):
             (self.prompts/(name+'.pcm')).write_bytes(self.frames[name])
         self.patch = patch.object(bridge,'PROMPTS',self.prompts); self.patch.start()
         self.calls = []
@@ -88,6 +88,37 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         await self.expect_frame(r,'reply')
         self.assertEqual(len(self.recognized),1); self.assertEqual(self.calls[0][-1]['content'],'Testfrage')
         w.write(bridge.packet(0)); await w.drain()
+    async def test_public_voice_roundtrip_without_dtmf(self):
+        self.bridge.pin = None
+        r,w = await self.connect(); w.write(bridge.packet(1,uuid.uuid4().bytes)); await w.drain()
+        await self.expect_frame(r,'public'); await asyncio.sleep(.08)
+        speech=b"\x00\x10"*160; silence=bytes(320)
+        w.write(b"".join(bridge.packet(16,data) for data in [speech]*25+[silence]*46)); await w.drain()
+        await self.expect_frame(r,'reply')
+        self.assertEqual(len(self.recognized),1); self.assertEqual(len(self.calls),1)
+        self.assertEqual(self.calls[0][-1]['content'],'Testfrage')
+        self.assertEqual(len(self.bridge.public_calls),1); self.assertEqual(len(self.bridge.failures),0)
+        w.write(bridge.packet(0)); await w.drain()
+    async def test_public_rate_limit(self):
+        import time
+        self.bridge.pin=None
+        self.bridge.public_calls.extend([time.monotonic()]*bridge.PUBLIC_CALL_LIMIT)
+        r,w=await self.connect(); self.assertEqual(await asyncio.wait_for(r.read(),2),b'')
+        self.assertEqual(self.calls,[])
+    async def test_public_limit_expires(self):
+        import time
+        self.bridge.pin=None
+        self.bridge.public_calls.extend([time.monotonic()-bridge.PUBLIC_CALL_WINDOW-1]*bridge.PUBLIC_CALL_LIMIT)
+        r,w=await self.connect(); w.write(bridge.packet(1,uuid.uuid4().bytes)); await w.drain()
+        await self.expect_frame(r,'public'); self.assertEqual(len(self.bridge.public_calls),1)
+        w.write(bridge.packet(0)); await w.drain()
+    async def test_pin_mode_default_and_invalid_setting(self):
+        with patch.dict(bridge.os.environ,{},clear=True):
+            self.assertTrue(bridge.require_pin_from_env())
+        with patch.dict(bridge.os.environ,{"TRIFORCE_PHONE_REQUIRE_PIN":"0"}):
+            self.assertFalse(bridge.require_pin_from_env())
+        with patch.dict(bridge.os.environ,{"TRIFORCE_PHONE_REQUIRE_PIN":"false"}):
+            with self.assertRaises(RuntimeError): bridge.require_pin_from_env()
     async def test_malformed_header(self):
         r,w=await self.connect(); w.write(bridge.packet(16,bytes(320))); await w.drain()
         self.assertEqual(await asyncio.wait_for(r.read(),2),b''); self.assertEqual(self.calls,[])
