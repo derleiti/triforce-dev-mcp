@@ -183,3 +183,44 @@ Official documentation:
 - https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference
 - https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations
 - https://developers.openai.com/siwc/token-sharing-open-source/self-hosted-vms
+
+## Private owner-number NVIDIA Nemotron route
+
+The optional `nim-mode.conf` drop-in selects hosted Nemotron 3 Ultra 550B-A55B
+for the existing private owner-number route (9020 -> 9019). No SIP or global
+TriForce provider configuration is changed. Public calls continue using
+GPT-OSS-20B. The caller-number match is only a routing hint, never permission
+for admin operations or private data. Only the independent per-call local
+grant enables the existing allowlisted read-only diagnostics. The NVIDIA
+Build free endpoint label does not guarantee production/commercial use or
+permanent free access; this configuration is limited to private testing.
+No public NIM entitlement is enabled.
+
+The phone adapter reuses `app.services.provider_chat.chat_completion` in its
+existing compact JSON mode, which disables thinking, avoids sampling/tool
+retries and uses the canonical provider settings. It validates the official
+hosted endpoint and the allowlisted model IDs, requires a complete response
+with exactly one spoken `answer` string and never executes model tool calls.
+Ultra has a 9-second request deadline, Lightning a 5-second fallback deadline.
+An ordinary conversation can fall back to GPT-OSS-20B; private diagnostic
+turns fail locally instead of forwarding diagnostic data to a different
+provider. Auth/payment/rate-limit failures do not retry another NIM model.
+The state directory `/var/lib/triforce-phone-nim` stores only a locked,
+owner-only rolling limit of 60 NIM request attempts per 24 hours, across
+restarts. The existing per-call and public limits remain in place. The
+first spoken answer identifies the NIM model; transcripts remain in bounded
+call memory. Transcribed text is sent to NVIDIA, reply text to the existing
+TTS. No credentials or conversation contents are logged by this adapter.
+
+NIM takes precedence for new owner calls when enabled. The optional official
+ChatGPT-account integration remains available when this drop-in is disabled;
+existing ChatGPT conversation turns are never switched to NIM. Removing the
+NIM drop-in (or setting `TRIFORCE_PHONE_NIM_ENABLED=0`) and restarting only
+`triforce-phone-voice` when idle restores the prior selection. No changes to
+shared model discovery or its stale cached status are required for this fixed
+private route. Use the core Python to run `test_phone_nim`, including the
+negative authorization, budget, response, timeout and fallback tests. A
+synthetic local AudioSocket integration test can verify the exact provider
+from sanitized `telephone answer provider` log entries. For a real private
+call the registered owner number must be presented to Asterisk; unmatched
+or hidden numbers are intentionally routed to the public provider.

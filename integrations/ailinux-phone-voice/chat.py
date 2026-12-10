@@ -24,14 +24,26 @@ async def respond(history, call_id=None):
                 {'role': 'system', 'content': 'Aktuell gemessener, erlaubter Support-Kontext: '+facts}]
     if not granted and any(isinstance(i,dict) and i.get('provider')=='chatgpt' for i in history):
         return {'text':'Bitte bestaetige den Anruf erneut lokal. Ich leite dein ChatGPT-Gespraech nicht an einen anderen Anbieter weiter.','private':False,'provider':'local'}
-    if (candidate or any(isinstance(i,dict) and i.get('private') for i in history)) and not granted:
-        history = history[-1:]  # Never replay earlier privileged answers after revocation.
+    if not granted and history and isinstance(history[-1],dict) and history[-1].get('private'):
+        return {'text':'Die interne Freigabe ist abgelaufen. Bitte bestaetige den Anruf erneut.','private':False,'provider':'local'}
+    if any(isinstance(i,dict) and i.get('private') for i in history) and not granted:
+        history = history[-1:]  # Never replay earlier privileged turns after revocation.
     for item in history[-8:]:
         if item.get('role') in ('user', 'assistant'):
             messages.append({'role': item['role'], 'content': str(item.get('content', ''))[:550]})
     result = None
     provider = 'groq'
-    if granted:
+    # Preserve a connected ChatGPT conversation if one was already started.
+    from phone_nim import enabled as nim_enabled, owner_answer as nim_answer
+    prior_chatgpt=any(isinstance(i,dict) and i.get('provider')=='chatgpt' for i in history)
+    use_nim=candidate and nim_enabled() and not prior_chatgpt
+    if use_nim:
+        chosen,result=await nim_answer(approval,call_id,messages,private=granted)
+        if chosen and result:
+            provider=chosen
+        elif granted:
+            return {'text':'Nemotron ist gerade nicht verfuegbar. Interne Diagnosedaten werden nicht an einen anderen Anbieter weitergeleitet.','private':False,'provider':'local'}
+    if granted and not use_nim:
         from phone_siwc import owner_answer
         state, result = await owner_answer(approval, call_id, SYSTEM+'\nAktuell gemessener, erlaubter Support-Kontext: '+facts, messages[2:])
         if state=='chatgpt' and result:
@@ -45,14 +57,14 @@ async def respond(history, call_id=None):
         if not settings.groq_api_key:
             raise RuntimeError('Provider not configured')
         os.environ['GROQ_API_KEY'] = settings.groq_api_key
-        answer = await asyncio.wait_for(api_proxy.chat('groq/openai/gpt-oss-20b', messages, temperature=0.4, max_tokens=220), 6 if granted else 28)
+        answer = await asyncio.wait_for(api_proxy.chat('groq/openai/gpt-oss-20b', messages, temperature=0.4, max_tokens=220), 8 if use_nim or granted else 28)
         from scripts.discord_voice_chat import normalize_answer
         result = normalize_answer(answer)
     if granted and not approval.authorized(call_id):
         return {'text':'Die interne Freigabe ist abgelaufen. Bitte bestaetige sie erneut.','private':False,'provider':'local'}
     if not result:
         raise RuntimeError('Empty answer')
-    return {'text':result,'private':granted,'provider':provider}
+    return {'text':result,'private':granted,'provider':provider,'nim_fallback':bool(use_nim and provider=='groq')}
 
 if __name__ == '__main__':
     try:

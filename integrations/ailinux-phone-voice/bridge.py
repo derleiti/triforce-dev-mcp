@@ -271,7 +271,8 @@ class Bridge:
                 if not question:
                     await prompt('repeat')
                     continue
-                history.append({'role':'user','content':question[:550]})
+                from phone_admin import Approval
+                history.append({'role':'user','content':question[:550], 'private':Approval().authorized(call_id)})
                 try:
                     LOG.info('voice chat started')
                     allowed = None
@@ -280,11 +281,13 @@ class Bridge:
                         result = await self.scoped_chat(history, call_id)
                         answer = result['text']
                         provider = result.get('provider')
-                        if provider in ('chatgpt','groq','local'):
+                        if provider in ('chatgpt','groq','local','nim-ultra','nim-lightning'):
                             LOG.info('telephone answer provider: %s',provider)
-                        if result.get('private') and provider != last_provider:
-                            if provider == 'chatgpt': answer = 'Du sprichst jetzt mit Nova ueber dein ChatGPT-Kontingent. '+answer
-                            elif provider == 'groq': answer = 'ChatGPT ist nicht verbunden oder gerade nicht verfuegbar. Ich nutze die bisherige Sprach-KI. '+answer
+                        if provider != last_provider:
+                            if provider == 'nim-ultra': answer = 'Nova mit NVIDIA Nemotron Ultra. '+answer
+                            elif provider == 'nim-lightning': answer = 'Ich nutze gerade Nemotron Lightning. '+answer
+                            elif provider == 'chatgpt': answer = 'Du sprichst jetzt mit Nova ueber dein ChatGPT-Kontingent. '+answer
+                            elif provider == 'groq' and (result.get('private') or result.get('nim_fallback') or last_provider in ('nim-ultra','nim-lightning')): answer = 'Ich nutze die bisherige Sprach-KI. '+answer
                         last_provider = provider
                         if result.get('private'):
                             from phone_admin import Approval
