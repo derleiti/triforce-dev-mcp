@@ -281,6 +281,9 @@ class Bridge:
                         result = await self.scoped_chat(history, call_id)
                         answer = result['text']
                         provider = result.get('provider')
+                        error = result.get('upstream_error')
+                        if isinstance(error,str) and (error in ('not_configured','revoked','timeout','transport','incomplete','empty_answer','malformed','unavailable') or (error.startswith('http_') and len(error)==8 and error[5:].isdigit())):
+                            LOG.warning('phone model unavailable: %s',error)
                         if provider in ('chatgpt','groq','local','nim-ultra','nim-lightning'):
                             LOG.info('telephone answer provider: %s',provider)
                         if provider != last_provider:

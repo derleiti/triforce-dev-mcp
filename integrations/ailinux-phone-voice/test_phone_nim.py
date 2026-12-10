@@ -87,7 +87,7 @@ class ChatIntegrationTests(unittest.IsolatedAsyncioTestCase):
         import chat
         approval=Mock();approval.is_candidate.return_value=False;approval.authorized.return_value=False
         history=[{'role':'user','content':'synthetic'}]
-        with patch.dict(os.environ,{'TRIFORCE_PHONE_NIM_ENABLED':'1'}),patch.object(chat,'Approval',return_value=approval),patch.object(chat,'diagnostics',new_callable=AsyncMock,return_value='Test health'),patch.object(nim,'owner_answer',new_callable=AsyncMock,return_value=('nim-ultra','Test OK')) as send,patch.object(chat,'get_settings',return_value=SimpleNamespace(groq_api_key='synthetic-key')),patch.object(chat.api_proxy,'chat',new_callable=AsyncMock,return_value='Test OK') as groq:
+        with patch.dict(os.environ,{'TRIFORCE_PHONE_NIM_ENABLED':'1'}),patch.object(chat,'Approval',return_value=approval),patch.object(chat,'diagnostics',new_callable=AsyncMock,return_value='Test health'),patch.object(nim,'owner_answer',new_callable=AsyncMock,return_value=('nim-ultra','Test OK')) as send,patch.object(chat,'get_settings',return_value=SimpleNamespace(groq_api_key='synthetic-key')),patch.object(chat.phone_groq,'answer',new_callable=AsyncMock,return_value=('Test OK',None)) as groq:
             public=await chat.respond(history,'public');self.assertEqual(public['provider'],'groq');send.assert_not_awaited()
             approval.is_candidate.return_value=True; owner=await chat.respond(history,'owner');self.assertEqual(owner['provider'],'nim-ultra');self.assertFalse(owner['private']);self.assertEqual(groq.await_count,1)
             send.return_value=(None,None); fallback=await chat.respond(history,'owner');self.assertEqual(fallback['provider'],'groq');self.assertTrue(fallback['nim_fallback'])

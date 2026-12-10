@@ -1,12 +1,11 @@
 """Phone-only chat: no tools, account history, or persistent transcripts."""
 import asyncio
 import json
-import os
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from app.config import get_settings
-from app.services.chat_router import api_proxy
+import phone_groq
 
 from support_scope import PUBLIC_CONTEXT, diagnostics
 from phone_admin import Approval
@@ -54,12 +53,15 @@ async def respond(history, call_id=None):
         return {'text':'Die interne Freigabe ist abgelaufen. Bitte bestaetige sie erneut.','private':False,'provider':'local'}
     if not result:
         settings = get_settings()
-        if not settings.groq_api_key:
-            raise RuntimeError('Provider not configured')
-        os.environ['GROQ_API_KEY'] = settings.groq_api_key
-        answer = await asyncio.wait_for(api_proxy.chat('groq/openai/gpt-oss-20b', messages, temperature=0.4, max_tokens=220), 8 if use_nim or granted else 28)
+        answer,error = await phone_groq.answer(settings.groq_api_key,messages,
+            seconds=8 if use_nim or granted else 22,
+            allowed=lambda: not granted or approval.authorized(call_id))
         from scripts.discord_voice_chat import normalize_answer
         result = normalize_answer(answer)
+        if not result:
+            if granted and not approval.authorized(call_id):
+                return {'text':'Die interne Freigabe ist abgelaufen. Bitte bestaetige sie erneut.','private':False,'provider':'local'}
+            return {'text':'Ich konnte gerade keine KI Antwort abrufen. Bitte stell deine Frage noch einmal.','private':False,'provider':'local','upstream_error':error or 'empty_answer'}
     if granted and not approval.authorized(call_id):
         return {'text':'Die interne Freigabe ist abgelaufen. Bitte bestaetige sie erneut.','private':False,'provider':'local'}
     if not result:

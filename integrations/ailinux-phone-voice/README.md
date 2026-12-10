@@ -224,3 +224,22 @@ synthetic local AudioSocket integration test can verify the exact provider
 from sanitized `telephone answer provider` log entries. For a real private
 call the registered owner number must be presented to Asterisk; unmatched
 or hidden numbers are intentionally routed to the public provider.
+
+## Inbound caller-ID correction and resilient speech fallback
+
+On the shared inbound endpoint do not set a fixed `callerid=Nova <...>`:
+when PAI/RPID are missing, Asterisk otherwise uses that configured identity
+instead of the SIP From number. Retain `trust_id_inbound=yes` for provider
+identity handling. This does not authenticate the caller; private diagnostics
+still require the independent local per-call confirmation. Outbound calls
+must set the correct caller ID separately. Verify real inbound identity after
+reloading the endpoint; no change to the SIP registration, TLS or RTP settings.
+
+The phone-specific Groq fallback uses the documented GPT-OSS low reasoning
+mode, `include_reasoning=false`, a bounded 512 completion-token budget, and
+requires a complete final text response. One bounded retry is allowed for
+transient network/5xx errors, never for auth/payment/rate-limit failures.
+A provider error produces a short local retry message rather than terminating
+an otherwise working call. Logs contain only fixed categories/HTTP status,
+never response bodies, speech transcripts or credentials. The NIM owner route
+and public model restrictions are unchanged.

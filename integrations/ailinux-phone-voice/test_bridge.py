@@ -99,6 +99,23 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.calls[0][-1]['content'],'Testfrage')
         self.assertEqual(len(self.bridge.public_calls),1); self.assertEqual(len(self.bridge.failures),0)
         w.write(bridge.packet(0)); await w.drain()
+    async def test_call_survives_provider_error(self):
+        self.bridge.pin=None
+        async def scoped(history,call_id):
+            self.calls.append(list(history))
+            if len(self.calls)==1:
+                return {'text':'Bitte erneut fragen','provider':'local','private':False,'upstream_error':'http_503'}
+            return {'text':'Testantwort','provider':'groq','private':False}
+        self.bridge.scoped_chat=scoped
+        r,w=await self.connect();w.write(bridge.packet(1,uuid.uuid4().bytes));await w.drain()
+        await self.expect_frame(r,'public')
+        speech=b"\x00\x10"*160;silence=bytes(320)
+        for _ in range(2):
+            await asyncio.sleep(.08)
+            w.write(b''.join(bridge.packet(16,data) for data in [speech]*25+[silence]*46));await w.drain()
+            await self.expect_frame(r,'reply')
+        self.assertEqual(len(self.calls),2)
+        w.write(bridge.packet(0));await w.drain()
     async def test_public_rate_limit(self):
         import time
         self.bridge.pin=None
