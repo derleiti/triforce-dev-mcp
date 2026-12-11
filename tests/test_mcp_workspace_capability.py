@@ -1486,3 +1486,72 @@ async def test_workspace_only_tool_without_lease_skips_v4_error_path(monkeypatch
     assert result["isError"] is True
     assert result["structuredContent"]["code"] == "workspace_not_paired"
     assert result["structuredContent"]["source"] == "workspace_bridge"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('tool,args', [
+    ('vision_start', {}), ('vision_stop', {}),
+    ('aihelper_vision_start', {}), ('aihelper_vision_stop', {}),
+    ('shell', {'command': '@device vision_start {}'}),
+    ('shell', {'command': '@device vision_stop {}'}),
+])
+async def test_live_vision_mutations_require_write_lease(tool, args):
+    conn = DummyConnection()
+    conn.share_manifest = {'grants': [{'resource': 'display', 'action': 'observe'}]}
+    sessions.bind_workspace('session-A', conn, mode='read_only', capabilities=['vision_start', 'vision_stop'])
+    result = await call_public_local_tool(DummyRequest('session-A'), tool, args)
+    assert result['isError'] is True
+    assert result['structuredContent']['code'] == 'WORKSPACE_READ_ONLY'
+    assert conn.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode,tool', [
+    ('read_only', 'vision_status'), ('read_only', 'aihelper_vision_observe'),
+    ('write', 'aihelper_vision_start'), ('write', 'vision_stop'),
+])
+async def test_live_vision_reads_and_authorized_mutations(mode, tool):
+    conn = DummyConnection()
+    conn.share_manifest = {'grants': [{'resource': 'display', 'action': 'observe'}]}
+    wire = tool.removeprefix('aihelper_')
+    sessions.bind_workspace('session-A', conn, mode=mode, capabilities=[wire])
+    result = await call_public_local_tool(DummyRequest('session-A'), tool, {})
+    assert result['isError'] is False
+    assert conn.calls[-1][1]['tool'] == wire
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('tool', ['vision_start', 'aihelper_vision_stop'])
+async def test_live_vision_write_lease_still_requires_display_grant(tool):
+    conn = DummyConnection()
+    conn.share_manifest = {'grants': [], 'resources': {'display': {'enabled': False}}}
+    sessions.bind_workspace('session-A', conn, mode='write', capabilities=[tool.removeprefix('aihelper_')])
+    result = await call_public_local_tool(DummyRequest('session-A'), tool, {})
+    assert result['structuredContent']['code'] == 'WORKSPACE_DISPLAY_GRANT_REQUIRED'
+    assert conn.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('tool', ['vision_start', 'aihelper_vision_start'])
+async def test_live_vision_start_clamps_profile(tool):
+    conn = DummyConnection()
+    conn.share_manifest = {'grants': [{'resource': 'display', 'action': 'observe'}]}
+    sessions.bind_workspace('session-A', conn, mode='write', capabilities=['vision_start'])
+    args = {'max_edge': 9999, 'quality': -1, 'idle_fps': 0.1, 'active_fps': 100}
+    result = await call_public_local_tool(DummyRequest('session-A'), tool, args)
+    assert result['isError'] is False
+    assert conn.calls[-1][1]['arguments'] == {'max_edge': 1920, 'quality': 20, 'idle_fps': 0.25, 'active_fps': 20}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('args', [
+    {'max_edge': True}, {'quality': 20.5}, {'idle_fps': '2'},
+    {'active_fps': float('nan')}, {'idle_fps': float('inf')}, {'quality': None},
+])
+async def test_live_vision_start_rejects_malformed_profile(args):
+    conn = DummyConnection()
+    conn.share_manifest = {'grants': [{'resource': 'display', 'action': 'observe'}]}
+    sessions.bind_workspace('session-A', conn, mode='write', capabilities=['vision_start'])
+    result = await call_public_local_tool(DummyRequest('session-A'), 'vision_start', args)
+    assert result['structuredContent']['code'] == 'WORKSPACE_INVALID_ARGUMENT'
+    assert conn.calls == []
