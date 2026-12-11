@@ -12,6 +12,16 @@ bridge = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bridge)
 
 
+@pytest.fixture
+def configured_voice_provider(monkeypatch):
+    """Use a synthetic credential only with the mocked provider."""
+    from types import SimpleNamespace
+    from app import config
+
+    monkeypatch.setattr(config, "get_settings", lambda: SimpleNamespace(groq_api_key="offline-test-key"))
+    monkeypatch.setenv("GROQ_API_KEY", "offline-test-key")
+
+
 def test_normalize_spoken_answer_removes_thinking_and_markup():
     text = bridge.normalize_answer('<think>internal</think> **Servus** Zombie!')
     assert text == 'Servus Zombie!'
@@ -40,10 +50,8 @@ def test_wrong_guild_does_not_trigger_chat_api():
     assert json.loads(p.stdout)['error'] == 'PermissionError'
 
 @pytest.mark.asyncio
-async def test_voice_model_fallback_preserves_history(monkeypatch):
+async def test_voice_model_fallback_preserves_history(monkeypatch, configured_voice_provider):
     from app.services.chat_router import api_proxy
-    from app.config import get_settings
-    import pytest
     calls = []
     async def fake_chat(model, messages, **kwargs):
         calls.append((model, messages))
@@ -92,7 +100,7 @@ def test_old_false_history_is_corrected_only_in_model_context():
 
 
 @pytest.mark.asyncio
-async def test_invalid_first_model_is_replaced_by_grounded_second_model(monkeypatch):
+async def test_invalid_first_model_is_replaced_by_grounded_second_model(monkeypatch, configured_voice_provider):
     from app.services.chat_router import api_proxy
     calls = []
     async def chat(model, messages, **kwargs):
@@ -108,7 +116,7 @@ async def test_invalid_first_model_is_replaced_by_grounded_second_model(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_no_false_voice_claim_escapes_if_models_repeat_it(monkeypatch):
+async def test_no_false_voice_claim_escapes_if_models_repeat_it(monkeypatch, configured_voice_provider):
     from app.services.chat_router import api_proxy
     async def chat(*args, **kwargs):
         return 'Ich kann dir nur in kurzen Textnachrichten helfen.'
