@@ -13,6 +13,7 @@ import base64
 import binascii
 import hashlib
 import json
+import math
 import re
 from typing import Any, Dict, List, Optional
 
@@ -57,8 +58,9 @@ BROWSER_WRITE_TOOLS = BROWSER_READ_TOOLS | {
 # Public canonical names live in workspace_tool_contract; shipped Helper clients
 # may continue advertising the legacy wire vocabulary indefinitely.
 AIHELPER_WIRE_TO_CANONICAL = {wire: canonical for canonical, wire in AIHELPER_CANONICAL_TO_WIRE.items()}
-DEVICE_READ_TOOLS = {"computer_observe", "computer_screenshot", "vision_start", "vision_status", "vision_observe", "vision_stop", "clipboard_read", "device_info", "process_ops", "service_ops"}
-DEVICE_WRITE_TOOLS = {"clipboard_write", "process_ops", "service_ops", "app_ops", "window_ops", "computer_input"}
+VISION_WRITE_TOOLS = {"vision_start", "vision_stop"}
+DEVICE_READ_TOOLS = {"computer_observe", "computer_screenshot", "vision_status", "vision_observe", "clipboard_read", "device_info", "process_ops", "service_ops"}
+DEVICE_WRITE_TOOLS = {"clipboard_write", "process_ops", "service_ops", "app_ops", "window_ops", "computer_input"} | VISION_WRITE_TOOLS
 DEVICE_TOOLS = DEVICE_READ_TOOLS | DEVICE_WRITE_TOOLS
 AIHELPER_CANONICAL_TOOLS = set(AIHELPER_CANONICAL_TO_WIRE)
 READ_ONLY_TOOLS = CONTROL_TOOLS | BROWSER_READ_TOOLS | DEVICE_TOOLS | AIHELPER_CANONICAL_TOOLS
@@ -258,6 +260,8 @@ def _local_tool_visible(name: str, binding: Optional[Dict[str, Any]]) -> bool:
     capabilities = set(binding.get("capabilities") or [])
     if name not in capabilities and wire_name not in capabilities:
         return False
+    if wire_name in VISION_WRITE_TOOLS and binding.get("mode") != "write":
+        return False
     manifest = _binding_share_manifest(binding)
     if wire_name in WORKSPACE_WRITE_TOOLS:
         return manifest_has_grant(manifest, RESOURCE_WORKSPACE, "write")
@@ -432,6 +436,8 @@ def _workspace_required(request: Request) -> Dict[str, Any]:
 
 def workspace_tool_requires_write(name: str, arguments: Dict[str, Any] | None = None) -> bool:
     args = arguments or {}
+    if _wire_tool_name(name) in VISION_WRITE_TOOLS:
+        return True
     if name in {"file_edit", "directory_create", "workspace_clear", "code_edit", "shell", "computer_input"}:
         return True
     if name == "file_ops":
@@ -894,7 +900,7 @@ async def call_workspace_tool(request: Request, name: str, arguments: Dict[str, 
 
     mode = str(binding.get("mode") or "read_only")
     wire_name = _wire_tool_name(name)
-    if mode != "write" and name in BROWSER_WRITE_TOOLS and workspace_tool_requires_write(wire_name, arguments):
+    if mode != "write" and (name in BROWSER_WRITE_TOOLS or wire_name in VISION_WRITE_TOOLS) and workspace_tool_requires_write(wire_name, arguments):
         return _tool_error("WORKSPACE_READ_ONLY", f"Browser workspace is Read only; tool '{name}' requires Write mode.", tool=name)
 
     capabilities = set(binding.get("capabilities") or [])
@@ -986,6 +992,21 @@ async def call_workspace_tool(request: Request, name: str, arguments: Dict[str, 
                     "WORKSPACE_COMPUTE_SANDBOX_FAILED", str(exc),
                     tool=name, retryable=False, sandboxed=True,
                 )
+
+    if wire_name == "vision_start":
+        limits = {"max_edge": (240, 1920), "quality": (20, 85),
+                  "idle_fps": (0.25, 8), "active_fps": (1, 20)}
+        for key, (minimum, maximum) in limits.items():
+            if key not in arguments:
+                continue
+            value = arguments[key]
+            if (isinstance(value, bool) or not isinstance(value, (int, float))
+                    or (isinstance(value, float) and not math.isfinite(value))
+                    or (key in {"max_edge", "quality"} and isinstance(value, float)
+                        and not value.is_integer())):
+                return _tool_error("WORKSPACE_INVALID_ARGUMENT", f"Invalid numeric value for {key}.", tool=name)
+            value = max(minimum, min(maximum, value))
+            arguments[key] = int(value) if key in {"max_edge", "quality"} else value
 
     try:
         result = await connection.send_tool_call(
