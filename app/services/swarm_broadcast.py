@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -308,7 +309,7 @@ class SwarmBroadcast:
                     },
                     headers={
                         "Content-Type": "application/json",
-                        "Authorization": "Basic em9tYmllOmU5RjhEdUtiSC0=",
+                        "Authorization": f"Basic {os.environ.get('TRIFORCE_BASIC_AUTH', '')}",
                     },
                 ) as resp:
                     latency = int((time.monotonic() - start) * 1000)
@@ -475,7 +476,7 @@ class SwarmBroadcast:
                 timeout=aiohttp.ClientTimeout(total=15)
             ) as http:
                 async with http.get("http://localhost:9000/v1/models", 
-                    headers={"Authorization": "Basic em9tYmllOmU5RjhEdUtiSC0="}) as resp:
+                    headers={"Authorization": f"Basic {os.environ.get('TRIFORCE_BASIC_AUTH', '')}"}) as resp:
                     if resp.status != 200:
                         return []
                     data = await resp.json()

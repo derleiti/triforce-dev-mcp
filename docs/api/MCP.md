@@ -247,7 +247,7 @@ Konfiguration für `claude_desktop_config.json`:
       "url": "https://api.ailinux.me/v1/mcp/sse",
       "transport": "sse",
       "headers": {
-        "Authorization": "Basic em9tYmllOmU5RjhEdUtiSC0="
+        "Authorization": "Basic <base64-user-password>"
       }
     }
   }
