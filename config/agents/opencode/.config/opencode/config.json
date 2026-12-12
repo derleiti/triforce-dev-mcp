@@ -38,7 +38,7 @@
       "type": "remote",
       "url": "https://api.ailinux.me/v1/mcp",
       "headers": {
-        "Authorization": "Basic em9tYmllOmU5RjhEdUtiSC0="
+        "Authorization": "Basic <base64-user-password>"
       },
       "enabled": false
     }
