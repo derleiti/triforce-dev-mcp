@@ -1273,6 +1273,46 @@ async def test_app_ops_always_requires_device_control_grant():
     assert conn.calls[-1][1]['tool'] == 'app_ops'
 
 
+@pytest.mark.asyncio
+async def test_quest_app_only_profile_does_not_authorize_display_input():
+    from app.services.share_manifest import build_share_manifest
+
+    caps = ['app_ops', 'computer_screenshot']
+    conn = DummyConnection('quest-launcher')
+    payload = {
+        'access_mode': 'off',
+        'capabilities': caps,
+        'resources': {'native': {
+            'device': {'control': True, 'app_control_only': True,
+                       'accessibility_ready': False},
+            'display': {'observe': True, 'control': False},
+        }},
+    }
+    conn.share_manifest = build_share_manifest(payload)
+    sessions.bind_workspace('session-A', conn, mode='write', capabilities=caps)
+    req = DummyRequest('session-A')
+    allowed = await call_public_local_tool(req, 'app_ops', {'action': 'list'})
+    assert allowed['isError'] is False
+    assert conn.calls[-1][1]['tool'] == 'app_ops'
+    denied = await call_public_local_tool(req, 'computer_input', {'action': 'home'})
+    assert denied['structuredContent']['code'] == 'WORKSPACE_TOOL_UNAVAILABLE'
+    assert len(conn.calls) == 1
+
+    # Even a stale advertised input capability must not bypass display consent.
+    sessions.bind_workspace('session-A', conn, mode='write',
+                            capabilities=caps + ['computer_input'])
+    denied = await call_public_local_tool(req, 'computer_input', {'action': 'home'})
+    assert denied['structuredContent']['code'] == 'WORKSPACE_DISPLAY_CONTROL_GRANT_REQUIRED'
+    assert len(conn.calls) == 1
+
+    # Revocation must also block a cached app_ops schema.
+    payload['resources']['native']['device']['control'] = False
+    conn.share_manifest = build_share_manifest(payload)
+    denied = await call_public_local_tool(req, 'app_ops', {'action': 'list'})
+    assert denied['structuredContent']['code'] == 'WORKSPACE_DEVICE_CONTROL_GRANT_REQUIRED'
+    assert len(conn.calls) == 1
+
+
 def test_live_vision_tools_are_canonical_and_discoverable_when_unpaired():
     from app.mcp.workspace_tool_contract import WORKSPACE_TOOL_NAMES
     from app.services.mcp_workspace_bridge import DISCOVERABLE_LOCKED_LOCAL_TOOLS
