@@ -405,7 +405,7 @@ def store_auth_code(code: str, client_id: str, redirect_uri: str,
     _save_auth_codes()  # Persist to disk
 
 
-def exchange_auth_code(code: str, code_verifier: str = None) -> Optional[str]:
+def exchange_auth_code(code: str, code_verifier: str = None, client_id: str = None, redirect_uri: str = None) -> Optional[str]:
     """Exchange authorization code for access token (file-based for multi-worker)."""
     _load_auth_codes()  # Load latest from disk
 
@@ -425,7 +425,18 @@ def exchange_auth_code(code: str, code_verifier: str = None) -> Optional[str]:
         logger.warning(f"AUTH_CODE_EXPIRED | code={code[:8]}...")
         return None
 
-    # PKCE verification (if challenge was provided)
+    # Bind exchange to the client/redirect the code was issued for.
+    if client_id and auth_data.get("client_id") != client_id:
+        logger.warning("AUTH_CODE_CLIENT_MISMATCH")
+        return None
+    if redirect_uri and auth_data.get("redirect_uri") != redirect_uri:
+        logger.warning("AUTH_CODE_REDIRECT_MISMATCH")
+        return None
+
+    # PKCE verification is mandatory: codes without a challenge are refused.
+    if not auth_data.get("code_challenge"):
+        logger.warning("PKCE_FAIL | code issued without challenge")
+        return None
     if auth_data.get("code_challenge"):
         if not code_verifier:
             logger.warning("PKCE_FAIL | code_verifier required but not provided")
