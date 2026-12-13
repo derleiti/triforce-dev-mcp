@@ -409,8 +409,8 @@ def _semantic_inventory_groups(tool: Dict[str, Any]) -> List[str]:
 # Group public names by effect so every new public tool needs an explicit
 # decision. The Helper wire aliases use the very same classification.
 _PUBLIC_READS = frozenset({
-    "status", "memory_search", "models", "current_time", "workspace_info",
-    "file_read", "file_tree", "code_read", "code_tree", "code_search", "code_grep",
+    "status", "memory_search", "models", "current_time",
+    "file_read", "code_read", "code_tree", "code_search",
     "aihelper_observe", "aihelper_screenshot", "aihelper_vision_status",
     "aihelper_vision_observe", "aihelper_clipboard_read", "aihelper_device_info",
     "gaming_status", "gaming_observe", "mail_inbox", "notify_list", "wp_list_posts",
@@ -421,23 +421,28 @@ _PUBLIC_EXTERNAL_READS = frozenset({
     "flarum_tags", "flarum_users", "flarum_posts", "mercatai_market", "mercatai_tasks",
 })
 _PUBLIC_WRITES = frozenset({
-    # mail_read can mark a message seen. workspace_status can claim a Share ID.
-    "mail_read", "mail_mark_seen", "workspace_status", "workspace_pair",
+    # mail_read can mark a message seen. A Share ID passed as path can
+    # rebind the session, so these file/workspace tools are not read-only.
+    "mail_read", "mail_mark_seen", "file_tree", "code_grep", "workspace_info",
     "directory_create", "aihelper_vision_start", "aihelper_vision_stop",
-    "wp_create_draft", "notify_send",
+    "wp_create_draft",
 })
 _PUBLIC_EXTERNAL_WRITES = frozenset({
-    "chat", "specialist", "crawl", "mercatai_agent", "gaming_launch",
+    # notify_send can deliver into another account inbox.
+    "chat", "specialist", "crawl", "mercatai_agent", "gaming_launch", "notify_send",
 })
 _PUBLIC_DESTRUCTIVE = frozenset({
     # Includes overwrites, revocations, terminations and sandbox write-back.
-    "aihelper_pair", "aihelper_clipboard_write", "aihelper_compute_execute",
+    # workspace_pair/status can revoke an existing lease via claim.
+    "aihelper_pair", "aihelper_clipboard_write", "workspace_pair", "workspace_status",
     "aihelper_process_ops", "aihelper_service_ops", "aihelper_window_ops",
     "workspace_clear", "file_edit", "file_ops", "code_edit", "notify_read",
     "notify_clear", "gaming_stop", "cloudflare_dns_delete",
 })
 _PUBLIC_EXTERNAL_DESTRUCTIVE = frozenset({
+    # aihelper_compute_execute docker mode has public internet egress.
     "git", "aihelper_app_ops", "aihelper_input", "gaming_input", "mail_send",
+    "aihelper_compute_execute",
     "wp_update_post", "wp_delete_post", "wp_create_page", "wp_multi_ai_post",
     "flarum_post_create", "flarum_post_edit", "flarum_discussion_create",
     "n8n_mcp_call", "mercatai_bid", "mercatai_deliver", "mercatai_stripe",
