@@ -17,6 +17,7 @@ Credentials from .env:
 
 from __future__ import annotations
 
+import os
 import secrets
 import logging
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -120,9 +121,44 @@ async def oauth_protected_resource(request: Request, path: str = ""):
     return get_protected_resource_metadata(issuer, f"/{path}" if path else "/")
 
 
+
+# Exact redirect URIs for known MCP clients. Override/extend via
+# MCP_OAUTH_REDIRECT_URIS (comma-separated); when set, it replaces defaults.
+_DEFAULT_REDIRECT_URIS = {
+    "https://agent.meta.ai/api/hatch/oauth/callback",
+    "https://chatgpt.com/connector_platform_oauth_redirect",
+    "https://claude.ai/api/mcp/auth_callback",
+}
+
+
+def _redirect_uri_allowed(redirect_uri: str) -> bool:
+    parts = urlsplit(redirect_uri or "")
+    if parts.scheme not in {"https", "http"} or not parts.netloc or parts.fragment:
+        return False
+    # RFC 8252 loopback: any port on localhost/127.0.0.1/::1.
+    if parts.hostname in {"localhost", "127.0.0.1", "::1"}:
+        return parts.scheme == "http"
+    configured = os.getenv("MCP_OAUTH_REDIRECT_URIS", "").strip()
+    allowed = {u.strip() for u in configured.split(",") if u.strip()} or _DEFAULT_REDIRECT_URIS
+    return redirect_uri in allowed
+
+
+def _require_owner_consent(request: Request) -> None:
+    """Owner authentication = consent. Fail closed when unconfigured.
+
+    Interim gate until a full login/consent UI exists: the browser shows a
+    Basic Auth prompt; only the owner credentials (MCP_OAUTH_USER/PASS)
+    release an authorization code, including powerful scopes.
+    """
+    username, password = _extract_basic_auth(request)
+    if not _validate_credentials(username, password):
+        raise HTTPException(
+            401, "Owner authentication required",
+            headers={"WWW-Authenticate": 'Basic realm="AILinux MCP OAuth"'},
+        )
+
 # ============================================================================
-# Authorization Endpoint - AUTO-AUTHORIZE (no login page)
-# Credentials are validated at /token endpoint (client_secret_basic)
+# Authorization Endpoint - owner-authenticated consent, PKCE S256 required
 # ============================================================================
 
 @router.get("/authorize")
@@ -139,12 +175,15 @@ async def authorize_get(
     """
     OAuth 2.0 Authorization Endpoint (GET).
 
-    AUTO-AUTHORIZE: Immediately generates auth code and redirects.
-    Actual credential validation happens at /token endpoint.
-    This is standard OAuth 2.0 with PKCE for public clients.
+    Requires owner authentication (consent) and PKCE S256.
     """
     if response_type != "code":
         raise HTTPException(400, "Unsupported response_type. Use 'code'.")
+    if not code_challenge or code_challenge_method != "S256":
+        raise HTTPException(400, "PKCE with S256 code_challenge is required.")
+    if not _redirect_uri_allowed(redirect_uri):
+        raise HTTPException(400, "redirect_uri is not registered.")
+    _require_owner_consent(request)
 
     # Generate authorization code - validation happens at /token.
     # Validate/narrow the requested scope to the supported set (RFC 8414 scope
@@ -231,6 +270,8 @@ async def token_endpoint(request: Request):
     if grant_type == "authorization_code":
         code = form.get("code", "")
         code_verifier = form.get("code_verifier")
+        if not code_verifier:
+            raise HTTPException(400, "code_verifier is required (PKCE).")
 
         # Get client credentials (from form or Basic Auth header)
         client_id = form.get("client_id", "")
@@ -245,7 +286,7 @@ async def token_endpoint(request: Request):
                 logger.warning(f"TOKEN_FAIL | grant=authorization_code | reason=invalid_client")
                 raise HTTPException(401, "Invalid client credentials")
 
-        token = exchange_auth_code(code, code_verifier)
+        token = exchange_auth_code(code, code_verifier, client_id=client_id or None, redirect_uri=form.get("redirect_uri") or None)
         if not token:
             raise HTTPException(400, "Invalid or expired authorization code")
 
