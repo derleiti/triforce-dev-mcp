@@ -826,7 +826,7 @@ async def test_public_discovery_has_complete_effects_and_consistent_hints():
         hints = tools[name]["annotations"]
         return hints["readOnlyHint"], hints["openWorldHint"], hints["destructiveHint"]
 
-    assert effects("file_tree") == effects("code_grep") == effects("workspace_info") == (False, False, False)
+    assert effects("file_tree") == effects("code_grep") == effects("workspace_info") == (False, False, True)
     assert effects("search") == (True, True, False)
     assert effects("mail_read") == (False, False, False)
     assert effects("workspace_status") == effects("workspace_pair") == (False, False, True)

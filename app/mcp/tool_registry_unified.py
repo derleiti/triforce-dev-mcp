@@ -421,9 +421,8 @@ _PUBLIC_EXTERNAL_READS = frozenset({
     "flarum_tags", "flarum_users", "flarum_posts", "mercatai_market", "mercatai_tasks",
 })
 _PUBLIC_WRITES = frozenset({
-    # mail_read can mark a message seen. A Share ID passed as path can
-    # rebind the session, so these file/workspace tools are not read-only.
-    "mail_read", "mail_mark_seen", "file_tree", "code_grep", "workspace_info",
+    # mail_read can mark a message seen.
+    "mail_read", "mail_mark_seen",
     "directory_create", "aihelper_vision_start", "aihelper_vision_stop",
     "wp_create_draft",
 })
@@ -433,8 +432,11 @@ _PUBLIC_EXTERNAL_WRITES = frozenset({
 })
 _PUBLIC_DESTRUCTIVE = frozenset({
     # Includes overwrites, revocations, terminations and sandbox write-back.
-    # workspace_pair/status can revoke an existing lease via claim.
+    # workspace_pair/status can revoke an existing lease via claim. A Share
+    # ID passed as path to file_tree/code_grep/workspace_info can likewise
+    # rebind the session and revoke the previous lease.
     "aihelper_pair", "aihelper_clipboard_write", "workspace_pair", "workspace_status",
+    "file_tree", "code_grep", "workspace_info",
     "aihelper_process_ops", "aihelper_service_ops", "aihelper_window_ops",
     "workspace_clear", "file_edit", "file_ops", "code_edit", "notify_read",
     "notify_clear", "gaming_stop", "cloudflare_dns_delete",
