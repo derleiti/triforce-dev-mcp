@@ -34,6 +34,26 @@ curl -X POST https://api.ailinux.me/v1/mcp \
   -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search","arguments":{"query":"test"}}}'
 ```
 
+### JSON-RPC-Methoden und Autorisierung
+
+Als JSON-RPC-`method` sind nur die MCP-Protokollmethoden erlaubt:
+`initialize`, `server/discover`, `ping`, `tools/list`, `tools/call`,
+`prompts/list`, `prompts/get`, `resources/list`, `resources/read` sowie
+`notifications/*` (werden nur quittiert, führen nichts aus). Tools werden
+kanonisch über `tools/call` mit `params.name`/`params.arguments` aufgerufen.
+
+Legacy-Clients, die einen Tool-Namen direkt als `method` senden
+(z. B. `{"method": "posts.create", "params": {...}}`), funktionieren für
+autorisierte Caller weiter: Der Server routet sie intern durch denselben
+`tools/call`-Pfad, sodass dieselbe Autorisierung (`is_tool_allowed`) gilt
+wie beim kanonischen Aufruf. Das Ergebnis ist dann das übliche
+Tool-Result-Envelope (`content`/`structuredContent`/`isError`) statt der
+rohen Handler-Antwort. Für nicht autorisierte Caller (z. B. Public Guest
+bei Schreib-/Admin-Tools) lautet das Ergebnis `MCP_TOOL_FORBIDDEN`, der
+Handler wird nicht ausgeführt. Unbekannte Methoden und nicht unterstützte
+Protokollmethoden (z. B. `logging/setLevel`) erhalten JSON-RPC-Fehler
+`-32601`.
+
 ---
 
 ## Tool Categories

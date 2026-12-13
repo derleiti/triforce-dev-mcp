@@ -434,15 +434,96 @@ async def _call_tool_handler(
     return await handler(arguments)
 
 
+# JSON-RPC methods that are MCP protocol, not tools.  This is the complete
+# protocol surface this server implements: ``initialize``/``server/discover``
+# and ``notifications/*`` are acknowledged by the dispatchers themselves,
+# the rest resolve to the protocol handlers in MCP_HANDLERS.  Unsupported
+# protocol methods (logging/setLevel, completion/complete,
+# resources/templates/list, ...) deliberately stay -32601, as before.
+MCP_PROTOCOL_METHODS = frozenset({
+    "initialize",
+    "server/discover",
+    "ping",
+    "tools/list",
+    "tools/call",
+    "prompts/list",
+    "prompts/get",
+    "resources/list",
+    "resources/read",
+})
+
+
+def _legacy_direct_tool_handler(method: Any) -> Optional[Callable[..., Awaitable[Any]]]:
+    """Return the handler for a legacy direct-tool JSON-RPC method, if any.
+
+    Before S1 was fixed, any MCP_HANDLERS key sent as the JSON-RPC method
+    (``{"method": "codebase_edit"}``, ``posts.create``, ...) executed
+    directly, bypassing the ``is_tool_allowed`` authorization that only ran
+    on the ``tools/call`` path -- a public guest could reach codebase,
+    CLI-agent, WordPress and admin handlers.  The documented legacy style
+    (see app/mcp/api_docs.py) is kept working for authorized callers, but
+    only for names that were dispatchable before; no new direct surface
+    (e.g. ``shell``, which exists only behind ``tools/call``) is opened.
+    """
+    if not isinstance(method, str) or not method:
+        return None
+    if method in MCP_PROTOCOL_METHODS or method.startswith("notifications/"):
+        return None
+    handler = MCP_HANDLERS.get(method)
+    if handler is None and "." in method:
+        handler = MCP_HANDLERS.get(method.replace(".", "_"))
+    if handler is None and "_" in method:
+        handler = MCP_HANDLERS.get(method.replace("_", "."))
+    return handler
+
+
+def _is_supported_mcp_method(method: Any) -> bool:
+    """True if a JSON-RPC method may be dispatched at all (S1 allowlist)."""
+    if not isinstance(method, str) or not method:
+        return False
+    if method in MCP_PROTOCOL_METHODS or method.startswith("notifications/"):
+        return True
+    return _legacy_direct_tool_handler(method) is not None
+
+
 async def _call_mcp_method_handler(
     method: str,
-    handler: Callable[..., Awaitable[Any]],
     params: Dict[str, Any],
     request: Request,
 ) -> Any:
-    if method in {"tools/list", "tools/call"}:
-        return await handler(params, request=request)
-    return await handler(params)
+    """Dispatch one allowlisted JSON-RPC method.
+
+    Protocol methods run their protocol handler.  Legacy direct-tool
+    methods are routed through ``handle_tools_call`` so alias resolution,
+    workspace routing and ``is_tool_allowed`` apply exactly as for a
+    canonical ``tools/call`` -- the params object becomes the tool
+    arguments, and the result is the usual tool-result envelope.
+    """
+    if method == "ping":
+        return {}
+    if method == "server/discover":
+        return build_discover_result(
+            server_name="ailinux-mcp-server",
+            server_version=VERSION,
+            instructions=_mcp_instructions_for_request(request),
+        )
+    if method in MCP_PROTOCOL_METHODS:
+        handler = MCP_HANDLERS.get(method)
+        if handler is None:  # pragma: no cover - allowlist/handlers drift
+            raise LookupError(method)
+        if method in {"initialize", "tools/list", "tools/call"}:
+            return await handler(params, request=request)
+        return await handler(params)
+    if _legacy_direct_tool_handler(method) is not None:
+        mcp_logger.info(
+            "MCP_LEGACY_DIRECT_METHOD | method=%s | auth_method=%s",
+            method,
+            getattr(getattr(request, "state", None), "mcp_auth_method", None),
+        )
+        return await handle_tools_call(
+            {"name": method, "arguments": params}, request=request
+        )
+    raise LookupError(method)
 
 
 def _finish_tools_list(
@@ -4915,9 +4996,16 @@ async def mcp_messages_handler(request: Request, session_id: Optional[str] = Non
 
     try:
         body = await request.json()
+        if not isinstance(body, dict):
+            return JSONResponse(
+                content={"jsonrpc": "2.0", "error": {"code": -32600, "message": "Invalid Request", "data": "request body must be a JSON object"}, "id": None},
+                status_code=400
+            )
         jsonrpc_version = body.get("jsonrpc")
         method = body.get("method")
         params = body.get("params", {})
+        if params is None:
+            params = {}
         req_id = body.get("id")
 
         if jsonrpc_version != "2.0":
@@ -4927,10 +5015,16 @@ async def mcp_messages_handler(request: Request, session_id: Optional[str] = Non
                 status_code=400
             )
 
-        if not method:
+        if not isinstance(method, str) or not method:
             error_msg = "method field is required"
             return JSONResponse(
                 content={"jsonrpc": "2.0", "error": {"code": -32600, "message": "Invalid Request", "data": error_msg}, "id": req_id},
+                status_code=400
+            )
+
+        if not isinstance(params, dict):
+            return JSONResponse(
+                content={"jsonrpc": "2.0", "error": {"code": -32602, "message": "Invalid params", "data": "params must be an object"}, "id": req_id},
                 status_code=400
             )
 
@@ -4954,28 +5048,24 @@ async def mcp_messages_handler(request: Request, session_id: Optional[str] = Non
 
             return JSONResponse(content=response)
 
-        # Handle notifications/initialized (client acknowledgment)
-        if method == "notifications/initialized":
+        # Notifications are fire-and-forget acknowledgments; they never
+        # dispatch to a tool handler.
+        if method.startswith("notifications/"):
             return JSONResponse(content={"jsonrpc": "2.0", "result": {}, "id": req_id})
 
-        # Handle other MCP methods through standard handlers
-        handler = MCP_HANDLERS.get(method)
-        # NOTE: V4-fallback removed 2026-04-28 (Code Review) — the previous
-        # "call_v4_tool(tool_name, arguments)" call referenced undefined names
-        # in this scope, raised NameError, and was silently swallowed. Standard
-        # MCP methods (tools/list, tools/call, etc.) are handled via MCP_HANDLERS
-        # directly; v4 tool dispatch is done inside handle_tools_call.
-
-        if not handler:
+        # S1: only protocol methods dispatch directly; legacy
+        # direct-tool methods go through tools/call authorization
+        # inside _call_mcp_method_handler, everything else is -32601.
+        if not _is_supported_mcp_method(method):
             error_msg = f"Method '{method}' not supported"
             return JSONResponse(
                 content={"jsonrpc": "2.0", "error": {"code": -32601, "message": "Method not found", "data": error_msg}, "id": req_id},
                 status_code=404
             )
 
-        # Execute handler. Request-aware standard MCP methods enforce
-        # client-specific tool visibility and call permissions.
-        result = await _call_mcp_method_handler(method, handler, params, request)
+        # Execute the allowlisted method. Request-aware protocol methods
+        # enforce client-specific tool visibility and call permissions.
+        result = await _call_mcp_method_handler(method, params, request)
 
         latency_ms = (_time.time() - start_time) * 1000
 
@@ -5051,9 +5141,17 @@ async def _process_mcp_request(
 
     start_time = _time.time()
 
+    if not isinstance(body, dict):
+        return {
+            "jsonrpc": "2.0",
+            "error": {"code": -32600, "message": "Invalid Request", "data": "request body must be a JSON object"},
+            "id": None
+        }
     jsonrpc_version = body.get("jsonrpc")
     method = body.get("method")
     params = body.get("params", {})
+    if params is None:
+        params = {}
     req_id = body.get("id")
 
     # Validate JSON-RPC version
@@ -5066,7 +5164,7 @@ async def _process_mcp_request(
 
     # Handle notifications (methods starting with "notifications/")
     # These can come with or without an id depending on client
-    if method and method.startswith("notifications/"):
+    if isinstance(method, str) and method.startswith("notifications/"):
         # Notifications are fire-and-forget, just acknowledge
         # Common notifications: initialized, cancelled, progress, etc.
         if req_id is None:
@@ -5075,10 +5173,17 @@ async def _process_mcp_request(
             # Some clients send notifications with id, return empty success
             return {"jsonrpc": "2.0", "result": {}, "id": req_id}
 
-    if not method:
+    if not isinstance(method, str) or not method:
         return {
             "jsonrpc": "2.0",
             "error": {"code": -32600, "message": "Invalid Request", "data": "method is required"},
+            "id": req_id
+        }
+
+    if not isinstance(params, dict):
+        return {
+            "jsonrpc": "2.0",
+            "error": {"code": -32602, "message": "Invalid params", "data": "params must be an object"},
             "id": req_id
         }
 
@@ -5105,28 +5210,19 @@ async def _process_mcp_request(
         await multi_logger.log_mcp(method, params, result, latency_ms)
         return {"jsonrpc": "2.0", "result": result, "id": req_id}
 
-    # Find handler
-    handler = MCP_HANDLERS.get(method)
-    # Compatibility fallback
-    if not handler and "." in method:
-        handler = MCP_HANDLERS.get(method.replace(".", "_"))
-    if not handler and "_" in method:
-        handler = MCP_HANDLERS.get(method.replace("_", "."))
-
-    # NOTE: Dead V4 fallback removed 2026-04-28 (Code Review) — referenced
-    # undefined names tool_name/arguments. Tool calls are dispatched through
-    # the "tools/call" handler which has correct argument extraction.
-
-    if not handler:
+    # S1: only protocol methods dispatch directly; legacy direct-tool
+    # methods go through tools/call authorization inside
+    # _call_mcp_method_handler, everything else is -32601.
+    if not _is_supported_mcp_method(method):
         return {
             "jsonrpc": "2.0",
             "error": {"code": -32601, "message": "Method not found", "data": f"'{method}' not supported"},
             "id": req_id
         }
 
-    # Execute handler
+    # Execute the allowlisted method
     try:
-        result = await _call_mcp_method_handler(method, handler, params, request)
+        result = await _call_mcp_method_handler(method, params, request)
         latency_ms = (_time.time() - start_time) * 1000
         await multi_logger.log_mcp(method, params, result, latency_ms)
         if method == "tools/call" and isinstance(params, dict):
