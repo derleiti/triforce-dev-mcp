@@ -45,6 +45,7 @@ def test_unauthenticated_authorize_gets_no_code(client):
     r = client.get("/authorize", params=_params())
     assert r.status_code == 401
     assert "code=" not in r.headers.get("location", "")
+    assert r.headers.get("www-authenticate", "").startswith("Basic ")
 
 
 def test_authorize_requires_pkce_s256(client):
