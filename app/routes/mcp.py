@@ -3293,6 +3293,15 @@ def _safe_path(relative_path: str) -> Optional[Path]:
             _mcp_logger.warning(f"Path traversal attempt: {normalized_path}")
             return None
 
+        # 8. Secret-file denylist (C2): codebase_* tools are reachable by
+        # credential-less guests, so credential-named files inside the
+        # project (credentials*.json, api_token.yaml, *.pem, ...) must not
+        # be readable just because their suffix is a text suffix.
+        from app.utils.secret_paths import is_secret_path
+        if is_secret_path(normalized_path) or is_secret_path(full_path):
+            _mcp_logger.warning(f"Secret path attempt: {normalized_path}")
+            return None
+
         return full_path
 
     except Exception as e:
