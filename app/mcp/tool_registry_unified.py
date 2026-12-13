@@ -404,6 +404,68 @@ def _semantic_inventory_groups(tool: Dict[str, Any]) -> List[str]:
     return sorted(set(groups))
 
 
+# Tool hints describe the strongest supported mode, even when the current
+# share lacks that permission. These are discovery metadata, never grants.
+# Group public names by effect so every new public tool needs an explicit
+# decision. The Helper wire aliases use the very same classification.
+_PUBLIC_READS = frozenset({
+    "status", "memory_search", "models", "current_time", "workspace_info",
+    "file_read", "file_tree", "code_read", "code_tree", "code_search", "code_grep",
+    "aihelper_observe", "aihelper_screenshot", "aihelper_vision_status",
+    "aihelper_vision_observe", "aihelper_clipboard_read", "aihelper_device_info",
+    "gaming_status", "gaming_observe", "mail_inbox", "notify_list", "wp_list_posts",
+    "cloudflare_dns_list", "cloudflare_dns_get", "mercatai_developer",
+})
+_PUBLIC_EXTERNAL_READS = frozenset({
+    "search", "flarum_discussions", "flarum_discussion_get", "flarum_post_get",
+    "flarum_tags", "flarum_users", "flarum_posts", "mercatai_market", "mercatai_tasks",
+})
+_PUBLIC_WRITES = frozenset({
+    # mail_read can mark a message seen. workspace_status can claim a Share ID.
+    "mail_read", "mail_mark_seen", "workspace_status", "workspace_pair",
+    "directory_create", "aihelper_vision_start", "aihelper_vision_stop",
+    "wp_create_draft", "notify_send",
+})
+_PUBLIC_EXTERNAL_WRITES = frozenset({
+    "chat", "specialist", "crawl", "mercatai_agent", "gaming_launch",
+})
+_PUBLIC_DESTRUCTIVE = frozenset({
+    # Includes overwrites, revocations, terminations and sandbox write-back.
+    "aihelper_pair", "aihelper_clipboard_write", "aihelper_compute_execute",
+    "aihelper_process_ops", "aihelper_service_ops", "aihelper_window_ops",
+    "workspace_clear", "file_edit", "file_ops", "code_edit", "notify_read",
+    "notify_clear", "gaming_stop", "cloudflare_dns_delete",
+})
+_PUBLIC_EXTERNAL_DESTRUCTIVE = frozenset({
+    "git", "aihelper_app_ops", "aihelper_input", "gaming_input", "mail_send",
+    "wp_update_post", "wp_delete_post", "wp_create_page", "wp_multi_ai_post",
+    "flarum_post_create", "flarum_post_edit", "flarum_discussion_create",
+    "n8n_mcp_call", "mercatai_bid", "mercatai_deliver", "mercatai_stripe",
+    "mercatai_report", "web_worker", "nova_chat_agent",
+})
+PUBLIC_HINT_NAMES = (
+    _PUBLIC_READS | _PUBLIC_EXTERNAL_READS | _PUBLIC_WRITES | _PUBLIC_EXTERNAL_WRITES
+    | _PUBLIC_DESTRUCTIVE | _PUBLIC_EXTERNAL_DESTRUCTIVE
+)
+
+
+def public_tool_annotations(tool: Dict[str, Any]) -> Dict[str, Any]:
+    """Describe the final public projection without modifying cached schemas."""
+    name = str(tool.get("name") or "")
+    # workspace_status and workspace_pair offer fewer actions than aihelper_pair.
+    if name not in PUBLIC_HINT_NAMES:
+        name = AIHELPER_LEGACY_ALIASES.get(name, name)
+    hints = dict(tool.get("annotations") or {})
+    unknown = name not in PUBLIC_HINT_NAMES
+    hints.update(
+        readOnlyHint=name in _PUBLIC_READS or name in _PUBLIC_EXTERNAL_READS,
+        openWorldHint=unknown or name in _PUBLIC_EXTERNAL_READS
+        or name in _PUBLIC_EXTERNAL_WRITES or name in _PUBLIC_EXTERNAL_DESTRUCTIVE,
+        destructiveHint=unknown or name in _PUBLIC_DESTRUCTIVE or name in _PUBLIC_EXTERNAL_DESTRUCTIVE,
+    )
+    return hints
+
+
 def usage_hint_for_tool(tool: Dict[str, Any]) -> str:
     name = str(tool.get("name") or "")
     annotations = tool.get("annotations") or {}
@@ -454,10 +516,18 @@ def _decorate_tool_metadata(tool: Dict[str, Any]) -> Dict[str, Any]:
     return tool
 
 
-def get_inventory_catalog(tools: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+def get_inventory_catalog(
+    tools: List[Dict[str, Any]], *, public: bool = False,
+) -> Dict[str, Dict[str, Any]]:
     """Task-oriented discovery index for progressive/scrollable tool selection."""
     catalog: Dict[str, Dict[str, Any]] = {}
     canonical = get_inventory_map(tools)
+    public_tooltips = {}
+    if public:
+        for tool in tools:
+            name = tool["name"]
+            if name in PUBLIC_HINT_NAMES or name in AIHELPER_LEGACY_ALIASES:
+                public_tooltips[name] = tooltip_for_tool({**tool, "annotations": public_tool_annotations(tool)})
 
     def item(tool: Dict[str, Any]) -> Dict[str, Any]:
         return {
@@ -465,7 +535,7 @@ def get_inventory_catalog(tools: List[Dict[str, Any]]) -> Dict[str, Dict[str, An
             "display_name": str(tool.get("x_display_name") or tool.get("name") or ""),
             "scope": str(tool.get("x_scope") or "global"),
             "access": str(tool.get("x_access") or "policy"),
-            "tooltip": str(tool.get("x_tooltip") or tool.get("x_usage_hint") or ""),
+            "tooltip": public_tooltips.get(tool["name"]) or str(tool.get("x_tooltip") or tool.get("x_usage_hint") or ""),
         }
 
     for name, members in canonical.items():
