@@ -211,6 +211,37 @@ def test_resume_token_reconnects_same_session_after_suspend():
     assert sessions.get_workspace('session-A')['client_id'] == 'mobile-2'
 
 
+def test_resumed_share_refresh_replaces_capabilities_even_when_empty():
+    code = sessions.create_web_pair_code()
+    first = DummyConnection('initial-helper')
+    waiting = sessions.register_waiting_workspace(code, first, mode='read_only',
+                                                  capabilities=['device_info', 'vision_observe'])
+    token = waiting['resume_token']
+    replacement = DummyConnection('resumed-helper')
+    # Settings may change before the user sends the pending Join ID.
+    pending = sessions.reconnect_workspace_with_resume_token(
+        token, replacement, mode='read_only', capabilities=['device_info'])
+    assert pending['waiting_for_session'] is True
+    assert pending['resume_token'] == token
+    claimed = sessions.claim_waiting_workspace(code, 'session-A')
+    assert claimed['lease_id'] == pending['lease_id']
+    # Cleanup of the old transport must not suspend the replacement.
+    sessions.suspend_connection(first)
+    assert sessions.get_workspace('session-A')['connection'] is replacement
+    # Active settings refresh uses the same durable credential and connection.
+    refreshed = sessions.reconnect_workspace_with_resume_token(
+        token, replacement, mode='read_only', capabilities=[])
+    assert refreshed['lease_id'] == claimed['lease_id']
+    assert refreshed['resume_token'] == token
+    assert refreshed['capabilities'] == []
+    assert sessions.get_workspace('session-A')['capabilities'] == []
+    # Missing list retains the last explicit grants; an empty list never does.
+    resumed = sessions.reconnect_workspace_with_resume_token(
+        token, replacement, mode='write', capabilities=None)
+    assert resumed['capabilities'] == []
+    assert resumed['mode'] == 'read_only'
+
+
 def test_resume_token_can_authorize_an_additional_transport_alias():
     code = sessions.create_web_pair_code()
     conn = DummyConnection('mobile-1')
