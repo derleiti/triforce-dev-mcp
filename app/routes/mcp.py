@@ -498,17 +498,25 @@ def _finish_tools_list(
             if discovery_profile:
                 from ..mcp.tool_registry_unified import filter_tools_for_profile
                 filtered_tools = filter_tools_for_profile(filtered_tools, discovery_profile)
-            # The public/workspace overlay can replace canonical entries. Reapply
-            # effective read-only metadata and the short model-facing hint after
-            # the overlay so discovery text matches the enforced route policy.
-            from ..mcp.tool_registry_unified import usage_hint_for_tool
+            # Public schemas may be replaced by the overlay. Compute the hints
+            # from the final tool name without changing execution or RBAC.
+            from ..mcp.tool_registry_unified import (
+                public_tool_annotations, tooltip_for_tool, usage_hint_for_tool,
+            )
+            from ..services.mcp_workspace_bridge import is_public_guest
+            public = is_public_guest(request)
             refreshed_tools = []
             for overlaid in filtered_tools:
                 refreshed = dict(overlaid)
-                refreshed_annotations = dict(refreshed.get("annotations") or {})
-                refreshed_annotations["readOnlyHint"] = is_readonly_tool(str(refreshed.get("name") or ""))
-                refreshed["annotations"] = refreshed_annotations
+                if public:
+                    refreshed["annotations"] = public_tool_annotations(refreshed)
+                else:
+                    refreshed_annotations = dict(refreshed.get("annotations") or {})
+                    refreshed_annotations["readOnlyHint"] = is_readonly_tool(str(refreshed.get("name") or ""))
+                    refreshed["annotations"] = refreshed_annotations
                 refreshed["x_usage_hint"] = usage_hint_for_tool(refreshed)
+                if public:
+                    refreshed["x_tooltip"] = tooltip_for_tool(refreshed)
                 refreshed_tools.append(refreshed)
             filtered_tools = refreshed_tools
         except Exception as exc:
@@ -2159,11 +2167,7 @@ def _request_has_full_access(request: Optional[Request]) -> bool:
 
 
 async def handle_tools_list(params: Dict[str, Any], request: Optional[Request] = None) -> Dict[str, Any]:
-    """MCP tools/list with a minimal default and canonical inventory profiles.
-
-    Legacy handlers remain callable for compatibility, but duplicate/dead tools
-    are intentionally not advertised to models.
-    """
+    """List the caller's effective tools or an explicitly requested profile."""
     inventory = str(params.get("inventory", "")).strip()
     if not inventory:
         # Discovery default. "core" keeps an unauthenticated or narrow client's
@@ -2216,7 +2220,8 @@ async def handle_tools_list(params: Dict[str, Any], request: Optional[Request] =
         )
         # Compact semantic index for clients that implement progressive disclosure.
         # These are discovery labels only; RBAC and per-tool policy remain authoritative.
-        result["inventories"] = get_inventory_catalog(canonical_tools)
+        from ..services.mcp_workspace_bridge import is_public_guest
+        result["inventories"] = get_inventory_catalog(canonical_tools, public=is_public_guest(request))
         result["selected_inventory"] = inventory
         return result
     except Exception as e:
