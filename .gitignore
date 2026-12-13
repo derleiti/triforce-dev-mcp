@@ -158,6 +158,7 @@ tests/*
 !tests/test_lemonsqueezy_shop_contract.py
 !tests/test_aicoder_mcp_contract.py
 !tests/test_mcp_http_compatibility.py
+!tests/test_mcp_method_dispatch_authz.py
 !tests/test_remote_coding_agent.py
 !tests/test_aicoder_runner.py
 !tests/test_aicoder_agent_events.py
@@ -168,6 +169,7 @@ tests/*
 !tests/test_workspace_compute_sandbox.py
 !tests/test_oauth_consent_pkce.py
 !tests/test_registration_gate_s2.py
+!tests/test_c2_guest_file_read.py
 # DKIM-Keys — private keys, never commit
 docker/mailserver/config/opendkim/
 # Temp/debug files

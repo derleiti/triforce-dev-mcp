@@ -52,6 +52,7 @@ from ..services.huggingface_inference import HF_INFERENCE_TOOLS, HF_HANDLERS
 from ..mcp.adaptive_code import ADAPTIVE_CODE_TOOLS, ADAPTIVE_CODE_HANDLERS
 from ..mcp.structured_admin import STRUCTURED_ADMIN_TOOLS, STRUCTURED_ADMIN_HANDLERS
 from ..utils.throttle import request_slot
+from ..utils.mcp_security import is_tool_allowed
 from ..mcp.api_docs import get_api_docs, API_DOCUMENTATION
 from ..mcp.specialists import specialist_router, SPECIALISTS
 from ..mcp.context import context_manager, prompt_library
@@ -1828,10 +1829,30 @@ async def mcp_rpc_endpoint(request: Request):
             }
         )
 
+    if not isinstance(body, dict):
+        return JSONResponse(
+            status_code=400,
+            content={
+                "jsonrpc": "2.0",
+                "error": {"code": -32600, "message": "Invalid Request"},
+                "id": None
+            }
+        )
     jsonrpc = body.get("jsonrpc")
     method = body.get("method")
     params = body.get("params", {})
+    if params is None:
+        params = {}
     req_id = body.get("id")
+    if not isinstance(params, dict):
+        return JSONResponse(
+            status_code=400,
+            content={
+                "jsonrpc": "2.0",
+                "error": {"code": -32602, "message": "Invalid params"},
+                "id": req_id
+            }
+        )
     # Log the incoming MCP request
     _log.info(f"MCP request: method={method}")
 
@@ -1879,7 +1900,12 @@ async def mcp_rpc_endpoint(request: Request):
         )
 
     elif method == "tools/list":
-        tools_result = get_tools()
+        # S1 chain fix: discovery follows the same authorization as
+        # execution, so non-full callers no longer see privileged tools.
+        tools_result = [
+            tool for tool in get_tools()
+            if is_tool_allowed(str(tool.get("name") or ""), request, {})
+        ]
 
         latency_ms = (_time.time() - start_time) * 1000
         await multi_logger.log_mcp(method, params, {"tools_count": len(tools_result)}, latency_ms)
@@ -1896,12 +1922,44 @@ async def mcp_rpc_endpoint(request: Request):
         tool_name = params.get("name")
         arguments = params.get("arguments", {})
 
-        handler = TOOL_HANDLERS.get(tool_name)
+        handler = TOOL_HANDLERS.get(tool_name) if isinstance(tool_name, str) else None
         if not handler:
             return JSONResponse(
                 content={
                     "jsonrpc": "2.0",
                     "error": {"code": -32601, "message": f"Tool '{tool_name}' not found"},
+                    "id": req_id
+                },
+                headers=response_headers
+            )
+
+        if not isinstance(arguments, dict):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "jsonrpc": "2.0",
+                    "error": {"code": -32602, "message": "Invalid params"},
+                    "id": req_id
+                },
+                headers=response_headers
+            )
+        if not is_tool_allowed(tool_name, request, arguments):
+            payload = {
+                "ok": False,
+                "error": "Tool is not allowed for this MCP client",
+                "code": "MCP_TOOL_FORBIDDEN",
+                "tool_name": tool_name,
+            }
+            return JSONResponse(
+                content={
+                    "jsonrpc": "2.0",
+                    "result": {
+                        "content": [
+                            {"type": "text", "text": json.dumps(payload, separators=(',', ':'))}
+                        ],
+                        "structuredContent": payload,
+                        "isError": True
+                    },
                     "id": req_id
                 },
                 headers=response_headers
@@ -2061,9 +2119,20 @@ async def _handle_agent_mcp_call(agent_id: str, request: Request):
             }
         )
 
+    if not isinstance(body, dict):
+        return JSONResponse(
+            status_code=400,
+            content={
+                "jsonrpc": "2.0",
+                "error": {"code": -32600, "message": "Invalid Request"},
+                "id": None
+            }
+        )
     jsonrpc = body.get("jsonrpc")
     method = body.get("method")
     params = body.get("params", {})
+    if params is None:
+        params = {}
     req_id = body.get("id")
 
     if jsonrpc != "2.0":
@@ -2072,6 +2141,44 @@ async def _handle_agent_mcp_call(agent_id: str, request: Request):
             content={
                 "jsonrpc": "2.0",
                 "error": {"code": -32600, "message": "Invalid Request"},
+                "id": req_id
+            }
+        )
+    if not isinstance(params, dict):
+        return JSONResponse(
+            status_code=400,
+            content={
+                "jsonrpc": "2.0",
+                "error": {"code": -32602, "message": "Invalid params"},
+                "id": req_id
+            }
+        )
+
+    # S1 chain fix: agent lifecycle/call/output map to the privileged
+    # agent_* tools and need the same authorization as tools/call.
+    _agent_tool_by_method = {
+        "agent/start": "agent_start",
+        "agent/stop": "agent_stop",
+        "agent/call": "agent_call",
+        "agent/output": "agent_output",
+    }
+    _effective_method = method
+    if method == "tools/call":
+        _effective_method = params.get("name")
+    _agent_tool = (
+        _agent_tool_by_method.get(_effective_method)
+        if isinstance(_effective_method, str) else None
+    )
+    if _agent_tool is not None and not is_tool_allowed(_agent_tool, request, params):
+        return JSONResponse(
+            status_code=403,
+            content={
+                "jsonrpc": "2.0",
+                "error": {
+                    "code": -32001,
+                    "message": "Tool is not allowed for this MCP client",
+                    "data": {"code": "MCP_TOOL_FORBIDDEN", "tool_name": _agent_tool},
+                },
                 "id": req_id
             }
         )

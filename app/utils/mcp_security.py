@@ -555,6 +555,8 @@ def is_tool_allowed(tool_name: str, request, arguments: Optional[Dict[str, Any]]
     internal_full = is_internal_full_request(request)
     if internal_full:
         return True
+    if name in SERVER_FILE_TOOLS and not _is_authenticated_request(request):
+        return False
     try:
         from app.mcp.tool_registry_unified import (
             CANONICAL_TOOL_NAMES,
@@ -592,6 +594,15 @@ PUBLIC_GUEST_DENIED_TOOLS: Set[str] = {
     "tristar_memory_store",
 }
 
+# Server-side file tools read the TriForce host filesystem.  Credential-less
+# guests have no legitimate need for that: their file access is the paired
+# local workspace, which the workspace bridge routes (lease + share grant)
+# before this gate is consulted.  These names therefore stay discoverable
+# for guests (not in PUBLIC_GUEST_DENIED_TOOLS, so paired-workspace clients
+# keep their cached schema) but server-side execution requires a real
+# authenticated identity or internal_full.  C2.
+SERVER_FILE_TOOLS: Set[str] = {"file_read", "file_ops"}
+
 EXTERNAL_TOOL_ALLOWLIST: Set[str] = EXTERNAL_TOOL_ALLOWLIST_FULL
 
 
@@ -602,6 +613,7 @@ __all__ = [
     "AI_CODER_TOOL_ALLOWLIST",
     "PRIVILEGED_TOOLS",
     "PUBLIC_GUEST_DENIED_TOOLS",
+    "SERVER_FILE_TOOLS",
     "client_ip",
     "is_ai_coder_request",
     "is_internal_full_request",
