@@ -542,8 +542,14 @@ class TestMcpRuntimeSecurity:
         assert is_tool_allowed("tristar_memory_store", guest, {"content": "poison"}) is False
         assert is_tool_allowed("shell", guest, {}) is False
 
+        # S2: mere authentication no longer unlocks owner integrations
+        # (server-side owner credentials); owner/admin authority does.
+        assert is_tool_allowed("mail_inbox", authenticated, {}) is False
+        assert is_tool_allowed("n8n_mcp_call", authenticated, {}) is False
+        authenticated.state.mcp_authority_role = "human_owner"
         assert is_tool_allowed("mail_inbox", authenticated, {}) is True
         assert is_tool_allowed("n8n_mcp_call", authenticated, {}) is True
+        authenticated.state.mcp_authority_role = "human_member"
         assert is_tool_allowed("group_chat_create", authenticated, {}) is False
         assert is_tool_allowed("status", authenticated, {}) is True
         assert is_tool_allowed("memory_store", authenticated, {"content": "trusted"}) is True
