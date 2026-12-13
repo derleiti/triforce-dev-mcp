@@ -476,12 +476,65 @@ def _is_authenticated_request(request) -> bool:
     return bool(method and method not in {"public_guest", "none", "anonymous"} and user)
 
 
+# Owner integrations (scope "triforce_auth": mail, WordPress, forum,
+# Cloudflare, Stripe, n8n, notifications, ...) run with server-side owner
+# credentials, so mere authentication must never unlock them (S2). Trusted
+# identities are exactly the owner-recognition paths already used elsewhere:
+#   * JWT authority human_owner/human_admin (ADMIN_EMAIL root owner,
+#     ADMIN_USER_IDS admins, fresh WordPress admin -- resolve_user_authority),
+#   * identities listed in ADMIN_EMAIL / ADMIN_USER_IDS /
+#     TRIFORCE_OWNER_ALLOWLIST (comma-separated, read at call time so the
+#     owner can allowlist a service identity without a code change),
+#   * the server-side MCP owner credential itself (Basic auth or an OAuth
+#     token issued to MCP_OAUTH_USER); full-scope OAuth tokens and internal
+#     callers already qualify via internal_full before this check.
+# A self-registered member (human_member, any tier incl. pro) qualifies via
+# none of these and stays on the global/workspace surface.
+_OWNER_ALLOWLIST_ENVS = ("ADMIN_EMAIL", "ADMIN_USER_IDS", "TRIFORCE_OWNER_ALLOWLIST")
+_TRUSTED_AUTHORITY_ROLES = {"human_owner", "human_admin"}
+
+
+def _owner_allowlist() -> Set[str]:
+    allowed: Set[str] = set()
+    for env_name in _OWNER_ALLOWLIST_ENVS:
+        for value in (os.environ.get(env_name) or "").replace(";", ",").split(","):
+            value = value.strip().lower()
+            if value:
+                allowed.add(value)
+    return allowed
+
+
+def is_trusted_integration_request(request) -> bool:
+    """True only for owner/admin identities allowed to use owner integrations."""
+    if not _is_authenticated_request(request):
+        return False
+    state = getattr(request, "state", None)
+    authority = str(getattr(state, "mcp_authority_role", "") or "").strip().lower()
+    if authority in _TRUSTED_AUTHORITY_ROLES:
+        return True
+    user = str(getattr(state, "mcp_auth_user", "") or "").strip().lower()
+    if user and user in _owner_allowlist():
+        return True
+    method = str(getattr(state, "mcp_auth_method", "") or "").strip().lower()
+    owner_credential_user = (os.environ.get("MCP_OAUTH_USER") or "").strip().lower()
+    if (
+        owner_credential_user
+        and method in {"basic", "bearer", "query"}
+        and secrets.compare_digest(user, owner_credential_user)
+    ):
+        return True
+    return False
+
+
 def is_tool_allowed(tool_name: str, request, arguments: Optional[Dict[str, Any]] = None) -> bool:
     """Authorize one server-side MCP call after discovery filtering.
 
     Global tools follow the external allowlist/read-only rules. TriForce account
-    integrations (mail/forum/WordPress/notifications/Nova/n8n) require a real
-    authenticated identity. TriForce engine/admin tools remain internal_full only.
+    integrations (mail/forum/WordPress/notifications/Nova/n8n) run with
+    server-side owner credentials and require a trusted owner/admin identity
+    (see is_trusted_integration_request); any other authenticated account --
+    including a self-registered one -- is denied. TriForce engine/admin tools
+    remain internal_full only.
     AILinux Helper tools are authorized separately by the workspace lease/share
     manifest and are routed before this server-side gate.
     """
@@ -519,7 +572,7 @@ def is_tool_allowed(tool_name: str, request, arguments: Optional[Dict[str, Any]]
     if scope == TOOL_SCOPE_TRIFORCE_ADMIN:
         return False
     if scope == TOOL_SCOPE_TRIFORCE_AUTH:
-        return _is_authenticated_request(request)
+        return is_trusted_integration_request(request)
     if name in PRIVILEGED_TOOLS:
         return False
     if name in PUBLIC_GUEST_DENIED_TOOLS and not _is_authenticated_request(request):
@@ -552,6 +605,7 @@ __all__ = [
     "client_ip",
     "is_ai_coder_request",
     "is_internal_full_request",
+    "is_trusted_integration_request",
     "filter_tools_for_external",
     "is_tool_allowed",
     "generate_hmac_token",
