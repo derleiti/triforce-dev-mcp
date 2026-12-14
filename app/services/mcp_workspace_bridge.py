@@ -780,7 +780,7 @@ async def call_workspace_tool(request: Request, name: str, arguments: Dict[str, 
                     )
             else:
                 refreshed = await wait_for_workspace_executor(request, binding, timeout=wait_seconds)
-                return _workspace_binding_response(refreshed, token=workspace_token if not effective_sid else str(binding.get("resume_token") or ""))
+                return _workspace_binding_response(refreshed, token=str(binding.get("resume_token") or ""))
         elif action == "disconnect":
             if binding is None or not effective_sid:
                 return {
