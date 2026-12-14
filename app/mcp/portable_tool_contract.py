@@ -96,11 +96,11 @@ PORTABLE_DEVICE_TOOLS = [
     },
     {
         "name": "computer_input",
-        "description": "Send bounded keyboard, pointer, gesture or navigation input to the paired native device only when the user explicitly enabled computer control. Supports desktop mouse/keyboard adapters and Android Accessibility control. Prefer target_id from vision_observe for semantic actions; coordinate input remains available as a fallback.",
+        "description": "Send bounded keyboard, pointer, gesture or navigation input to the paired native device only when the user explicitly enabled computer control. Supports desktop mouse/keyboard adapters and Android Accessibility control. Quest virtual HID supports mouse_down and mouse_up only when quest_hid_drag is advertised on the active lease; use bounded relative move between them and release the same button. Prefer target_id from vision_observe for semantic actions; coordinate input remains available as a fallback.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["click", "double_click", "move", "scroll", "type", "key", "tap", "long_press", "swipe", "wake", "wake_screen", "back", "home", "recents", "notifications", "invoke"]},
+                "action": {"type": "string", "enum": ["click", "double_click", "move", "mouse_down", "mouse_up", "scroll", "type", "key", "tap", "long_press", "swipe", "wake", "wake_screen", "back", "home", "recents", "notifications", "invoke"]},
                 "x": {"type": "integer", "description": "Primary pointer X or Android swipe start X."},
                 "y": {"type": "integer", "description": "Primary pointer Y or Android swipe start Y."},
                 "x1": {"type": "integer", "description": "Compatibility alias for Android swipe start X."},

@@ -928,6 +928,16 @@ async def call_workspace_tool(request: Request, name: str, arguments: Dict[str, 
             "The paired helper has not granted desktop control for this workspace.",
             tool=name,
         )
+    if (
+        wire_name == "computer_input"
+        and arguments.get("action") in ("mouse_down", "mouse_up")
+        and "quest_hid_drag" not in capabilities
+    ):
+        return _tool_error(
+            "WORKSPACE_QUEST_HID_DRAG_UNAVAILABLE",
+            "The paired Quest Helper has not advertised active virtual HID drag support.",
+            tool=name,
+        )
     if wire_name in SHARE_DEVICE_READ_TOOLS and not manifest_has_grant(
         _binding_share_manifest(binding), RESOURCE_DEVICE, "read"
     ):

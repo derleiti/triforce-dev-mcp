@@ -1283,6 +1283,30 @@ async def test_computer_input_uses_display_control_without_extra_device_control_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["mouse_down", "mouse_up"])
+async def test_quest_drag_requires_display_grant_and_live_feature_marker(action):
+    conn = DummyConnection("quest-drag")
+    conn.share_manifest = {"grants": [{"resource": "display", "action": "control"}]}
+    req = DummyRequest("session-quest-drag")
+    args = {"action": action, "button": "left"}
+    sessions.bind_workspace("session-quest-drag", conn, mode="write", capabilities=["computer_input"])
+    blocked = await call_public_local_tool(req, "aihelper_input", args)
+    assert blocked["structuredContent"]["code"] == "WORKSPACE_QUEST_HID_DRAG_UNAVAILABLE"
+    assert conn.calls == []
+    sessions.bind_workspace("session-quest-drag", conn, mode="write", capabilities=["computer_input", "quest_hid_drag"])
+    conn.share_manifest = {"grants": []}
+    blocked = await call_public_local_tool(req, "aihelper_input", args)
+    assert blocked["structuredContent"]["code"] == "WORKSPACE_DISPLAY_CONTROL_GRANT_REQUIRED"
+    assert conn.calls == []
+    conn.share_manifest = {"grants": [{"resource": "display", "action": "control"}]}
+    allowed = await call_public_local_tool(req, "aihelper_input", args)
+    assert allowed["isError"] is False
+    assert conn.calls[-1][1]["tool"] == "computer_input"
+    assert conn.calls[-1][1]["arguments"]["action"] == action
+    assert conn.calls[-1][1]["arguments"]["button"] == "left"
+
+
+@pytest.mark.asyncio
 async def test_app_ops_always_requires_device_control_grant():
     conn = DummyConnection('android-apps')
     conn.share_manifest = {
