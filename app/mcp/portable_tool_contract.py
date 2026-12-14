@@ -96,7 +96,7 @@ PORTABLE_DEVICE_TOOLS = [
     },
     {
         "name": "computer_input",
-        "description": "Send bounded keyboard, pointer, gesture or navigation input to the paired native device only when the user explicitly enabled computer control. Supports desktop mouse/keyboard adapters and Android Accessibility control. Quest virtual HID supports mouse_down and mouse_up only when quest_hid_drag is advertised on the active lease; use bounded relative move between them and release the same button. Prefer target_id from vision_observe for semantic actions; coordinate input remains available as a fallback.",
+        "description": "Send bounded keyboard, pointer, gesture or navigation input to the paired native device only when the user explicitly enabled computer control. Supports platform-specific desktop mouse/keyboard adapters and Android Accessibility control. A submitted input is not proof of its visible outcome; observe fresh UI state. System Home is not the physical HID keyboard Home key. Quest virtual HID supports mouse_down and mouse_up only when quest_hid_drag is advertised on the active lease; use bounded relative move between them and release the same button. Prefer target_id from vision_observe for semantic actions; coordinate input remains available as a fallback.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -113,7 +113,7 @@ PORTABLE_DEVICE_TOOLS = [
                 "delta_y": {"type": "integer", "minimum": -10000, "maximum": 10000, "default": 0},
                 "text": {"type": "string", "maxLength": 65536},
                 "keys": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
-                "target_id": {"type": "string", "maxLength": 256, "description": "Stable target identifier from the latest native vision/accessibility scene."},
+                "target_id": {"type": "string", "maxLength": 256, "description": "Opaque scene-local target identifier from the latest native vision/accessibility scene; refresh after any UI change. Semantic click/type must not fall back to unrelated coordinates."},
                 "observe_after": {"type": "boolean", "default": False, "description": "Ask the native Helper to return a fresh accessibility scene with the input result, avoiding a second round trip after UI-changing actions."},
                 "observe_wait_ms": {"type": "integer", "minimum": 0, "maximum": 500, "default": 180, "description": "Maximum bounded wait for accessibility events to settle before observe_after returns the scene."},
                 **_CTX,
