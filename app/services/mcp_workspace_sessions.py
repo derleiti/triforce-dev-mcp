@@ -284,6 +284,8 @@ def _load_lease_by_resume(token: str) -> Optional[dict[str, Any]]:
             "created_at": now,
             "expires_at": float(data.get("expires_at") or (now + LEASE_TTL_SECONDS)),
             "pair_expires_at": 0,
+            "pair_consumed_at": now,
+            "join_hash": str(data.get("join_hash") or ""),
             "connection": None,
             "connection_id": None,
             "client_id": "",
@@ -1000,6 +1002,9 @@ def _detach_session_from_previous_pair(session_id: str, new_pair_key: str | None
     old_pair["paired_session_ids"] = sorted(aliases)
     if str(old_pair.get("paired_session_id") or "") == session_id:
         old_pair["paired_session_id"] = next(iter(sorted(aliases)), None)
+    # The old lease must also forget the alias durably. Otherwise a process
+    # restart or old Helper reconnect can rebind it to the previous device.
+    _persist_lease(old_pair)
 
 
 def bind_workspace(
@@ -1095,13 +1100,31 @@ def _restore_workspace_for_alias(session_id: str) -> Optional[dict[str, Any]]:
         now = time.time()
         if float(data.get("expires_at") or 0) <= now:
             return None
+        # The alias index is only an optimization. A revoked alias can still
+        # have a stale Redis index when other aliases retain the lease.
+        aliases = {str(x) for x in (data.get("paired_session_ids") or []) if str(x)}
+        legacy = str(data.get("paired_session_id") or "")
+        if legacy:
+            aliases.add(legacy)
+        if str(session_id) not in aliases:
+            return None
         resume_hash = str(data.get("resume_hash") or "")
-        pair_key = "resume:" + resume_hash if resume_hash else ""
-        item = {
+        pair_key = _RESUME_INDEX.get(resume_hash) or ("resume:" + resume_hash if resume_hash else "")
+        existing = _WEB_PAIR.get(pair_key)
+        if existing and str(existing.get("lease_id") or "") != str(data.get("lease_id") or lease_id):
+            return None
+        if existing:
+            # Do not overwrite another alias's already restored/live pair.
+            existing_aliases = {str(x) for x in (existing.get("paired_session_ids") or []) if str(x)}
+            if str(session_id) not in existing_aliases and str(existing.get("paired_session_id") or "") != str(session_id):
+                return None
+        item = existing or {
             "code": "",
             "created_at": now,
             "expires_at": float(data.get("expires_at") or (now + LEASE_TTL_SECONDS)),
             "pair_expires_at": 0,
+            "pair_consumed_at": now,
+            "join_hash": str(data.get("join_hash") or ""),
             "connection": None,
             "connection_id": None,
             "client_id": "",
