@@ -954,10 +954,18 @@ def pair_code_kind(code: str) -> tuple[str, Optional[str]]:
 
 
 def get_workspace_by_token(token: str | None) -> Optional[dict[str, Any]]:
-    """Resolve a web pairing ID as a transport-independent workspace lease token."""
+    """Resolve a legacy workspace token without adding a session alias."""
     if not token:
         return None
-    web = resolve_web_pair_code(str(token)) or resolve_resume_token(str(token))
+    return _binding_for_pair(resolve_web_pair_code(str(token)) or resolve_resume_token(str(token)))
+
+
+def get_workspace_by_resume_token(token: str | None) -> Optional[dict[str, Any]]:
+    """Read an existing lease using its resume credential, without claiming an alias."""
+    return _binding_for_pair(resolve_resume_token(str(token))) if token else None
+
+
+def _binding_for_pair(web: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
     if not web:
         return None
     aliases = [str(x) for x in (web.get("paired_session_ids") or []) if str(x)]
