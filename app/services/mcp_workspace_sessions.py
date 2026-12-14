@@ -225,8 +225,11 @@ def _load_lease_by_resume(token: str) -> Optional[dict[str, Any]]:
     pair_key = _RESUME_INDEX.get(resume_hash)
     if pair_key:
         item = _WEB_PAIR.get(pair_key)
-        if item and not _expired(item):
+        if item and not _expired(item) and secrets.compare_digest(str(item.get("resume_hash") or ""), resume_hash):
             return item
+        # A pair key can retain the original hash in its name after handoff.
+        # Never authenticate against an index whose actual credential rotated.
+        _RESUME_INDEX.pop(resume_hash, None)
     client = _redis_client()
     if client is None:
         return None
@@ -1113,13 +1116,26 @@ def _restore_workspace_for_alias(session_id: str) -> Optional[dict[str, Any]]:
         resume_hash = str(data.get("resume_hash") or "")
         pair_key = _RESUME_INDEX.get(resume_hash) or ("resume:" + resume_hash if resume_hash else "")
         existing = _WEB_PAIR.get(pair_key)
+        if existing is None:
+            # Reuse an existing in-process lease regardless of its storage key.
+            # A conflicting/rotated credential must never create a second pair.
+            matching = [(key, item) for key, item in _WEB_PAIR.items()
+                        if str(item.get("lease_id") or "") == str(data.get("lease_id") or lease_id)]
+            if len(matching) > 1:
+                return None
+            if matching:
+                pair_key, existing = matching[0]
         if existing and str(existing.get("lease_id") or "") != str(data.get("lease_id") or lease_id):
             return None
         if existing:
-            # Do not overwrite another alias's already restored/live pair.
-            existing_aliases = {str(x) for x in (existing.get("paired_session_ids") or []) if str(x)}
-            if str(session_id) not in existing_aliases and str(existing.get("paired_session_id") or "") != str(session_id):
+            # During handoff the in-memory token can already be rotated while
+            # the previous persisted alias record is being replaced.
+            if not secrets.compare_digest(str(existing.get("resume_hash") or ""), resume_hash):
                 return None
+            # Redis confirmed both alias membership and lease identity above.
+            # Reconcile the membership, not the live executor or local grants.
+            existing["paired_session_ids"] = sorted(aliases)
+            existing["paired_session_id"] = legacy if legacy in aliases else next(iter(sorted(aliases)), None)
         item = existing or {
             "code": "",
             "created_at": now,

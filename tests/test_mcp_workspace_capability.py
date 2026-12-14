@@ -1774,3 +1774,45 @@ def test_resume_alias_switch_after_memory_loss_persists_detachment(monkeypatch):
     sessions._RESUME_INDEX.clear()
     assert sessions.resolve_resume_token(old['resume_token'])['paired_session_ids'] == ['other-old']
     assert sessions.get_workspace_lease('switching')['lease_id'] == new['lease_id']
+
+
+def test_handoff_after_memory_loss_never_reindexes_old_resume_hash(monkeypatch):
+    fake = FakeRedis()
+    monkeypatch.setattr(sessions, '_redis_client', lambda: fake)
+    code = sessions.create_web_pair_code()
+    sessions.register_waiting_workspace(code, DummyConnection('browser'), mode='write', capabilities=['file_read'])
+    first = sessions.claim_waiting_workspace(code, 'handoff-alias')
+    old = first['resume_token']
+    ticket = sessions.consume_workspace_handoff_ticket(
+        sessions.create_workspace_handoff_ticket(old, target='android'))
+    sessions._SESSION_WORKSPACE.clear()
+    sessions._WEB_PAIR.clear()
+    sessions._RESUME_INDEX.clear()
+    moved = sessions.complete_workspace_handoff(ticket, DummyConnection('app'), mode='write', capabilities=['file_read'])
+    assert moved['resume_token'] != old
+    assert sessions.resolve_resume_token(old) is None
+    assert sessions._resume_key(old) not in sessions._RESUME_INDEX
+    assert sessions.resolve_resume_token(moved['resume_token']) is not None
+    assert sessions.get_workspace('handoff-alias')['client_id'] == 'app'
+    # Defensive fast path must not authenticate even a poisoned stale index.
+    sessions._RESUME_INDEX[sessions._resume_key(old)] = moved['reconnect_pair_key']
+    assert sessions.resolve_resume_token(old) is None
+
+
+def test_new_persisted_alias_reconciles_membership_without_replacing_live_pair(monkeypatch):
+    fake = FakeRedis()
+    monkeypatch.setattr(sessions, '_redis_client', lambda: fake)
+    code = sessions.create_web_pair_code()
+    conn = DummyConnection('live-worker')
+    sessions.register_waiting_workspace(code, conn, mode='write', capabilities=['file_read'])
+    first = sessions.claim_waiting_workspace(code, 'alias-a')
+    item = sessions._WEB_PAIR[first['reconnect_pair_key']]
+    # Simulate another worker's authorized claim persisting the new alias.
+    persisted = dict(item, paired_session_ids=['alias-a', 'alias-b'], paired_session_id='alias-b')
+    sessions._persist_lease(persisted)
+    restored = sessions.get_workspace_lease('alias-b')
+    assert restored['lease_id'] == first['lease_id']
+    assert restored['executor_online'] is True
+    assert restored['connection'] is conn
+    assert sessions._WEB_PAIR[first['reconnect_pair_key']] is item
+    assert item['paired_session_ids'] == ['alias-a', 'alias-b']
