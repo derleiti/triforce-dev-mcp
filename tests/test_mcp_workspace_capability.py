@@ -1749,4 +1749,28 @@ def test_restoring_second_alias_does_not_replace_live_pair(monkeypatch):
     sessions._SESSION_WORKSPACE.pop('restore-alias')
     restored = sessions.get_workspace_lease('restore-alias')
     assert restored['lease_id'] == first['lease_id']
+    assert restored['executor_online'] is True
+    assert restored['connection'] is conn
     assert sessions.resolve_resume_token(first['resume_token'])['connection'] is conn
+
+
+def test_resume_alias_switch_after_memory_loss_persists_detachment(monkeypatch):
+    fake = FakeRedis()
+    monkeypatch.setattr(sessions, '_redis_client', lambda: fake)
+    a = sessions.create_web_pair_code()
+    sessions.register_waiting_workspace(a, DummyConnection('old'), mode='read_only', capabilities=['device_info'])
+    old = sessions.claim_waiting_workspace(a, 'switching')
+    sessions.claim_workspace_with_resume_token(old['resume_token'], 'other-old')
+    b = sessions.create_web_pair_code()
+    sessions.register_waiting_workspace(b, DummyConnection('new'), mode='read_only', capabilities=['device_info'])
+    new = sessions.claim_waiting_workspace(b, 'other-new')
+    sessions._SESSION_WORKSPACE.clear()
+    sessions._WEB_PAIR.clear()
+    sessions._RESUME_INDEX.clear()
+    rebound = sessions.claim_workspace_with_resume_token(new['resume_token'], 'switching')
+    assert rebound['lease_id'] == new['lease_id']
+    sessions._SESSION_WORKSPACE.clear()
+    sessions._WEB_PAIR.clear()
+    sessions._RESUME_INDEX.clear()
+    assert sessions.resolve_resume_token(old['resume_token'])['paired_session_ids'] == ['other-old']
+    assert sessions.get_workspace_lease('switching')['lease_id'] == new['lease_id']
