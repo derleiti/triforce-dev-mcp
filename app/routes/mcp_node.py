@@ -666,6 +666,10 @@ async def websocket_connect(
                 connection.share_manifest = share_manifest
                 legacy_share = legacy_workspace_view(share_manifest)
                 shared_capabilities = list(legacy_share.get("capabilities") or [])
+                # A resume/handoff can omit the inventory; an explicit empty
+                # list revokes it. The live manifest still fails closed for
+                # omitted resource grants.
+                capability_update = shared_capabilities if "capabilities" in share else None
                 logger.info(
                     "Workspace capability manifest | client=%s count=%d capabilities=%s",
                     client_id,
@@ -678,7 +682,7 @@ async def websocket_connect(
                         handoff_context, connection,
                         mode=legacy_share["mode"],
                         task=legacy_share["task"],
-                        capabilities=legacy_share["capabilities"],
+                        capabilities=capability_update,
                     )
                     previous_connection = binding.pop("previous_connection", None)
                     logger.info(
@@ -711,7 +715,7 @@ async def websocket_connect(
                         resume_token, connection,
                         mode=legacy_share["mode"],
                         task=legacy_share["task"],
-                        capabilities=legacy_share["capabilities"],
+                        capabilities=capability_update,
                     )
                     waiting_for_session = bool(binding.get("waiting_for_session"))
                     logger.info(

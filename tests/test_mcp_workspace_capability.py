@@ -211,6 +211,37 @@ def test_resume_token_reconnects_same_session_after_suspend():
     assert sessions.get_workspace('session-A')['client_id'] == 'mobile-2'
 
 
+def test_resumed_share_refresh_replaces_capabilities_even_when_empty():
+    code = sessions.create_web_pair_code()
+    first = DummyConnection('initial-helper')
+    waiting = sessions.register_waiting_workspace(code, first, mode='read_only',
+                                                  capabilities=['device_info', 'vision_observe'])
+    token = waiting['resume_token']
+    replacement = DummyConnection('resumed-helper')
+    # Settings may change before the user sends the pending Join ID.
+    pending = sessions.reconnect_workspace_with_resume_token(
+        token, replacement, mode='read_only', capabilities=['device_info'])
+    assert pending['waiting_for_session'] is True
+    assert pending['resume_token'] == token
+    claimed = sessions.claim_waiting_workspace(code, 'session-A')
+    assert claimed['lease_id'] == pending['lease_id']
+    # Cleanup of the old transport must not suspend the replacement.
+    sessions.suspend_connection(first)
+    assert sessions.get_workspace('session-A')['connection'] is replacement
+    # Active settings refresh uses the same durable credential and connection.
+    refreshed = sessions.reconnect_workspace_with_resume_token(
+        token, replacement, mode='read_only', capabilities=[])
+    assert refreshed['lease_id'] == claimed['lease_id']
+    assert refreshed['resume_token'] == token
+    assert refreshed['capabilities'] == []
+    assert sessions.get_workspace('session-A')['capabilities'] == []
+    # Missing list retains the last explicit grants; an empty list never does.
+    resumed = sessions.reconnect_workspace_with_resume_token(
+        token, replacement, mode='write', capabilities=None)
+    assert resumed['capabilities'] == []
+    assert resumed['mode'] == 'read_only'
+
+
 def test_resume_token_can_authorize_an_additional_transport_alias():
     code = sessions.create_web_pair_code()
     conn = DummyConnection('mobile-1')
@@ -1297,6 +1328,46 @@ async def test_app_ops_always_requires_device_control_grant():
     assert conn.calls[-1][1]['tool'] == 'app_ops'
 
 
+@pytest.mark.asyncio
+async def test_quest_app_only_profile_does_not_authorize_display_input():
+    from app.services.share_manifest import build_share_manifest
+
+    caps = ['app_ops', 'computer_screenshot']
+    conn = DummyConnection('quest-launcher')
+    payload = {
+        'access_mode': 'off',
+        'capabilities': caps,
+        'resources': {'native': {
+            'device': {'control': True, 'app_control_only': True,
+                       'accessibility_ready': False},
+            'display': {'observe': True, 'control': False},
+        }},
+    }
+    conn.share_manifest = build_share_manifest(payload)
+    sessions.bind_workspace('session-A', conn, mode='write', capabilities=caps)
+    req = DummyRequest('session-A')
+    allowed = await call_public_local_tool(req, 'app_ops', {'action': 'list'})
+    assert allowed['isError'] is False
+    assert conn.calls[-1][1]['tool'] == 'app_ops'
+    denied = await call_public_local_tool(req, 'computer_input', {'action': 'home'})
+    assert denied['structuredContent']['code'] == 'WORKSPACE_TOOL_UNAVAILABLE'
+    assert len(conn.calls) == 1
+
+    # Even a stale advertised input capability must not bypass display consent.
+    sessions.bind_workspace('session-A', conn, mode='write',
+                            capabilities=caps + ['computer_input'])
+    denied = await call_public_local_tool(req, 'computer_input', {'action': 'home'})
+    assert denied['structuredContent']['code'] == 'WORKSPACE_DISPLAY_CONTROL_GRANT_REQUIRED'
+    assert len(conn.calls) == 1
+
+    # Revocation must also block a cached app_ops schema.
+    payload['resources']['native']['device']['control'] = False
+    conn.share_manifest = build_share_manifest(payload)
+    denied = await call_public_local_tool(req, 'app_ops', {'action': 'list'})
+    assert denied['structuredContent']['code'] == 'WORKSPACE_DEVICE_CONTROL_GRANT_REQUIRED'
+    assert len(conn.calls) == 1
+
+
 def test_live_vision_tools_are_canonical_and_discoverable_when_unpaired():
     from app.mcp.workspace_tool_contract import WORKSPACE_TOOL_NAMES
     from app.services.mcp_workspace_bridge import DISCOVERABLE_LOCKED_LOCAL_TOOLS
@@ -1579,3 +1650,32 @@ async def test_live_vision_start_rejects_malformed_profile(args):
     result = await call_public_local_tool(DummyRequest('session-A'), 'vision_start', args)
     assert result['structuredContent']['code'] == 'WORKSPACE_INVALID_ARGUMENT'
     assert conn.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capability_field,expected", [({}, ["device_info"]), ({"capabilities": []}, [])])
+async def test_resume_route_preserves_omitted_inventory_but_revokes_explicit_empty(capability_field, expected, monkeypatch):
+    from unittest.mock import AsyncMock
+    from fastapi import WebSocketDisconnect
+    from app.routes import mcp_node
+
+    code = sessions.create_web_pair_code()
+    first = DummyConnection("initial-route-helper")
+    waiting = sessions.register_waiting_workspace(code, first, mode="read_only", capabilities=["device_info"])
+    sessions.claim_waiting_workspace(code, "route-resume-session")
+    ticket = sessions.create_workspace_resume_ticket(waiting["resume_token"])
+    monkeypatch.setattr(mcp_node, "CONNECTED_CLIENTS", {})
+    ws = SimpleNamespace(
+        headers={}, query_params={"mode": "workspace", "pair_code": ticket},
+        accept=AsyncMock(), send_json=AsyncMock(), close=AsyncMock(),
+        receive_json=AsyncMock(side_effect=[
+            {"method": "tools/list", "params": {"tools": ["client_workspace_tool"]}},
+            {"method": "workspace/share", "params": {"access_mode": "read_only", **capability_field}},
+            WebSocketDisconnect(),
+        ]),
+    )
+    await mcp_node.websocket_connect(ws)
+    assert any(call.args[0].get("method") == "workspace/shared" for call in ws.send_json.await_args_list)
+    lease = sessions.get_workspace_lease("route-resume-session")
+    assert lease["capabilities"] == expected
+    assert lease["mode"] == "read_only"
