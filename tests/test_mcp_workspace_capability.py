@@ -1679,3 +1679,24 @@ async def test_resume_route_preserves_omitted_inventory_but_revokes_explicit_emp
     lease = sessions.get_workspace_lease("route-resume-session")
     assert lease["capabilities"] == expected
     assert lease["mode"] == "read_only"
+
+
+@pytest.mark.asyncio
+async def test_stateless_helper_reconnect_does_not_keep_revoked_lease_alive():
+    code = sessions.create_web_pair_code()
+    conn = DummyConnection("stateless-reconnect")
+    waiting = sessions.register_waiting_workspace(code, conn, mode="read_only", capabilities=["device_info"])
+    token = waiting["resume_token"]
+    sessions.claim_waiting_workspace(code, "only-real-session")
+    sessions.suspend_connection(conn)
+    result = await call_public_local_tool(DummyRequest(""), "aihelper_pair",
+                                         {"action": "reconnect", "workspace_token": token, "wait_seconds": 0})
+    assert result["structuredContent"]["connected"] is True
+    assert result["structuredContent"]["executor_online"] is False
+    assert sessions.resolve_resume_token(token)["paired_session_ids"] == ["only-real-session"]
+    revoked = await call_public_local_tool(DummyRequest("only-real-session"), "aihelper_pair", {"action": "disconnect"})
+    assert revoked["structuredContent"]["revoked"] is True
+    assert sessions.resolve_resume_token(token) is None
+    rejected = await call_public_local_tool(DummyRequest(""), "aihelper_pair",
+                                           {"action": "reconnect", "workspace_token": token, "wait_seconds": 0})
+    assert rejected["structuredContent"]["code"] == "AIHELPER_RESUME_INVALID"

@@ -42,7 +42,7 @@ from .share_manifest import (
     manifest_resource,
 )
 from .mcp_workspace_sessions import (
-    claim_workspace_with_resume_token, clear_session, get_workspace, get_workspace_by_token, get_workspace_lease, mark_transport_detached,
+    claim_workspace_with_resume_token, clear_session, get_workspace, get_workspace_by_token, get_workspace_by_resume_token, get_workspace_lease, mark_transport_detached,
     resolve_web_pair_code, workspace_status as lease_status,
 )
 
@@ -755,6 +755,22 @@ async def call_workspace_tool(request: Request, name: str, arguments: Dict[str, 
         elif action == "status":
             name = "workspace_status"
         elif action == "reconnect":
+            if binding is None and workspace_token:
+                # The caller must prove possession of the existing resume
+                # credential; never infer a lease from IP, UA or a consumed ID.
+                try:
+                    # No transport identity means no durable alias to claim.
+                    # A synthetic alias could keep a revoked lease alive.
+                    binding = (claim_workspace_with_resume_token(workspace_token, effective_sid)
+                               if effective_sid else get_workspace_by_resume_token(workspace_token))
+                    if binding is None:
+                        raise ValueError("resume lease unavailable")
+                except (ValueError, RuntimeError):
+                    return _tool_error(
+                        "AIHELPER_RESUME_INVALID",
+                        "The supplied workspace resume credential is invalid or expired.",
+                        tool="aihelper_pair", action="reconnect", retryable=False,
+                    )
             if binding is None:
                 if code:
                     name = "workspace_pair"
@@ -766,7 +782,7 @@ async def call_workspace_tool(request: Request, name: str, arguments: Dict[str, 
                     )
             else:
                 refreshed = await wait_for_workspace_executor(request, binding, timeout=wait_seconds)
-                return _workspace_binding_response(refreshed, token="")
+                return _workspace_binding_response(refreshed, token=str(binding.get("resume_token") or ""))
         elif action == "disconnect":
             if binding is None or not effective_sid:
                 return {
