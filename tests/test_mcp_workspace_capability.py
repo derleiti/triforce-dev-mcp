@@ -1626,3 +1626,32 @@ async def test_live_vision_start_rejects_malformed_profile(args):
     result = await call_public_local_tool(DummyRequest('session-A'), 'vision_start', args)
     assert result['structuredContent']['code'] == 'WORKSPACE_INVALID_ARGUMENT'
     assert conn.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capability_field,expected", [({}, ["device_info"]), ({"capabilities": []}, [])])
+async def test_resume_route_preserves_omitted_inventory_but_revokes_explicit_empty(capability_field, expected, monkeypatch):
+    from unittest.mock import AsyncMock
+    from fastapi import WebSocketDisconnect
+    from app.routes import mcp_node
+
+    code = sessions.create_web_pair_code()
+    first = DummyConnection("initial-route-helper")
+    waiting = sessions.register_waiting_workspace(code, first, mode="read_only", capabilities=["device_info"])
+    sessions.claim_waiting_workspace(code, "route-resume-session")
+    ticket = sessions.create_workspace_resume_ticket(waiting["resume_token"])
+    monkeypatch.setattr(mcp_node, "CONNECTED_CLIENTS", {})
+    ws = SimpleNamespace(
+        headers={}, query_params={"mode": "workspace", "pair_code": ticket},
+        accept=AsyncMock(), send_json=AsyncMock(), close=AsyncMock(),
+        receive_json=AsyncMock(side_effect=[
+            {"method": "tools/list", "params": {"tools": ["client_workspace_tool"]}},
+            {"method": "workspace/share", "params": {"access_mode": "read_only", **capability_field}},
+            WebSocketDisconnect(),
+        ]),
+    )
+    await mcp_node.websocket_connect(ws)
+    assert any(call.args[0].get("method") == "workspace/shared" for call in ws.send_json.await_args_list)
+    lease = sessions.get_workspace_lease("route-resume-session")
+    assert lease["capabilities"] == expected
+    assert lease["mode"] == "read_only"
