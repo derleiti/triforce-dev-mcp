@@ -211,6 +211,37 @@ def test_resume_token_reconnects_same_session_after_suspend():
     assert sessions.get_workspace('session-A')['client_id'] == 'mobile-2'
 
 
+def test_resumed_share_refresh_replaces_capabilities_even_when_empty():
+    code = sessions.create_web_pair_code()
+    first = DummyConnection('initial-helper')
+    waiting = sessions.register_waiting_workspace(code, first, mode='read_only',
+                                                  capabilities=['device_info', 'vision_observe'])
+    token = waiting['resume_token']
+    replacement = DummyConnection('resumed-helper')
+    # Settings may change before the user sends the pending Join ID.
+    pending = sessions.reconnect_workspace_with_resume_token(
+        token, replacement, mode='read_only', capabilities=['device_info'])
+    assert pending['waiting_for_session'] is True
+    assert pending['resume_token'] == token
+    claimed = sessions.claim_waiting_workspace(code, 'session-A')
+    assert claimed['lease_id'] == pending['lease_id']
+    # Cleanup of the old transport must not suspend the replacement.
+    sessions.suspend_connection(first)
+    assert sessions.get_workspace('session-A')['connection'] is replacement
+    # Active settings refresh uses the same durable credential and connection.
+    refreshed = sessions.reconnect_workspace_with_resume_token(
+        token, replacement, mode='read_only', capabilities=[])
+    assert refreshed['lease_id'] == claimed['lease_id']
+    assert refreshed['resume_token'] == token
+    assert refreshed['capabilities'] == []
+    assert sessions.get_workspace('session-A')['capabilities'] == []
+    # Missing list retains the last explicit grants; an empty list never does.
+    resumed = sessions.reconnect_workspace_with_resume_token(
+        token, replacement, mode='write', capabilities=None)
+    assert resumed['capabilities'] == []
+    assert resumed['mode'] == 'read_only'
+
+
 def test_resume_token_can_authorize_an_additional_transport_alias():
     code = sessions.create_web_pair_code()
     conn = DummyConnection('mobile-1')
@@ -1595,3 +1626,32 @@ async def test_live_vision_start_rejects_malformed_profile(args):
     result = await call_public_local_tool(DummyRequest('session-A'), 'vision_start', args)
     assert result['structuredContent']['code'] == 'WORKSPACE_INVALID_ARGUMENT'
     assert conn.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capability_field,expected", [({}, ["device_info"]), ({"capabilities": []}, [])])
+async def test_resume_route_preserves_omitted_inventory_but_revokes_explicit_empty(capability_field, expected, monkeypatch):
+    from unittest.mock import AsyncMock
+    from fastapi import WebSocketDisconnect
+    from app.routes import mcp_node
+
+    code = sessions.create_web_pair_code()
+    first = DummyConnection("initial-route-helper")
+    waiting = sessions.register_waiting_workspace(code, first, mode="read_only", capabilities=["device_info"])
+    sessions.claim_waiting_workspace(code, "route-resume-session")
+    ticket = sessions.create_workspace_resume_ticket(waiting["resume_token"])
+    monkeypatch.setattr(mcp_node, "CONNECTED_CLIENTS", {})
+    ws = SimpleNamespace(
+        headers={}, query_params={"mode": "workspace", "pair_code": ticket},
+        accept=AsyncMock(), send_json=AsyncMock(), close=AsyncMock(),
+        receive_json=AsyncMock(side_effect=[
+            {"method": "tools/list", "params": {"tools": ["client_workspace_tool"]}},
+            {"method": "workspace/share", "params": {"access_mode": "read_only", **capability_field}},
+            WebSocketDisconnect(),
+        ]),
+    )
+    await mcp_node.websocket_connect(ws)
+    assert any(call.args[0].get("method") == "workspace/shared" for call in ws.send_json.await_args_list)
+    lease = sessions.get_workspace_lease("route-resume-session")
+    assert lease["capabilities"] == expected
+    assert lease["mode"] == "read_only"

@@ -455,7 +455,7 @@ def complete_workspace_handoff(
         "client_id": str(getattr(connection, "client_id", "")),
         "mode": normalized_mode,
         "task": str(task or item.get("task") or "")[:4000],
-        "capabilities": sorted({str(x) for x in (capabilities or item.get("capabilities") or []) if str(x)}),
+        "capabilities": sorted({str(x) for x in (capabilities if capabilities is not None else (item.get("capabilities") or [])) if str(x)}),
         "expires_at": now + LEASE_TTL_SECONDS,
         "helper_connected_at": now,
         "paired_session_ids": sorted(aliases),
@@ -830,7 +830,7 @@ def reconnect_workspace_with_resume_token(token: str, connection: Any, *, mode: 
         "connection": connection, "connection_id": id(connection),
         "client_id": str(getattr(connection, "client_id", "")),
         "mode": normalized_mode, "task": str(task or item.get("task") or "")[:4000],
-        "capabilities": sorted({str(x) for x in (capabilities or item.get("capabilities") or []) if str(x)}),
+        "capabilities": sorted({str(x) for x in (capabilities if capabilities is not None else (item.get("capabilities") or [])) if str(x)}),
         "expires_at": now + LEASE_TTL_SECONDS, "helper_connected_at": now,
         "paired_session_ids": sorted(aliases),
     })
