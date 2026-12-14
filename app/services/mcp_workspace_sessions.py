@@ -989,6 +989,8 @@ def _detach_session_from_previous_pair(session_id: str, new_pair_key: str | None
     switched to a new pairing ID.
     """
     current = _SESSION_WORKSPACE.get(session_id)
+    if not current and new_pair_key:
+        current = _restore_workspace_for_alias(session_id)
     if not current:
         return
     old_pair_key = str(current.get("reconnect_pair_key") or "")
@@ -1140,11 +1142,12 @@ def _restore_workspace_for_alias(session_id: str) -> Optional[dict[str, Any]]:
         if pair_key:
             _WEB_PAIR[pair_key] = item
             _RESUME_INDEX[resume_hash] = pair_key
+        connection = item.get("connection") if _connection_live(item) else None
         binding = {
             "session_id": str(session_id),
-            "connection": None,
-            "connection_id": None,
-            "client_id": "",
+            "connection": connection,
+            "connection_id": id(connection) if connection is not None else None,
+            "client_id": str(getattr(connection, "client_id", "")) if connection is not None else "",
             "mode": item["mode"],
             "task": item["task"],
             "capabilities": list(item["capabilities"]),
@@ -1174,6 +1177,13 @@ def get_workspace_lease(session_id: str | None) -> Optional[dict[str, Any]]:
     item = _SESSION_WORKSPACE.get(session_id)
     if not item:
         item = _restore_workspace_for_alias(str(session_id))
+        live = get_workspace(session_id) if item else None
+        if live:
+            live.update({
+                "state": "ready", "lease_state": "ready", "connected": True,
+                "transport_state": "online", "executor_online": True, "suspended": False,
+            })
+            return live
     if not item:
         return None
     if float(item.get("reconnect_until") or 0) <= time.time():
