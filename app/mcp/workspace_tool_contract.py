@@ -66,6 +66,7 @@ AIHELPER_PAIR_TOOL = {
             'action': {'type': 'string', 'enum': ['status', 'pair', 'reconnect', 'disconnect'], 'default': 'status'},
             'code': {'type': 'string', 'description': 'One-time AILinux Helper Share ID for action=pair. Reconnect normally uses the durable saved lease credential; use a new Share ID only to replace an expired or revoked lease.'},
             'workspace_context': {'type': 'string', 'description': 'Optional non-secret selector supplied by an authenticated bridge.'},
+            'workspace_token': {'type': 'string', 'description': 'Optional secret resume credential returned by a successful pairing. Use for status/reconnect when the transport identity changes; never reuse a consumed Share ID or display this credential.'},
             'wait_seconds': {'type': 'number', 'minimum': 0, 'maximum': 25, 'default': 5},
         },
     },
