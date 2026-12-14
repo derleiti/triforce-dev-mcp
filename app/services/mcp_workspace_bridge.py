@@ -755,6 +755,20 @@ async def call_workspace_tool(request: Request, name: str, arguments: Dict[str, 
         elif action == "status":
             name = "workspace_status"
         elif action == "reconnect":
+            if binding is None and workspace_token:
+                # The caller must prove possession of the existing resume
+                # credential; never infer a lease from IP, UA or a consumed ID.
+                resume_sid = effective_sid or f"workspace-lease-{__import__('uuid').uuid4().hex}"
+                try:
+                    binding = claim_workspace_with_resume_token(workspace_token, resume_sid)
+                    if not sid and not affinity_sid:
+                        mark_transport_detached(resume_sid)
+                except (ValueError, RuntimeError):
+                    return _tool_error(
+                        "AIHELPER_RESUME_INVALID",
+                        "The supplied workspace resume credential is invalid or expired.",
+                        tool="aihelper_pair", action="reconnect", retryable=False,
+                    )
             if binding is None:
                 if code:
                     name = "workspace_pair"
@@ -766,7 +780,7 @@ async def call_workspace_tool(request: Request, name: str, arguments: Dict[str, 
                     )
             else:
                 refreshed = await wait_for_workspace_executor(request, binding, timeout=wait_seconds)
-                return _workspace_binding_response(refreshed, token="")
+                return _workspace_binding_response(refreshed, token=workspace_token if not effective_sid else str(binding.get("resume_token") or ""))
         elif action == "disconnect":
             if binding is None or not effective_sid:
                 return {
