@@ -576,6 +576,7 @@ async def test_client_chat_keepalive_stream_ends_as_valid_json(monkeypatch):
         }
 
     monkeypatch.setattr(client_chat, "get_user_and_tier_from_headers", lambda *args: ("u", client_chat.UserTier.ENTERPRISE))
+    monkeypatch.setattr(client_chat, "curated_model_ids", lambda models, capability="chat": ["openrouter/qwen/qwen3.8-27b", "openrouter/nvidia/test", "openrouter/openai/gpt-6-astra"])
     monkeypatch.setattr(client_chat, "call_registered_model", fake_call_registered_model)
     request = client_chat.ChatRequest(message="hi", model="openrouter/qwen/qwen3.8-27b", max_tokens=8)
     response = await client_chat.client_chat(request, x_aicoder_keepalive="json")
@@ -605,6 +606,7 @@ async def test_client_chat_exposes_provider_diagnostics_on_success(monkeypatch):
         }
 
     monkeypatch.setattr(client_chat, "get_user_and_tier_from_headers", lambda *args: ("u", client_chat.UserTier.ENTERPRISE))
+    monkeypatch.setattr(client_chat, "curated_model_ids", lambda models, capability="chat": ["openrouter/qwen/qwen3.8-27b", "openrouter/nvidia/test", "openrouter/openai/gpt-6-astra"])
     monkeypatch.setattr(client_chat, "call_registered_model", fake_call_registered_model)
     result = await client_chat.client_chat(
         client_chat.ChatRequest(message="hi", model="openrouter/nvidia/test", max_tokens=8)
@@ -624,6 +626,7 @@ async def test_keepalive_preserves_provider_retry_after(monkeypatch):
         })
 
     monkeypatch.setattr(client_chat, "get_user_and_tier_from_headers", lambda *args: ("u", client_chat.UserTier.ENTERPRISE))
+    monkeypatch.setattr(client_chat, "curated_model_ids", lambda models, capability="chat": ["openrouter/qwen/qwen3.8-27b", "openrouter/nvidia/test", "openrouter/openai/gpt-6-astra"])
     monkeypatch.setattr(client_chat, "call_registered_model", fail_registered_model)
     request = client_chat.ChatRequest(message="hi", model="openrouter/nvidia/test", max_tokens=8)
     response = await client_chat.client_chat(request, x_aicoder_keepalive="json")
@@ -647,6 +650,7 @@ async def test_keepalive_uses_short_status_fallback_when_provider_has_no_hint(mo
         })
 
     monkeypatch.setattr(client_chat, "get_user_and_tier_from_headers", lambda *args: ("u", client_chat.UserTier.ENTERPRISE))
+    monkeypatch.setattr(client_chat, "curated_model_ids", lambda models, capability="chat": ["openrouter/qwen/qwen3.8-27b", "openrouter/nvidia/test", "openrouter/openai/gpt-6-astra"])
     monkeypatch.setattr(client_chat, "call_registered_model", fail_registered_model)
     request = client_chat.ChatRequest(message="hi", model="openrouter/nvidia/test", max_tokens=8)
     response = await client_chat.client_chat(request, x_aicoder_keepalive="json")
@@ -664,6 +668,7 @@ async def test_client_chat_keepalive_serializes_immediate_provider_http_error(mo
         raise HTTPException(402, "OpenRouter API 402: insufficient credits")
 
     monkeypatch.setattr(client_chat, "get_user_and_tier_from_headers", lambda *args: ("u", client_chat.UserTier.ENTERPRISE))
+    monkeypatch.setattr(client_chat, "curated_model_ids", lambda models, capability="chat": ["openrouter/qwen/qwen3.8-27b", "openrouter/nvidia/test", "openrouter/openai/gpt-6-astra"])
     monkeypatch.setattr(client_chat, "call_registered_model", fail_registered_model)
     request = client_chat.ChatRequest(message="hi", model="openrouter/openai/gpt-6-astra", max_tokens=8)
     response = await client_chat.client_chat(request, x_aicoder_keepalive="json")

@@ -27,10 +27,11 @@ def test_gemini_requires_explicit_project_confirmation(monkeypatch):
 async def test_free_catalog_does_not_reinsert_failed_ollama(monkeypatch):
     bad = "ollama/glm-5.3-flash:cloud"
     good = "ollama/gemma4:cloud"
-    rows = [ModelInfo(id=m,provider="ollama",capabilities=["chat"],availability="ok") for m in (bad,good)]
+    rows = [ModelInfo(id=m,provider="ollama",capabilities=["chat"],availability="ok",verified_capabilities=["chat"]) for m in (bad,good)]
     monkeypatch.setattr(c.registry,"list_models",AsyncMock(return_value=rows))
     monkeypatch.setattr(c,"get_user_and_tier_from_headers",lambda *a:("anonymous",c.UserTier.GUEST))
-    monkeypatch.setattr(c.availability_service,"filter_available",lambda ids:[i for i in ids if i!=bad])
+    monkeypatch.setattr(c.availability_service,"is_available",lambda mid: mid!=bad)
+    monkeypatch.setattr(mc,"get_store",lambda: type("S",(),{"get":lambda self,m:None})())
     result = await c.get_client_models()
     assert bad not in result.models
     assert good in result.models
@@ -92,22 +93,24 @@ async def test_free_capability_refresh_never_probes_ollama_cloud(monkeypatch,tmp
 async def test_runtime_success_visible_to_clients(monkeypatch):
     name = "openrouter/vendor/test:free"
     row = ModelInfo(id=name, provider="openrouter", capabilities=["chat", "tools"],
-                    availability="unknown", free_status="catalog_free")
+                    availability="ok", verified_capabilities=["chat"], free_status="catalog_free")
     monkeypatch.setenv("OPENROUTER_API_KEY", "synthetic")
     monkeypatch.setattr(c.registry, "list_models", AsyncMock(return_value=[row]))
     monkeypatch.setattr(c, "get_user_and_tier_from_headers", lambda *a: ("demo",c.UserTier.REGISTERED))
-    monkeypatch.setattr(c.availability_service,"get_all_status",lambda: {
-        name: {"status":"available","available":True}})
+    monkeypatch.setattr(mc,"get_store",lambda: type("S",(),{"get":lambda self,m:None})())
     result=await c.get_client_models()
     detail=next(d for d in result.model_details if d["id"]==name)
-    assert detail["availability"]=="ok" and detail["availability_source"]=="runtime"
+    assert detail["availability"]=="ok" and detail["curated"] is True
     assert detail["free_badge"] is True
-    assert row.availability=="unknown"
+    assert row.availability=="ok"
 
 @pytest.mark.asyncio
 async def test_ollama_stream_failure_recorded(monkeypatch):
     name="ollama/glm-5.3-flash:cloud"
     monkeypatch.setattr(c, "get_user_and_tier_from_headers", lambda *a: ("anonymous",c.UserTier.GUEST))
+    monkeypatch.setattr(c.registry,"list_models",AsyncMock(return_value=[
+        ModelInfo(id=name,provider="ollama",capabilities=["chat"],availability="ok",verified_capabilities=["chat"])]))
+    monkeypatch.setattr(mc,"get_store",lambda: type("S",(),{"get":lambda self,m:None})())
     async def failed(*a, **kw):
         raise HTTPException(402,"payment required")
         yield ""

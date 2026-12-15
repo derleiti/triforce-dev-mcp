@@ -101,7 +101,7 @@ AVAIL_UNKNOWN = "unknown"        # never checked or evidence expired
 # eligible for a retry, never automatically healthy.
 HEALTH_TTL_SECONDS = {
     AVAIL_OK: 24 * 3600,
-    AVAIL_QUOTA: 24 * 3600,
+    AVAIL_QUOTA: 3600,
     AVAIL_RATE_LIMITED: 300,
     AVAIL_UNAUTHORISED: 3600,
     AVAIL_MISSING: 3600,
@@ -113,7 +113,31 @@ HEALTH_TTL_SECONDS = {
 MODE_OFF = "off"           # never probe, declared metadata only
 MODE_DECLARED = "declared"  # alias of off, clearer name
 MODE_FREE = "free"         # probe only providers that do not bill per token
-MODE_FULL = "full"         # probe everything
+MODE_FULL = "full"         # legacy explicit broad probe mode
+MODE_AVAILABLE = "available"  # bounded probes of selected account providers
+
+def available_probe_providers() -> Set[str]:
+    configured = {p.strip().lower() for p in os.getenv("CAPABILITY_AVAILABLE_PROVIDERS", "").split(",") if p.strip()}
+    # "available" is the operator's explicit opt-in to bounded account probes.
+    # Without a narrower list it covers every provider with a probe endpoint;
+    # probe_config() still drops providers without credentials.
+    return configured or set(PROBE_ENDPOINTS)
+
+def probe_daily_limit(provider: str, mode: str) -> int:
+    if mode == MODE_FREE:
+        return 8 if provider == "openrouter" else 12
+    try:
+        return max(0, min(128, int(os.getenv("CAPABILITY_AVAILABLE_DAILY_LIMIT", "48"))))
+    except ValueError:
+        return 48
+
+def probe_total_daily_limit(mode: str) -> int:
+    if mode == MODE_FREE:
+        return 0
+    try:
+        return max(0, min(2048, int(os.getenv("CAPABILITY_AVAILABLE_TOTAL_DAILY_LIMIT", "512"))))
+    except ValueError:
+        return 512
 
 # Providers that do not bill per request (free tiers / local).
 FREE_PROVIDERS: Set[str] = {
@@ -131,7 +155,7 @@ def probe_mode() -> str:
     raw = (os.getenv("CAPABILITY_PROBE_MODE") or MODE_FREE).strip().lower()
     if raw in (MODE_OFF, MODE_DECLARED):
         return MODE_OFF
-    if raw in (MODE_FREE, MODE_FULL):
+    if raw in (MODE_FREE, MODE_FULL, MODE_AVAILABLE):
         return raw
     logger.warning("Unknown CAPABILITY_PROBE_MODE %r, falling back to %s", raw, MODE_FREE)
     return MODE_FREE
@@ -143,6 +167,8 @@ def provider_is_probeable(provider: str, mode: Optional[str] = None) -> bool:
         return False
     if mode == MODE_FULL:
         return True
+    if mode == MODE_AVAILABLE:
+        return provider in available_probe_providers()
     # A free-tier account is not proof of zero-cost inference.
     # Only local Ollama is safe to probe automatically without billing approval.
     return provider == "ollama"
@@ -273,7 +299,7 @@ class CapabilityStore:
         self._dirty = True
         self.save()
 
-    def reserve_probe(self, provider: str, limit: int) -> bool:
+    def reserve_probe(self, provider: str, limit: int, *, total_limit: int = 0) -> bool:
         """Reserve before sending; failed requests also consume the budget."""
         if self.provider_in_cooldown(provider):
             return False
@@ -281,6 +307,9 @@ class CapabilityStore:
         budget = self._probe_budget.get(provider, {})
         used = int(budget.get("used", 0)) if budget.get("day") == day else 0
         if used >= limit:
+            return False
+        if total_limit and sum(int(v.get("used", 0)) for v in self._probe_budget.values()
+                               if v.get("day") == day) >= total_limit:
             return False
         self._probe_budget[provider] = {"day": day, "used": used + 1}
         self._dirty = True
@@ -474,13 +503,48 @@ PROBE_ENDPOINTS: Dict[str, Dict[str, Any]] = {
     "openrouter": {"base": "https://openrouter.ai/api/v1", "env": "OPENROUTER_API_KEY", "style": "openai"},
     "ollama":    {"base": "http://localhost:11434/v1",        "env": "",                  "style": "openai"},
     "anthropic": {"base": "https://api.anthropic.com/v1",     "env": "ANTHROPIC_API_KEY", "style": "anthropic"},
+    "gemini": {"base": "https://generativelanguage.googleapis.com/v1beta", "env": "GOOGLE_AI_STUDIO_KEY", "style": "gemini"},
+    "cloudflare": {"base": "https://api.cloudflare.com/client/v4", "env": "CLOUDFLARE_AI_WORKERS_API", "style": "openai"},
+    "huggingface": {"base": "https://router.huggingface.co/v1", "env": "HUGGINGFACE_API_KEY", "style": "openai"},
+    "together": {"base": "https://api.together.xyz/v1", "env": "TOGETHER_API_KEY", "style": "openai"},
+    "fireworks": {"base": "https://api.fireworks.ai/inference/v1", "env": "FIREWORKS_API_KEY", "style": "openai"},
 }
+
+def probe_config(provider: str, model_id: str) -> dict | None:
+    base = PROBE_ENDPOINTS.get(provider)
+    if base is None:
+        return None
+    cfg = dict(base)
+    env = cfg["env"]
+    cfg["key"] = os.getenv(env, "") if env else ""
+    if provider == "gemini":
+        from .google_genai import resolve_api_key
+        cfg["key"] = resolve_api_key() or ""
+    elif provider == "huggingface":
+        cfg["key"] = cfg["key"] or os.getenv("HF_TOKEN", "")
+    elif provider == "cloudflare":
+        account = os.getenv("CLOUDFLARE_ACCOUNT_ID", "")
+        if not account:
+            return None
+        cfg["base"] += f"/accounts/{account}/ai/v1"
+    elif provider == "ollama":
+        from .ollama_node_router import ollama_candidates
+        candidates = ollama_candidates(model_id)
+        if not candidates:
+            return None
+        cfg.update(base=candidates[0].base_url, style="ollama")
+    else:
+        cfg["base"] = os.getenv(provider.upper() + "_BASE_URL") or cfg["base"]
+    return cfg if not env or cfg["key"] else None
+
 
 def _strip_provider(model_id: str, provider: str) -> str:
     return model_id.removeprefix(provider + "/")
 
 
 def _auth_headers(provider: str, key: str) -> Dict[str, str]:
+    if provider == "gemini":
+        return {"x-goog-api-key": key, "content-type": "application/json"}
     if provider == "anthropic":
         return {"x-api-key": key, "anthropic-version": "2023-06-01",
                 "content-type": "application/json"}
@@ -546,10 +610,12 @@ class ProbeResult:
 
 class ModelProber:
     """Bounded, typed checks; a 200 with no valid output is not success."""
-    def __init__(self, concurrency: int = 2, timeout: float = 35.0, store=None) -> None:
+    def __init__(self, concurrency: int = 2, timeout: float = 35.0, store=None, mode: str = MODE_FREE) -> None:
         self._sem = asyncio.Semaphore(concurrency)
         self._timeout = timeout
         self._store = store
+        self._mode = mode
+        self._free_ids: Set[str] = set()
         self._blocked: Dict[str, str] = {}
         self._locks: Dict[str, asyncio.Lock] = {}
         self._hints: Dict[str, Set[str]] = {}
@@ -558,21 +624,59 @@ class ModelProber:
         if provider in self._blocked:
             return None, self._blocked[provider], "provider cooldown"
         # Probe budget is distinct from the user/provider account allowance.
-        if self._store is not None and not self._store.reserve_probe(provider, 8 if provider == "openrouter" else 12):
+        if self._store is not None and not self._store.reserve_probe(
+                provider, probe_daily_limit(provider, self._mode), total_limit=probe_total_daily_limit(self._mode)):
             return None, AVAIL_UNKNOWN, "daily probe budget exhausted"
         if provider == "openrouter":
-            # Never fall back to a differently priced model. Only explicitly
-            # zero-priced :free chat variants reach the automated scheduler.
-            body["provider"] = {"allow_fallbacks": False, "max_price": {"prompt": 0, "completion": 0}}
+            body["provider"] = {"allow_fallbacks": False}
+            if model.endswith(":free") or self._mode == MODE_FREE:
+                body["provider"]["max_price"] = {"prompt": 0, "completion": 0}
+        # Native APIs are tested directly. Never use a fallback provider to
+        # establish the health of the requested credential/model.
+        style = cfg["style"]
+        if style == "gemini":
+            path = f"/models/{model}:generateContent"
+            body = {"contents": [{"role": "user", "parts": [{"text": body["messages"][0]["content"]}]}],
+                    "generationConfig": {"maxOutputTokens": body["max_tokens"]}}
+        elif style == "ollama":
+            path = "/api/chat"
+            body = {"model": model, "messages": body["messages"], "stream": False,
+                    "options": {"num_predict": body["max_tokens"]}}
+        elif provider == "openai" and path == "/chat/completions":
+            path = "/responses"
+            body = {"model": model, "input": body["messages"],
+                    "max_output_tokens": body["max_tokens"], "store": False}
         try:
             r = await client.post(cfg["base"].rstrip("/") + path, json=body,
-                                  headers=_auth_headers(provider, os.getenv(cfg["env"], "")),
+                                  headers=_auth_headers(provider, cfg.get("key", os.getenv(cfg["env"], ""))),
                                   timeout=self._timeout)
             state, detail = classify_http_status(r.status_code, r.text)
             if state == AVAIL_OK:
                 data = r.json()
-                if not isinstance(data, dict) or data.get("error"):
-                    return None, AVAIL_ERROR, "invalid or embedded error response"
+                if not isinstance(data, dict):
+                    return None, AVAIL_ERROR, "invalid response"
+                if data.get("error"):
+                    err = data["error"]
+                    code = err.get("code") if isinstance(err, dict) else None
+                    if not isinstance(code, int):
+                        code = 502
+                    state, detail = classify_http_status(code, str(err))
+                    if code in (401, 402, 429):
+                        self._blocked[provider] = state
+                        if self._store is not None:
+                            self._store.defer_provider(provider, HEALTH_TTL_SECONDS.get(state, 300))
+                    return None, state, detail
+                if style == "gemini":
+                    parts = ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts", [])
+                    data = {"choices": [{"message": {"content": "".join(
+                        str(p.get("text", "")) for p in parts if not p.get("thought"))}}]}
+                elif style == "ollama":
+                    data = {"choices": [{"message": data.get("message", {})}]}
+                elif provider == "openai" and path == "/responses":
+                    data = {"choices": [{"message": {"content": "".join(
+                        str(p.get("text", "")) for item in data.get("output", [])
+                        if item.get("type") == "message" for p in item.get("content", [])
+                        if p.get("type") in ("text", "output_text"))}}]}
                 return data, AVAIL_OK, ""
             if r.status_code in (401, 402, 429):
                 self._blocked[provider] = state
@@ -584,21 +688,23 @@ class ModelProber:
                         pass
                     self._store.defer_provider(provider, delay)
             return None, state, detail
-        except (httpx.TimeoutException, httpx.RequestError, ValueError) as exc:
+        except (httpx.TimeoutException, httpx.RequestError, ValueError, TypeError, AttributeError) as exc:
             return None, AVAIL_ERROR, type(exc).__name__
 
     async def probe(self, model_id: str, provider: str) -> ProbeResult:
         result = ProbeResult()
-        cfg = PROBE_ENDPOINTS.get(provider)
-        if not cfg or (cfg["env"] and not os.getenv(cfg["env"])):
+        cfg = probe_config(provider, model_id)
+        if not cfg:
             result.detail = "no configured probe endpoint"
             return result
         model = _strip_provider(model_id, provider)
         hints = self._hints.get(model_id, {CHAT})
         anthropic = cfg["style"] == "anthropic"
+        native_text_only = cfg["style"] in ("gemini", "ollama") or provider == "openai"
         path = "/messages" if anthropic else "/chat/completions"
         def chat_body(content):
-            return {"model": model, "max_tokens": 384, "messages": [{"role": "user", "content": content}]}
+            return {"model": model, "max_tokens": 128 if self._mode == MODE_AVAILABLE else 384,
+                    "messages": [{"role": "user", "content": content}]}
 
         async with self._sem, self._locks.setdefault(provider, asyncio.Lock()):
             if provider in self._blocked or (self._store is not None and
@@ -606,7 +712,20 @@ class ModelProber:
                 result.detail = "provider cooldown"
                 return result
             async with httpx.AsyncClient() as client:
-                if EMBEDDING in hints and CHAT not in hints and not anthropic:
+                if OCR in hints and CHAT not in hints and provider == "mistral":
+                    uri, _expected = vision_challenge()
+                    data, state, detail = await self._request(
+                        client, provider, cfg, model, "/ocr",
+                        {"model": model, "document": {"type": "image_url", "image_url": uri}})
+                    result.attempted = state != AVAIL_UNKNOWN
+                    result.availability, result.detail = state, detail
+                    pages = data.get("pages") if isinstance(data, dict) else None
+                    if state == AVAIL_OK and isinstance(pages, list) and pages:
+                        result.capabilities.add(OCR)
+                    elif state == AVAIL_OK:
+                        result.availability, result.detail = AVAIL_ERROR, "invalid OCR output"
+                    return result
+                if EMBEDDING in hints and CHAT not in hints and not anthropic and not native_text_only:
                     data, state, detail = await self._request(client, provider, cfg, model, "/embeddings", {"model": model, "input": "probe"})
                     result.attempted = state != AVAIL_UNKNOWN
                     result.availability, result.detail = state, detail
@@ -636,6 +755,10 @@ class ModelProber:
                 # reported by the model. Never assume a generated image/audio
                 # is supported because a text model says it is.
                 candidates = hints | set(result.reported)
+                if native_text_only or self._mode == MODE_AVAILABLE:
+                    # The curated list needs one valid HTTP-200 inference per
+                    # model. Extra vision/tool probes would multiply quota use.
+                    return result
                 if VISION in candidates:
                     uri, expected = vision_challenge()
                     blocks = ([{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": uri.split(",", 1)[1]}}]
@@ -733,6 +856,7 @@ async def refresh_capabilities(
     mode: Optional[str] = None,
     probe_limit: int = 0,
     force: bool = False,
+    refresh_metadata: bool = True,
 ) -> Dict[str, Any]:
     """Bring the store up to date for the given models.
 
@@ -742,7 +866,7 @@ async def refresh_capabilities(
     ``probe_limit`` of 0 means no limit.
     """
     mode = mode or probe_mode()
-    declared = await fetch_declared_maps()
+    declared = await fetch_declared_maps() if refresh_metadata else {}
     now = time.time()
 
     stats = {"declared": 0, "probed": 0, "heuristic": 0, "skipped_probe": 0,
@@ -789,7 +913,8 @@ async def refresh_capabilities(
             record.availability_detail = "Verified on pinned Ollama worker /api/tags"
             stats["declared"] += 1
             store.put(record)
-            continue
+            if mode != MODE_AVAILABLE or not provider_is_probeable(provider, mode):
+                continue
 
         store.put(record)
 
@@ -799,12 +924,17 @@ async def refresh_capabilities(
         if mode == MODE_FREE and provider == "ollama":
             stats["skipped_probe"] += 1
             continue
-        supported_probe = bool(set(record.capabilities) & {CHAT, VISION, CODE, REASONING, TOOLS, "function_calling", EMBEDDING})
+        supported_probe = bool(set(record.capabilities) & {CHAT, VISION, CODE, REASONING, TOOLS, "function_calling", EMBEDDING, OCR})
+        if mode == MODE_AVAILABLE and provider == "openrouter" and not mid.endswith(":free"):
+            # No paid OpenRouter overage: only zero-priced variants are probed
+            # or served through the curated list.
+            stats["skipped_probe"] += 1
+            continue
         if supported_probe and provider in PROBE_ENDPOINTS and (
             provider_is_probeable(provider, mode) or
-            (mode == MODE_FREE and confirmed_free_probe(m))
+            (mode in (MODE_FREE, MODE_AVAILABLE) and confirmed_free_probe(m))
         ):
-            if force or store.needs_probe(mid):
+            if not store.provider_in_cooldown(provider) and (force or store.needs_probe(mid)):
                 to_probe.append((mid, provider))
                 hints[mid] = set(record.capabilities)
                 if record.reported_at and 0 <= now - record.reported_at < 24 * 3600:
@@ -814,7 +944,22 @@ async def refresh_capabilities(
 
     # Oldest evidence first, including never-checked models. A stable sort
     # prevents repeatedly testing the first models in the catalog.
+    free_ids = {m.id for m in models if confirmed_free_probe(m)}
+    def _priority(mid: str) -> int:
+        name = mid.lower()
+        score = 50
+        for token, delta in ((":free", -40), ("flash", -18), ("mini", -16),
+                             ("small", -14), ("lite", -14), ("latest", -10),
+                             ("medium", -6), ("large", 8), ("ultra", 14),
+                             ("pro", 6), ("opus", 16), ("preview", 10),
+                             ("experimental", 12), ("embedding", 20)):
+            if token in name:
+                score += delta
+        return score
     to_probe.sort(key=lambda item: (
+        0 if item[0] in free_ids else 1,
+        _priority(item[0]),
+        0 if store.get(item[0]).availability == AVAIL_OK or store.get(item[0]).runtime_availability == AVAIL_OK else 1,
         max(store.get(item[0]).probed_at, store.get(item[0]).runtime_at),
         item[1], item[0],
     ))
@@ -824,7 +969,7 @@ async def refresh_capabilities(
         from collections import deque
         queues = {}
         for item in to_probe:
-            if mode != MODE_FREE or not store.provider_in_cooldown(item[1]):
+            if not store.provider_in_cooldown(item[1]):
                 queues.setdefault(item[1], deque()).append(item)
         to_probe = []
         while queues and len(to_probe) < probe_limit:
@@ -837,7 +982,7 @@ async def refresh_capabilities(
 
     if to_probe:
         probe_started = time.time()
-        prober = ModelProber(store=store if mode == MODE_FREE else None)
+        prober = ModelProber(store=store, mode=mode)
         prober._hints = hints
         logger.info("Probing %d models (mode=%s)", len(to_probe), mode)
         results = await asyncio.gather(

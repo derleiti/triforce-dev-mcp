@@ -1,0 +1,73 @@
+"""Curated HTTP-200 list, AI Adventure app key, CopaOCR entitlement."""
+import hashlib
+import time
+from unittest.mock import AsyncMock
+
+import pytest
+from fastapi import HTTPException
+
+from app.routes import client_chat as c
+from app.services.model_registry import ModelInfo
+from app.services import model_capabilities as mc
+
+
+def row(mid, provider, caps=("chat",), verified=("chat",), avail="ok"):
+    return ModelInfo(id=mid, provider=provider, capabilities=list(caps),
+                     availability=avail, verified_capabilities=list(verified))
+
+
+def test_curated_only_http200_verified(monkeypatch):
+    monkeypatch.setenv("MISTRAL_API_KEY", "synthetic")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "synthetic")
+    monkeypatch.setattr(mc, "get_store", lambda: type("S", (), {"get": lambda self, m: None})())
+    rows = [
+        row("mistral/mistral-medium-latest", "mistral"),
+        row("mistral/unknown", "mistral", verified=(), avail="unknown"),
+        row("openrouter/vendor/paid", "openrouter"),
+        row("openrouter/vendor/free:free", "openrouter"),
+        row("mistral/mistral-ocr-latest", "mistral", caps=("ocr",), verified=("ocr",)),
+    ]
+    assert c.curated_model_ids(rows) == [
+        "mistral/mistral-medium-latest", "openrouter/vendor/free:free"]
+    assert c.curated_model_ids(rows, "ocr") == ["mistral/mistral-ocr-latest"]
+
+
+def test_app_key_hash(monkeypatch):
+    monkeypatch.setenv("AI_ADVENTURE_APP_KEY_SHA256",
+                       hashlib.sha256(b"app-secret").hexdigest())
+    monkeypatch.delenv("AI_ADVENTURE_APP_KEY", raising=False)
+    assert c.is_ai_adventure_app_key("app-secret")
+    assert not c.is_ai_adventure_app_key("wrong")
+    with pytest.raises(HTTPException) as exc:
+        c.resolve_caller(None, None, "wrong")
+    assert exc.value.status_code == 401
+    assert c.resolve_caller(None, None, "app-secret")[2] is True
+
+
+@pytest.mark.asyncio
+async def test_models_endpoint_curated_and_copa(monkeypatch):
+    monkeypatch.setenv("MISTRAL_API_KEY", "synthetic")
+    rows = [row("mistral/mistral-medium-latest", "mistral"),
+            row("mistral/unknown", "mistral", verified=(), avail="unknown"),
+            row("mistral/mistral-ocr-latest", "mistral", caps=("ocr",), verified=("ocr",))]
+    monkeypatch.setattr(c.registry, "list_models", AsyncMock(return_value=rows))
+    monkeypatch.setattr(mc, "get_store", lambda: type("S", (), {"get": lambda self, m: None})())
+    monkeypatch.setattr(c, "user_has_copa_entitlement", lambda u: u == "copa@example.test")
+    anon = await c.get_client_models(authorization=None, x_user_id=None, x_app_key=None)
+    assert anon.models == ["mistral/mistral-medium-latest"]
+    assert anon.backend == "curated" and anon.curated is True
+    monkeypatch.setattr(c, "get_user_and_tier_from_headers",
+                        lambda *a: ("copa@example.test", c.UserTier.REGISTERED))
+    copa = await c.get_client_models(authorization="Bearer x", x_user_id=None, x_app_key=None)
+    assert "mistral/mistral-ocr-latest" in copa.models
+
+
+@pytest.mark.asyncio
+async def test_chat_rejects_non_curated(monkeypatch):
+    monkeypatch.setattr(c.registry, "list_models", AsyncMock(return_value=[]))
+    with pytest.raises(HTTPException) as exc:
+        await c.client_chat(c.ChatRequest(model="mistral/unknown", message="hi"),
+                            authorization=None, x_user_id=None, x_client_id=None,
+                            x_aicoder_keepalive="", x_app_key=None)
+    assert exc.value.status_code == 403
+    assert exc.value.detail["error"] == "model_not_curated"

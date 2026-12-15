@@ -10,6 +10,8 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from typing import Any, Optional, List
 import asyncio
+import hashlib
+import hmac
 import json
 import httpx
 import os
@@ -153,6 +155,8 @@ class ModelsResponse(BaseModel):
     verified_free_models: List[str] = Field(default_factory=list)
     backend: str
     upgrade_available: bool
+    curated: bool = True
+    app_id: Optional[str] = None
 
 
 SUPPORTED_CHAT_PROVIDERS = {
@@ -238,10 +242,32 @@ REGISTERED_FREE_PROVIDER_KEYS = {
     "huggingface": "HUGGINGFACE_API_KEY",
 }
 
+def verified_guest_extension(model: str, entry=None) -> bool:
+    from ..services.model_capabilities import confirmed_free_probe
+    entry = entry or next((m for m in (registry._cache or []) if m.id == model), None)
+    if not entry or entry.id != model or entry.availability != "ok":
+        return False
+    if "chat" not in entry.verified_capabilities or not availability_service.is_available(model):
+        return False
+    if not provider_is_configured(entry.provider) or entry.free_status == "paid":
+        return False
+    if entry.provider == "openrouter":
+        return confirmed_free_probe(entry)
+    if entry.provider == "nvidia":
+        return is_public_free_nvidia_model(model)
+    # Account-level free credits are not automatically permission to serve
+    # anonymous public users. Explicit model grants are separate from probing.
+    return (os.getenv("CAPABILITY_GUEST_CONFIRMED", "").lower() in {"1", "true", "yes"}
+            and model in {x.strip() for x in os.getenv("CAPABILITY_GUEST_MODEL_IDS", "").split(",") if x.strip()}
+            and confirmed_free_probe(entry))
+
+
 def is_guest_free_model(model: str) -> bool:
     """Guest policy: curated Ollama plus configured Mistral/NVIDIA chat models."""
     if model.startswith("ollama/"):
         return model in FREE_MODELS_OLLAMA
+    if verified_guest_extension(model):
+        return True
     provider = model.split("/", 1)[0]
     env_name = GUEST_FREE_PROVIDER_KEYS.get(provider)
     if not env_name or not os.getenv(env_name):
@@ -256,7 +282,7 @@ def guest_free_model_ids(models) -> List[str]:
     return [
         model.id for model in models
         if "chat" in (getattr(model, "capabilities", None) or set())
-        and is_guest_free_model(model.id)
+        and (is_guest_free_model(model.id) or verified_guest_extension(model.id, model))
     ]
 
 
@@ -283,6 +309,8 @@ def is_confirmed_free_gemini(model: str) -> bool:
 
 def is_registered_free_model(model: str) -> bool:
     """Registered users may use verified self-hosted models and free providers."""
+    if verified_guest_extension(model):
+        return True
     if model.startswith("ollama/"):
         return model in FREE_MODELS_OLLAMA or model in LOCAL_OLLAMA_MODELS
     if model.startswith("gemini/"):
@@ -304,6 +332,126 @@ def registered_free_model_ids(models) -> List[str]:
         if "chat" in (getattr(model, "capabilities", None) or set())
         and is_registered_free_model(model.id)
     ]
+
+
+# ── Curated HTTP-200 model list ─────────────────────────────────────────────
+# There is no guest catalog anymore. Every caller (AILinux login, AI
+# Adventure app key, anonymous) sees the same curated list: models whose
+# last capability probe or real inference returned HTTP 200 with valid
+# output, from every configured provider with quota. Failures drop out;
+# the hourly registry cycle re-probes and re-admits recovered models.
+
+def is_curated_model(entry, capability: str = "chat") -> bool:
+    if entry is None:
+        return False
+    # Consult the capability store directly so real runtime successes and
+    # failures take effect immediately, not only at the hourly projection.
+    try:
+        from ..services.model_capabilities import get_store
+        record = get_store().get(entry.id)
+    except Exception:
+        record = None
+    if record is not None:
+        if record.effective_availability() != "ok":
+            return False
+        if capability not in record.verified_capabilities():
+            return False
+    else:
+        if getattr(entry, "availability", None) != "ok":
+            return False
+        if capability not in (getattr(entry, "verified_capabilities", None) or []):
+            return False
+    if getattr(entry, "provider", "") not in SUPPORTED_CHAT_PROVIDERS:
+        return False
+    if not provider_is_configured(entry.provider):
+        return False
+    if entry.provider == "openrouter" and not entry.id.endswith(":free"):
+        return False
+    return availability_service.is_available(entry.id)
+
+
+def curated_model_ids(models, capability: str = "chat") -> List[str]:
+    return [m.id for m in models if is_curated_model(m, capability)]
+
+
+def is_curated_chat_model(model: str) -> bool:
+    entry = next((m for m in (registry._cache or []) if m.id == model), None)
+    return is_curated_model(entry, "chat")
+
+
+COPA_OCR_MODEL_ID = "mistral/mistral-ocr-latest"
+
+
+def user_has_copa_entitlement(user_id: Optional[str]) -> bool:
+    if not user_id or user_id in ("anonymous", "app:ai-adventure"):
+        return False
+    try:
+        from .client_auth import USER_REGISTRY, get_user_entitlements
+        user = USER_REGISTRY.get(str(user_id).lower().strip()) or {}
+        return bool(get_user_entitlements(user).get("copa_ocr"))
+    except Exception:
+        return False
+
+
+# ── AI Adventure app key ────────────────────────────────────────────────────
+# No AILinux login in the game. The app presents a revocable app key; the
+# server stores only its SHA-256 (AI_ADVENTURE_APP_KEY_SHA256) or, in the
+# server .env only, the key itself (AI_ADVENTURE_APP_KEY). Scope is the
+# curated chat list plus a global daily token budget and rate limit.
+
+def is_ai_adventure_app_key(value: Optional[str]) -> bool:
+    if not isinstance(value, str) or not value:
+        return False
+    digest = hashlib.sha256(value.encode()).hexdigest()
+    expected = (os.getenv("AI_ADVENTURE_APP_KEY_SHA256") or "").strip().lower()
+    if expected:
+        return hmac.compare_digest(digest, expected)
+    plain = os.getenv("AI_ADVENTURE_APP_KEY") or ""
+    return bool(plain) and hmac.compare_digest(
+        digest, hashlib.sha256(plain.encode()).hexdigest())
+
+
+_app_usage: dict = {"day": "", "tokens": 0, "minute": 0, "requests": 0}
+
+
+def check_app_budget() -> None:
+    now = time.time()
+    day = time.strftime("%Y-%m-%d", time.gmtime(now))
+    if _app_usage["day"] != day:
+        _app_usage.update(day=day, tokens=0)
+    try:
+        daily = max(0, int(os.getenv("AI_ADVENTURE_DAILY_TOKEN_LIMIT", "2000000")))
+    except ValueError:
+        daily = 2000000
+    if daily and _app_usage["tokens"] >= daily:
+        raise HTTPException(429, {"error": "app_daily_budget_exhausted",
+                                  "retryable": True})
+    minute = int(now // 60)
+    if _app_usage["minute"] != minute:
+        _app_usage.update(minute=minute, requests=0)
+    try:
+        per_minute = max(1, int(os.getenv("AI_ADVENTURE_REQUESTS_PER_MINUTE", "120")))
+    except ValueError:
+        per_minute = 120
+    if _app_usage["requests"] >= per_minute:
+        raise HTTPException(429, {"error": "app_rate_limited", "retryable": True},
+                            headers={"Retry-After": "30"})
+    _app_usage["requests"] += 1
+
+
+def track_app_tokens(tokens: Optional[int]) -> None:
+    if tokens:
+        _app_usage["tokens"] = int(_app_usage.get("tokens", 0)) + int(tokens)
+
+
+def resolve_caller(authorization, x_user_id, x_app_key):
+    """Return (user_id, tier, is_app). Invalid app key fails closed."""
+    if isinstance(x_app_key, str) and x_app_key:
+        if not is_ai_adventure_app_key(x_app_key):
+            raise HTTPException(401, {"error": "invalid_app_key"})
+        return "app:ai-adventure", UserTier.REGISTERED, True
+    user_id, tier = get_user_and_tier_from_headers(authorization, x_user_id)
+    return user_id, tier, False
 
 
 def get_default_ollama_model() -> str:
@@ -776,6 +924,7 @@ async def client_chat(
     x_user_id: str = Header(None, alias="X-User-ID"),
     x_client_id: str = Header(None, alias="X-Client-ID"),
     x_aicoder_keepalive: str = Header("", alias="X-AICoder-Keepalive"),
+    x_app_key: str = Header(None, alias="X-AILinux-App-Key"),
 ):
     """
     Chat-Endpoint für AILinux Client
@@ -798,7 +947,7 @@ async def client_chat(
             requested_model = str(request.model or "default")
             logger.info("chat_keepalive_start model=%s", requested_model)
             task = asyncio.create_task(client_chat(
-                request, authorization, x_user_id, x_client_id, ""
+                request, authorization, x_user_id, x_client_id, "", x_app_key
             ))
             try:
                 while not task.done():
@@ -891,8 +1040,12 @@ async def client_chat(
 
     start_time = datetime.now()
 
-    # User-ID ermitteln (Token hat Priorität)
-    user_id, tier = get_user_and_tier_from_headers(authorization, x_user_id)
+    # User-ID ermitteln (Token hat Priorität); AI Adventure nutzt App-Key.
+    user_id, tier, is_app = resolve_caller(authorization, x_user_id, x_app_key)
+    if is_app:
+        check_app_budget()
+        if request.tools:
+            raise HTTPException(403, {"error": "tools_not_allowed_for_app"})
     logger.debug(f"Chat request: user={user_id}, auth={'yes' if authorization else 'no'}")
 
 
@@ -922,16 +1075,23 @@ async def client_chat(
     for item in messages:
         _validate_chat_content(item.get("content"))
 
-    # Model bestimmen
-    model = request.model or get_default_model(tier)
+    # Model bestimmen: nur kuratierte HTTP-200-Modelle, für alle Caller.
+    all_models = await registry.list_models()
+    curated = curated_model_ids(all_models)
+    model = request.model or next(
+        (m for m in ("mistral/mistral-medium-latest",
+                     "mistral/ministral-3b-latest") if m in curated),
+        curated[0] if curated else get_default_model(tier))
+    if model not in curated:
+        raise HTTPException(403, {"error": "model_not_curated", "model": model,
+                                  "curated_models": curated})
 
-    # === GUEST: Ollama + NVIDIA NIM, no MCP tools ===
-    if tier == UserTier.GUEST:
-        if not is_guest_free_model(model):
-            raise HTTPException(403, {"error": "free_model_not_entitled", "model": model})
-        limit_check = tier_service.check_token_limit(user_id, model)
-        if not limit_check["allowed"]:
-            raise HTTPException(429, f"Token-Limit erreicht ({limit_check['limit']}/Tag)")
+    # === GUEST / APP: kuratierte Liste, keine Tools ===
+    if tier == UserTier.GUEST or is_app:
+        if not is_app:  # app has its own global budget (check_app_budget)
+            limit_check = tier_service.check_token_limit(user_id, model)
+            if not limit_check["allowed"]:
+                raise HTTPException(429, f"Token-Limit erreicht ({limit_check['limit']}/Tag)")
         if model.startswith("ollama/") or tier_service.is_ollama_model(model):
             if not model.startswith("ollama/"):
                 model = f"ollama/{model}"
@@ -954,10 +1114,8 @@ async def client_chat(
             )
             backend = model.split("/", 1)[0]
 
-    # === REGISTERED: Ollama Cloud/local + configured free-quota providers ===
+    # === REGISTERED: kuratierte Liste mit Login ===
     elif tier == UserTier.REGISTERED:
-        if not is_registered_free_model(model):
-            raise HTTPException(403, {"error": "free_model_not_entitled", "model": model})
         limit_check = tier_service.check_token_limit(user_id, model)
         if not limit_check["allowed"]:
             raise HTTPException(429, f"Token-Limit erreicht ({limit_check['limit']}/Tag)")
@@ -1031,7 +1189,9 @@ async def client_chat(
     is_unlimited = (tier in (UserTier.PRO, UserTier.ENTERPRISE) and is_ollama) or tier == UserTier.ENTERPRISE
 
     # Tokens tracken - NUR bei erfolgreicher Operation und NICHT für unlimited Ollama
-    if tokens and user_id != "anonymous" and (response_text or tool_calls):
+    if is_app:
+        track_app_tokens(tokens)
+    if tokens and not is_app and user_id != "anonymous" and (response_text or tool_calls):
         # Pro mit Ollama = nicht tracken (unlimited)
         if not (tier == UserTier.PRO and is_ollama):
             tier_service.track_tokens(user_id, tokens, model)
@@ -1039,7 +1199,7 @@ async def client_chat(
     return ChatResponse(
         response=response_text,
         model=model,
-        tier=tier.value,
+        tier="app" if is_app else tier.value,
         backend=backend,
         tool_calls=tool_calls,
         tokens_used=tokens if not is_unlimited else None,  # Nicht anzeigen wenn unlimited
@@ -1124,6 +1284,7 @@ async def client_chat_stream(
     request: ChatRequest,
     authorization: str = Header(None, alias="Authorization"),
     x_user_id: str = Header(None, alias="X-User-ID"),
+    x_app_key: str = Header(None, alias="X-AILinux-App-Key"),
 ):
     """NDJSON token stream for text chat without native tool-call deltas.
 
@@ -1134,7 +1295,9 @@ async def client_chat_stream(
     if request.tools:
         raise HTTPException(400, "Tool-enabled chat must use /v1/client/chat")
 
-    user_id, tier = get_user_and_tier_from_headers(authorization, x_user_id)
+    user_id, tier, is_app = resolve_caller(authorization, x_user_id, x_app_key)
+    if is_app:
+        check_app_budget()
     if request.messages:
         messages = [m.model_dump(exclude_none=True) for m in request.messages]
     elif request.message:
@@ -1155,17 +1318,17 @@ async def client_chat_stream(
     for item in messages:
         _validate_chat_content(item.get("content"))
 
-    model = request.model or get_default_model(tier)
-    if tier == UserTier.GUEST and not is_guest_free_model(model):
-        raise HTTPException(403, {"error": "free_model_not_entitled", "model": model})
-    elif tier == UserTier.REGISTERED and not is_registered_free_model(model):
-        raise HTTPException(403, {"error": "free_model_not_entitled", "model": model})
+    curated = curated_model_ids(await registry.list_models())
+    model = request.model or (curated[0] if curated else get_default_model(tier))
+    if model not in curated:
+        raise HTTPException(403, {"error": "model_not_curated", "model": model,
+                                  "curated_models": curated})
 
     is_ollama = model.startswith("ollama/") or tier_service.is_ollama_model(model)
     if is_ollama and not model.startswith("ollama/"):
         model = f"ollama/{model}"
 
-    if tier != UserTier.ENTERPRISE:
+    if tier != UserTier.ENTERPRISE and not is_app:
         limit_check = tier_service.check_token_limit(user_id, model)
         if not limit_check["allowed"]:
             raise HTTPException(429, f"Token-Limit erreicht ({limit_check['limit']}/Tag)")
@@ -1207,7 +1370,9 @@ async def client_chat_stream(
                 raise HTTPException(502, {"error": "empty_stream_response", "model": model})
             approx_tokens = max(1, len(combined.split()) + sum(len(str(m.get("content", "")).split()) for m in messages))
             unlimited = tier == UserTier.ENTERPRISE or (tier == UserTier.PRO and is_ollama)
-            if user_id != "anonymous" and not unlimited:
+            if is_app:
+                track_app_tokens(approx_tokens)
+            elif user_id != "anonymous" and not unlimited:
                 tier_service.track_tokens(user_id, approx_tokens, model)
             availability_service.mark_success(model)
             yield json.dumps({
@@ -1235,99 +1400,59 @@ async def client_chat_stream(
 
 @router.get("/models", response_model=ModelsResponse)
 async def get_client_models(
-    authorization: str = Header(None, alias="Authorization"),
-    x_user_id: str = Header(None, alias="X-User-ID")
+    authorization: str = Header(None),
+    x_user_id: str = Header(None, alias="X-User-ID"),
+    x_app_key: str = Header(None, alias="X-AILinux-App-Key"),
 ):
+    """Curated HTTP-200 model list under the known path.
+
+    No guest catalog: AILinux-login apps (AICoder, CopaOCR, ...), the
+    AI Adventure app key and anonymous callers all receive only models
+    whose capability probe / real inference last returned HTTP 200.
+    CopaOCR entitlement additionally surfaces the Mistral OCR model.
     """
-    Hole verfügbare Modelle für den Client
-
-    - Guest: verifizierte Ollama-Modelle + NVIDIA NIM Chat-Modelle
-    - Registered: Ollama + konfigurierte Free-Quota-Modelle
-    - Pro/Enterprise: alle konfigurierten Chat-Modelle + Ollama
-    
-    Headers (Priorität):
-        1. Authorization: Bearer <JWT-Token>
-        2. X-User-ID: User-Email
-    """
-    user_id, tier = get_user_and_tier_from_headers(authorization, x_user_id)
-    logger.debug(f"Models request: user={user_id}")
-    
-    config = tier_service.get_tier_info(tier)
-
-    if tier == UserTier.GUEST:
-        all_models = await registry.list_models()
-        free_cloud = availability_service.filter_available(
-            guest_free_model_ids(all_models)
-        )
-        models = list(FREE_MODELS_OLLAMA)
-        models.extend(model for model in free_cloud if model not in models)
-        backend = "mixed-free"
-    elif tier == UserTier.REGISTERED:
-        all_models = await registry.list_models()
-        free_cloud = availability_service.filter_available(
-            registered_free_model_ids(all_models)
-        )
-        models = list(FREE_MODELS_OLLAMA)
-        models.extend(model for model in free_cloud if model not in models)
-        backend = "mixed-free"
-    else:
-        all_models = await registry.list_models()
-        all_ids = chat_capable_model_ids(all_models)
-        models = availability_service.filter_available(all_ids)
-        for om in FREE_MODELS_OLLAMA:
-            if om not in models:
-                models.append(om)
-        backend = "mixed"
-
+    user_id, tier, is_app = resolve_caller(authorization, x_user_id, x_app_key)
     all_models = await registry.list_models()
     by_id = {entry.id: entry for entry in all_models}
-    # The static Ollama catalog must not reinsert a dynamically excluded
-    # model after an upstream quota/auth/availability failure.
-    models = availability_service.filter_available(models)
-    runtime_status = availability_service.get_all_status()
-    from ..services.model_capabilities import confirmed_free_probe
+    models = curated_model_ids(all_models)
+    if user_has_copa_entitlement(user_id):
+        ocr_entry = by_id.get(COPA_OCR_MODEL_ID)
+        if is_curated_model(ocr_entry, "ocr") and COPA_OCR_MODEL_ID not in models:
+            models.append(COPA_OCR_MODEL_ID)
+    from ..services.model_capabilities import confirmed_free_probe, get_store
+    store = get_store()
     model_details = []
     verified_free_models = []
     for model_id in models:
-        entry = by_id.get(model_id)
-        if entry is not None:
-            detail = entry.to_dict()
-            current = runtime_status.get(model_id, {})
-            if current.get("status") == "available" and current.get("available") is True:
-                detail["availability"] = "ok"
-                detail["availability_source"] = "runtime"
-            # Free Endpoint is a NVIDIA Build listing label, not AILinux guest
-            # authorization. Clients must not promote it to an entitlement.
-            detail["eligible_for_tier"] = True
-            detail["active"] = detail.get("availability") == "ok" and availability_service.is_available(model_id)
-            detail["free_badge"] = entry.free_status != "paid" and bool(
-                entry.free_status == "catalog_free"
-                or (entry.provider == "nvidia" and is_public_free_nvidia_model(entry.id))
-                or (entry.provider == "gemini" and is_confirmed_free_gemini(entry.id))
-            )
-            if detail["active"] and confirmed_free_probe(entry) and "chat" in detail.get("verified_capabilities", []):
-                verified_free_models.append(model_id)
-            model_details.append(detail)
-        else:
-            provider = model_id.split("/", 1)[0] if "/" in model_id else "other"
-            model_details.append({
-                "id": model_id,
-                "provider": provider,
-                "capabilities": ["chat"],
-                "roles": ["assistant"],
-                "api_method": "generateContent",
-            })
-
+        entry = by_id[model_id]
+        detail = entry.to_dict()
+        detail["eligible_for_tier"] = True
+        detail["active"] = True
+        detail["curated"] = True
+        record = store.get(model_id)
+        if record is not None:
+            detail["last_verified_at"] = max(record.verified_at.values(), default=0) or None
+            detail["last_checked_at"] = record.probed_at or record.runtime_at or None
+        detail["free_badge"] = bool(
+            entry.free_status == "catalog_free"
+            or (entry.provider == "nvidia" and is_public_free_nvidia_model(entry.id))
+            or (entry.provider == "gemini" and is_confirmed_free_gemini(entry.id)))
+        if confirmed_free_probe(entry) and "chat" in detail.get("verified_capabilities", []):
+            verified_free_models.append(model_id)
+        model_details.append(detail)
+    config = tier_service.get_tier_info(tier)
     return ModelsResponse(
-        tier=tier.value,
-        tier_name=config["name"],
+        tier="app" if is_app else tier.value,
+        tier_name="AI Adventure" if is_app else config["name"],
         model_count=len(models),
         models=models,
         model_details=model_details,
-        active_models=[d["id"] for d in model_details if d.get("active")],
+        active_models=list(models),
         verified_free_models=verified_free_models,
-        backend=backend,
-        upgrade_available=(tier in (UserTier.GUEST, UserTier.REGISTERED))
+        backend="curated",
+        upgrade_available=(tier == UserTier.GUEST and not is_app),
+        curated=True,
+        app_id="ai-adventure" if is_app else None,
     )
 
 

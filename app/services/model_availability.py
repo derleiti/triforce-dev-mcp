@@ -112,7 +112,7 @@ class ModelAvailabilityService:
         self._excluded_models: Set[str] = set()
         self._check_interval = timedelta(minutes=15)
         self._rate_limit_cooldown = timedelta(minutes=5)
-        self._quota_cooldown = timedelta(hours=24)
+        self._quota_cooldown = timedelta(hours=1)
         
         self._api_keys = {
             "gemini": self._gemini_key(),
@@ -127,7 +127,13 @@ class ModelAvailabilityService:
         logger.info(f"ModelAvailability: {len(self._excluded_models)} models excluded")
     
     def is_available(self, model_id: str) -> bool:
+        from .model_capabilities import get_store, AVAIL_OK, AVAIL_UNKNOWN
+        record = get_store().get(model_id)
         status = self._status.get(model_id)
+        if status and record and record.probed_at > status.last_check.timestamp() and record.effective_availability() == AVAIL_OK:
+            self._status.pop(model_id, None)
+            self._excluded_models.discard(model_id)
+            status = None
         if model_id in self._excluded_models:
             # Dynamic exclusions must recover automatically when the provider's
             # retry window expires. Otherwise a temporary quota event becomes a
@@ -146,8 +152,6 @@ class ModelAvailabilityService:
         # explicitly requested execution, not a verified catalog entry.
         if status and not status.is_available():
             return False
-        from .model_capabilities import get_store, AVAIL_OK, AVAIL_UNKNOWN
-        record = get_store().get(model_id)
         return record is None or record.effective_availability() in (AVAIL_OK, AVAIL_UNKNOWN)
 
     def retry_after_seconds(self, model_id: str) -> int:

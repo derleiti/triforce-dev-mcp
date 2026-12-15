@@ -335,16 +335,23 @@ class ModelRegistry:
         return {name: dict(state) for name, state in self._provider_status.items()}
 
     async def _refresh_loop(self) -> None:
+        # One discovery + capability-probe cycle per interval (hourly in
+        # production): newly unlocked APIs/models enter the curated list on
+        # the next cycle, failures drop out via runtime/probe evidence.
         while True:
             try:
+                from .model_capabilities import get_store, refresh_capabilities, probe_mode
                 models = await self.refresh_models_now()
-                # Verify local models automatically; remote probes can incur charges.
-                from .model_capabilities import get_store, refresh_capabilities
-                await refresh_capabilities(models, get_store(), mode="free", probe_limit=20)
-                # Re-apply persisted verification to the cached registry.
+                try:
+                    probe_limit = max(0, min(512, int(os.getenv("CAPABILITY_PROBE_LIMIT", "96"))))
+                except ValueError:
+                    probe_limit = 96
+                stats = await refresh_capabilities(
+                    models, get_store(), mode=probe_mode(),
+                    probe_limit=probe_limit, refresh_metadata=True)
                 async with self._lock:
                     self._project_cache()
-                logger.debug("Model registry refreshed and local availability checked")
+                logger.info("Model registry hourly cycle: %s", stats)
             except Exception as exc:
                 logger.exception("Failed to refresh model registry: %s", exc)
             await asyncio.sleep(self._refresh_interval)
@@ -523,14 +530,17 @@ class ModelRegistry:
         from .model_availability import availability_service
         verified_categories = {cap: [] for cap in ALL_CAPABILITIES}
         verified_free_models = []
+        verified_models = []
         serialized = [model.to_dict() for model in models]
         by_provider: Dict[str, List[Dict[str, object]]] = {}
         for model, item in zip(models, serialized):
             by_provider.setdefault(model.provider, []).append(item)
             caps = set(model.capabilities)
             active = model.availability == "ok" and availability_service.is_available(model.id)
-            if active and confirmed_free_probe(model) and model.verified_capabilities:
-                verified_free_models.append(model.id)
+            if active and model.verified_capabilities:
+                verified_models.append(model.id)
+                if confirmed_free_probe(model):
+                    verified_free_models.append(model.id)
                 for cap in model.verified_capabilities:
                     if cap in verified_categories:
                         verified_categories[cap].append(item)
@@ -559,6 +569,7 @@ class ModelRegistry:
             "categories": categories,
             "provider_status": self.provider_status(),
             "verified_free_models": verified_free_models,
+            "verified_models": verified_models,
             "verified_categories": verified_categories,
         }
 
