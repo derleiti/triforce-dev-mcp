@@ -69,6 +69,7 @@ async def test_ollama_402_no_model_fallback_and_marks_failure(monkeypatch):
     from unittest.mock import Mock
     mark=Mock()
     monkeypatch.setattr(c.availability_service,"mark_error",mark)
+    monkeypatch.setattr(c.availability_service,"is_available",lambda mid:True)
     model="ollama/glm-5.3-flash:cloud"
     with pytest.raises(HTTPException) as exc:
         await c.call_ollama(model,[{"role":"user","content":"ping"}],allow_model_fallback=False)

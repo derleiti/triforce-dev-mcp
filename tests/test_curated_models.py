@@ -71,3 +71,35 @@ async def test_chat_rejects_non_curated(monkeypatch):
                             x_aicoder_keepalive="", x_app_key=None)
     assert exc.value.status_code == 403
     assert exc.value.detail["error"] == "model_not_curated"
+
+
+@pytest.mark.asyncio
+async def test_copa_ocr_probe_has_priority(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    monkeypatch.setenv("CAPABILITY_AVAILABLE_PROVIDERS", "mistral")
+    monkeypatch.setattr(mc, "fetch_declared_maps", AsyncMock(return_value={}))
+    probed = []
+
+    async def fake_probe(self, model_id, provider):
+        probed.append(model_id)
+        result = mc.ProbeResult()
+        result.attempted = True
+        result.availability = mc.AVAIL_OK
+        result.capabilities = {mc.OCR if model_id.endswith("ocr-latest") else mc.CHAT}
+        return result
+
+    monkeypatch.setattr(mc.ModelProber, "probe", fake_probe)
+    store = mc.CapabilityStore(tmp_path / "capabilities.json")
+    models = [
+        SimpleNamespace(id="mistral/ministral-3b-latest", provider="mistral",
+                        capabilities=["chat"]),
+        SimpleNamespace(id="mistral/mistral-small-latest", provider="mistral",
+                        capabilities=["chat"]),
+        SimpleNamespace(id="mistral/mistral-ocr-latest", provider="mistral",
+                        capabilities=["ocr", "vision"]),
+    ]
+    stats = await mc.refresh_capabilities(
+        models, store, mode=mc.MODE_AVAILABLE, probe_limit=1, force=True)
+    assert stats["probed"] == 1
+    assert probed == ["mistral/mistral-ocr-latest"]
+    assert mc.OCR in store.get("mistral/mistral-ocr-latest").verified_at

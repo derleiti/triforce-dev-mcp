@@ -661,7 +661,7 @@ class ModelProber:
                     if not isinstance(code, int):
                         code = 502
                     state, detail = classify_http_status(code, str(err))
-                    if code in (401, 402, 429):
+                    if code in (401, 402, 429) or state in (AVAIL_QUOTA, AVAIL_UNAUTHORISED):
                         self._blocked[provider] = state
                         if self._store is not None:
                             self._store.defer_provider(provider, HEALTH_TTL_SECONDS.get(state, 300))
@@ -678,7 +678,7 @@ class ModelProber:
                         if item.get("type") == "message" for p in item.get("content", [])
                         if p.get("type") in ("text", "output_text"))}}]}
                 return data, AVAIL_OK, ""
-            if r.status_code in (401, 402, 429):
+            if r.status_code in (401, 402, 429) or state in (AVAIL_QUOTA, AVAIL_UNAUTHORISED):
                 self._blocked[provider] = state
                 if self._store is not None:
                     delay = HEALTH_TTL_SECONDS.get(state, 300)
@@ -948,7 +948,9 @@ async def refresh_capabilities(
     def _priority(mid: str) -> int:
         name = mid.lower()
         score = 50
-        for token, delta in ((":free", -40), ("flash", -18), ("mini", -16),
+        if mid == "mistral/mistral-ocr-latest":
+            score -= 80
+        for token, delta in ((":free", -40), ("ocr", -50), ("flash", -18), ("mini", -16),
                              ("small", -14), ("lite", -14), ("latest", -10),
                              ("medium", -6), ("large", 8), ("ultra", 14),
                              ("pro", 6), ("opus", 16), ("preview", 10),

@@ -50,6 +50,8 @@ async def test_registered_chat_models_share_one_provider_router(monkeypatch, mod
 
     monkeypatch.setattr(client_chat.registry, "get_model", fake_get_model)
     monkeypatch.setattr(client_chat, "chat_completion", fake_chat_completion)
+    # Production cooldown state must not leak into routing unit tests.
+    monkeypatch.setattr(client_chat.availability_service, "is_available", lambda mid: True)
 
     tool = {"name": "health", "inputSchema": {"type": "object"}}
     result = await client_chat.call_registered_model(
@@ -160,6 +162,8 @@ async def test_registered_chat_turns_empty_provider_response_into_retryable_502(
 
     monkeypatch.setattr(client_chat.registry, "get_model", fake_get_model)
     monkeypatch.setattr(client_chat, "chat_completion", fake_chat_completion)
+    # Production cooldown state must not leak into routing unit tests.
+    monkeypatch.setattr(client_chat.availability_service, "is_available", lambda mid: True)
     with pytest.raises(HTTPException) as exc:
         await client_chat.call_registered_model(
             "openrouter/nvidia/nemotron-test",
