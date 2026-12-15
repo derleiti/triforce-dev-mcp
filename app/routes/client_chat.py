@@ -25,6 +25,7 @@ from ..services.model_registry import OPENROUTER_FREE_ROUTER, registry
 from ..services.provider_chat import chat_completion, normalize_tools, stream_completion
 from ..services.model_availability import availability_service
 from ..services.nvidia_public_access import is_public_free_nvidia_model
+from ..services import guest_provider_budget as guest_budget
 from ..mcp.agent_instructions import merge_system_policy
 
 logger = logging.getLogger("ailinux.client_chat")
@@ -240,13 +241,15 @@ def is_guest_free_model(model: str) -> bool:
     if model.startswith("ollama/"):
         return model in FREE_MODELS_OLLAMA
     provider = model.split("/", 1)[0]
+    if provider == "openrouter":
+        return guest_budget.openrouter_allowed(model)
     env_name = GUEST_FREE_PROVIDER_KEYS.get(provider)
     if not env_name or not os.getenv(env_name):
         return False
     if provider == "mistral":
         return True
     if provider == "nvidia":
-        return is_public_free_nvidia_model(model)
+        return bool(guest_budget.limits("nvidia") and is_public_free_nvidia_model(model))
     return False
 
 def guest_free_model_ids(models) -> List[str]:
@@ -908,6 +911,8 @@ async def client_chat(
     if tier == UserTier.GUEST:
         if not is_guest_free_model(model):
             raise HTTPException(403, {"error": "free_model_not_entitled", "model": model})
+        if model.split("/", 1)[0] in {"openrouter", "nvidia"}:
+            await guest_budget.reserve(model.split("/", 1)[0], messages, request.max_tokens)
         limit_check = tier_service.check_token_limit(user_id, model)
         if not limit_check["allowed"]:
             raise HTTPException(429, f"Token-Limit erreicht ({limit_check['limit']}/Tag)")
@@ -1147,6 +1152,9 @@ async def client_chat_stream(
         limit_check = tier_service.check_token_limit(user_id, model)
         if not limit_check["allowed"]:
             raise HTTPException(429, f"Token-Limit erreicht ({limit_check['limit']}/Tag)")
+
+    if tier == UserTier.GUEST and model.split("/", 1)[0] in {"openrouter", "nvidia"}:
+        await guest_budget.reserve(model.split("/", 1)[0], messages, request.max_tokens)
 
     model_info = None
     if not is_ollama:

@@ -643,6 +643,10 @@ async def _compatible(
         payload.update({"tools": tools, "tool_choice": tool_choice or "auto"})
         if provider == "openrouter":
             payload["provider"] = {"require_parameters": True}
+    if provider == "openrouter" and model.endswith(":free"):
+        payload.setdefault("provider", {}).update({
+            "allow_fallbacks": False, "max_price": {"prompt": 0, "completion": 0},
+        })
     try:
         data = await _post(
             provider, base.rstrip("/") + "/chat/completions",
@@ -937,6 +941,8 @@ async def stream_completion(
     payload = {"model": model, "messages": messages, "max_tokens": max_tokens, "stream": True}
     if temperature is not None:
         payload["temperature"] = temperature
+    if provider == "openrouter" and model.endswith(":free"):
+        payload["provider"] = {"allow_fallbacks": False, "max_price": {"prompt": 0, "completion": 0}}
     async for text in _stream_sse_request(
         provider, base.rstrip("/") + "/chat/completions", headers, payload, timeout,
         _compatible_stream_text,
