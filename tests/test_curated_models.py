@@ -53,9 +53,17 @@ async def test_models_endpoint_curated_and_copa(monkeypatch):
     monkeypatch.setattr(c.registry, "list_models", AsyncMock(return_value=rows))
     monkeypatch.setattr(mc, "get_store", lambda: type("S", (), {"get": lambda self, m: None})())
     monkeypatch.setattr(c, "user_has_copa_entitlement", lambda u: u == "copa@example.test")
-    anon = await c.get_client_models(authorization=None, x_user_id=None, x_app_key=None)
-    assert anon.models == ["mistral/mistral-medium-latest"]
-    assert anon.backend == "curated" and anon.curated is True
+    with pytest.raises(HTTPException) as exc:
+        await c.get_client_models(authorization=None, x_user_id=None, x_app_key=None)
+    assert exc.value.status_code == 401
+    assert exc.value.detail["error"] == "authentication_required"
+    monkeypatch.setenv("AI_ADVENTURE_APP_KEY_SHA256",
+                       hashlib.sha256(b"app-secret").hexdigest())
+    app = await c.get_client_models(authorization=None, x_user_id=None,
+                                    x_app_key="app-secret")
+    assert app.models == ["mistral/mistral-medium-latest"]
+    assert app.backend == "curated" and app.curated is True
+    assert app.tier == "app" and app.app_id == "ai-adventure"
     monkeypatch.setattr(c, "get_user_and_tier_from_headers",
                         lambda *a: ("copa@example.test", c.UserTier.REGISTERED))
     copa = await c.get_client_models(authorization="Bearer x", x_user_id=None, x_app_key=None)
@@ -63,12 +71,20 @@ async def test_models_endpoint_curated_and_copa(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_chat_rejects_non_curated(monkeypatch):
+async def test_chat_rejects_anonymous_and_non_curated(monkeypatch):
     monkeypatch.setattr(c.registry, "list_models", AsyncMock(return_value=[]))
     with pytest.raises(HTTPException) as exc:
         await c.client_chat(c.ChatRequest(model="mistral/unknown", message="hi"),
                             authorization=None, x_user_id=None, x_client_id=None,
                             x_aicoder_keepalive="", x_app_key=None)
+    assert exc.value.status_code == 401
+    assert exc.value.detail["error"] == "authentication_required"
+    monkeypatch.setenv("AI_ADVENTURE_APP_KEY_SHA256",
+                       hashlib.sha256(b"app-secret").hexdigest())
+    with pytest.raises(HTTPException) as exc:
+        await c.client_chat(c.ChatRequest(model="mistral/unknown", message="hi"),
+                            authorization=None, x_user_id=None, x_client_id=None,
+                            x_aicoder_keepalive="", x_app_key="app-secret")
     assert exc.value.status_code == 403
     assert exc.value.detail["error"] == "model_not_curated"
 

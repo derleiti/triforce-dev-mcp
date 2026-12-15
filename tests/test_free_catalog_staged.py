@@ -29,7 +29,7 @@ async def test_free_catalog_does_not_reinsert_failed_ollama(monkeypatch):
     good = "ollama/gemma4:cloud"
     rows = [ModelInfo(id=m,provider="ollama",capabilities=["chat"],availability="ok",verified_capabilities=["chat"]) for m in (bad,good)]
     monkeypatch.setattr(c.registry,"list_models",AsyncMock(return_value=rows))
-    monkeypatch.setattr(c,"get_user_and_tier_from_headers",lambda *a:("anonymous",c.UserTier.GUEST))
+    monkeypatch.setattr(c,"get_user_and_tier_from_headers",lambda *a:("demo",c.UserTier.REGISTERED))
     monkeypatch.setattr(c.availability_service,"is_available",lambda mid: mid!=bad)
     monkeypatch.setattr(mc,"get_store",lambda: type("S",(),{"get":lambda self,m:None})())
     result = await c.get_client_models()
@@ -40,7 +40,7 @@ async def test_free_catalog_does_not_reinsert_failed_ollama(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_explicit_denied_free_model_does_not_dispatch(monkeypatch):
-    monkeypatch.setattr(c,"get_user_and_tier_from_headers",lambda *a:("anonymous",c.UserTier.GUEST))
+    monkeypatch.setattr(c,"get_user_and_tier_from_headers",lambda *a:("demo",c.UserTier.REGISTERED))
     dispatch=AsyncMock(side_effect=AssertionError("Unexpected inference"))
     monkeypatch.setattr(c,"call_ollama",dispatch)
     monkeypatch.setattr(c,"call_registered_model",dispatch)
@@ -108,7 +108,7 @@ async def test_runtime_success_visible_to_clients(monkeypatch):
 @pytest.mark.asyncio
 async def test_ollama_stream_failure_recorded(monkeypatch):
     name="ollama/glm-5.3-flash:cloud"
-    monkeypatch.setattr(c, "get_user_and_tier_from_headers", lambda *a: ("anonymous",c.UserTier.GUEST))
+    monkeypatch.setattr(c, "get_user_and_tier_from_headers", lambda *a: ("demo",c.UserTier.REGISTERED))
     monkeypatch.setattr(c.registry,"list_models",AsyncMock(return_value=[
         ModelInfo(id=name,provider="ollama",capabilities=["chat"],availability="ok",verified_capabilities=["chat"])]))
     monkeypatch.setattr(mc,"get_store",lambda: type("S",(),{"get":lambda self,m:None})())

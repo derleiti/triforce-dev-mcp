@@ -335,8 +335,8 @@ def registered_free_model_ids(models) -> List[str]:
 
 
 # ── Curated HTTP-200 model list ─────────────────────────────────────────────
-# There is no guest catalog anymore. Every caller (AILinux login, AI
-# Adventure app key, anonymous) sees the same curated list: models whose
+# There is no guest catalog anymore. Authenticated callers (AILinux login
+# or AI Adventure app key) see the same curated list: models whose
 # last capability probe or real inference returned HTTP 200 with valid
 # output, from every configured provider with quota. Failures drop out;
 # the hourly registry cycle re-probes and re-admits recovered models.
@@ -452,6 +452,19 @@ def resolve_caller(authorization, x_user_id, x_app_key):
         return "app:ai-adventure", UserTier.REGISTERED, True
     user_id, tier = get_user_and_tier_from_headers(authorization, x_user_id)
     return user_id, tier, False
+
+
+def require_authenticated_caller(user_id, tier, is_app) -> None:
+    """Curated inference is not public guest access.
+
+    The list can contain paid provider models, so anonymous callers must not
+    receive it or spend provider quota. AILinux-login apps use their JWT;
+    AI Adventure uses its scoped, budgeted app key.
+    """
+    if is_app:
+        return
+    if not user_id or user_id == "anonymous" or tier == UserTier.GUEST:
+        raise HTTPException(401, {"error": "authentication_required"})
 
 
 def get_default_ollama_model() -> str:
@@ -1042,6 +1055,7 @@ async def client_chat(
 
     # User-ID ermitteln (Token hat Priorität); AI Adventure nutzt App-Key.
     user_id, tier, is_app = resolve_caller(authorization, x_user_id, x_app_key)
+    require_authenticated_caller(user_id, tier, is_app)
     if is_app:
         check_app_budget()
         if request.tools:
@@ -1086,8 +1100,8 @@ async def client_chat(
         raise HTTPException(403, {"error": "model_not_curated", "model": model,
                                   "curated_models": curated})
 
-    # === GUEST / APP: kuratierte Liste, keine Tools ===
-    if tier == UserTier.GUEST or is_app:
+    # === APP: kuratierte Liste, keine Tools ===
+    if is_app:
         if not is_app:  # app has its own global budget (check_app_budget)
             limit_check = tier_service.check_token_limit(user_id, model)
             if not limit_check["allowed"]:
@@ -1296,6 +1310,7 @@ async def client_chat_stream(
         raise HTTPException(400, "Tool-enabled chat must use /v1/client/chat")
 
     user_id, tier, is_app = resolve_caller(authorization, x_user_id, x_app_key)
+    require_authenticated_caller(user_id, tier, is_app)
     if is_app:
         check_app_budget()
     if request.messages:
@@ -1406,12 +1421,13 @@ async def get_client_models(
 ):
     """Curated HTTP-200 model list under the known path.
 
-    No guest catalog: AILinux-login apps (AICoder, CopaOCR, ...), the
-    AI Adventure app key and anonymous callers all receive only models
-    whose capability probe / real inference last returned HTTP 200.
+    No guest catalog: AILinux-login apps (AICoder, CopaOCR, ...) and the
+    AI Adventure app key receive only models whose capability probe / real
+    inference last returned HTTP 200. Anonymous callers receive 401.
     CopaOCR entitlement additionally surfaces the Mistral OCR model.
     """
     user_id, tier, is_app = resolve_caller(authorization, x_user_id, x_app_key)
+    require_authenticated_caller(user_id, tier, is_app)
     all_models = await registry.list_models()
     by_id = {entry.id: entry for entry in all_models}
     models = curated_model_ids(all_models)
@@ -1450,7 +1466,7 @@ async def get_client_models(
         active_models=list(models),
         verified_free_models=verified_free_models,
         backend="curated",
-        upgrade_available=(tier == UserTier.GUEST and not is_app),
+        upgrade_available=False,
         curated=True,
         app_id="ai-adventure" if is_app else None,
     )
