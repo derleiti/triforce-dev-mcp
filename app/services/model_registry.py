@@ -6,7 +6,7 @@ import json
 import re
 import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, Iterable, List, Optional
 
 import httpx
@@ -144,6 +144,8 @@ class ModelInfo:
     free_status: str = "unknown"  # catalog_free | paid | unknown; never implies successful inference
     pricing: dict = field(default_factory=dict)
     free_endpoint: bool = False  # NVIDIA Build label; not commercial free entitlement
+    verified_capabilities: List[str] = field(default_factory=list)
+    reported_capabilities: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, object]:
         return {
@@ -157,6 +159,8 @@ class ModelInfo:
             "free_status": self.free_status,
             "pricing": self.pricing,
             "free_endpoint": self.free_endpoint,
+            "verified_capabilities": list(self.verified_capabilities),
+            "reported_capabilities": list(self.reported_capabilities),
         }
 
     @property
@@ -233,8 +237,9 @@ class ModelRegistry:
         self._settings = get_settings()
         self._lock = asyncio.Lock()
         self._cache: List[ModelInfo] | None = None
+        self._discovery_cache: List[ModelInfo] | None = None
         self._cache_expiry: float = 0.0
-        self._ttl_seconds: float = 300.0  # Increased from 30s to 5m to reduce API load
+        self._ttl_seconds: float = 3600.0  # Match scheduled provider discovery, not UI polling
         self._refresh_task: asyncio.Task | None = None
         self._refresh_interval: float = 3600.0
         self._sd_discovery_disabled: bool = False
@@ -273,6 +278,8 @@ class ModelRegistry:
             free_status=entry.free_status,
             pricing=dict(entry.pricing),
             free_endpoint=entry.free_endpoint,
+            verified_capabilities=list(entry.verified_capabilities),
+            reported_capabilities=list(entry.reported_capabilities),
         )
 
     def normalize_model_id(self, model_id: str) -> str:
@@ -285,7 +292,7 @@ class ModelRegistry:
 
     def _cached_provider(self, provider: str) -> List[ModelInfo]:
         """Keep the last API-verified provider catalog during transient outages."""
-        return [m for m in (self._cache or []) if m.provider == provider]
+        return [m for m in (self._discovery_cache or self._cache or []) if m.provider == provider]
 
     def _set_provider_status(
         self,
@@ -336,7 +343,7 @@ class ModelRegistry:
                 await refresh_capabilities(models, get_store(), mode="free", probe_limit=20)
                 # Re-apply persisted verification to the cached registry.
                 async with self._lock:
-                    self._apply_capability_store({m.id: m for m in self._cache})
+                    self._project_cache()
                 logger.debug("Model registry refreshed and local availability checked")
             except Exception as exc:
                 logger.exception("Failed to refresh model registry: %s", exc)
@@ -372,6 +379,7 @@ class ModelRegistry:
                 and self._cache
                 and self._cache_expiry > now
             ):
+                self._project_cache()
                 return list(self._cache)
 
             models: List[ModelInfo] = []
@@ -428,11 +436,20 @@ class ModelRegistry:
                 else:
                     deduped[normalized.id] = normalized
 
-            self._apply_capability_store(deduped)
-
-            self._cache = sorted(deduped.values(), key=self._sort_key)
+            self._discovery_cache = list(deduped.values())
+            self._project_cache()
             self._cache_expiry = now + self._ttl_seconds
             return list(self._cache)
+
+    def _project_cache(self) -> None:
+        # Never accumulate stale probe capabilities in cached discovery rows.
+        rows = self._discovery_cache if self._discovery_cache is not None else (self._cache or [])
+        projected = {m.id: replace(m, capabilities=list(m.capabilities),
+                                   roles=list(m.roles), pricing=dict(m.pricing),
+                                   verified_capabilities=[], reported_capabilities=[])
+                     for m in rows}
+        self._apply_capability_store(projected)
+        self._cache = sorted(projected.values(), key=self._sort_key)
 
     @staticmethod
     def _apply_capability_store(deduped: Dict[str, ModelInfo]) -> None:
@@ -443,7 +460,7 @@ class ModelRegistry:
         Name-based guesses are only replaced by facts we actually verified.
         """
         try:
-            from .model_capabilities import get_store
+            from .model_capabilities import get_store, compatible_capabilities
             store = get_store()
         except Exception as exc:  # pragma: no cover - store is optional
             logger.debug("Capability store unavailable: %s", exc)
@@ -456,18 +473,27 @@ class ModelRegistry:
                     model_id.removeprefix("ollama/") in LOCAL_OLLAMA_PLACEMENT):
                 # The current /api/tags response is newer than a stale probe
                 # against the hub's localhost from the capability store.
+                record = store.get(model_id)
+                if record and record.runtime_at:
+                    entry.verified_capabilities = compatible_capabilities(record.verified_capabilities())
                 continue
             record = store.get(model_id)
             if not record:
                 continue
-            entry.availability = record.availability
-            entry.capability_source = record.source
-            if record.capabilities and record.source in ("declared", "probed"):
-                entry.capabilities = list(record.capabilities)
-                entry.roles = [
-                    role for cap in record.capabilities
-                    if (role := CAPABILITY_TO_ROLE.get(cap))
-                ]
+            entry.availability = record.effective_availability()
+            entry.verified_capabilities = compatible_capabilities(record.verified_capabilities())
+            entry.reported_capabilities = list(record.reported_capabilities) if (
+                record.reported_at and 0 <= time.time() - record.reported_at < 24 * 3600) else []
+            # Preserve discovery metadata and legacy aliases. Self-reports
+            # never grant executable capabilities.
+            entry.capabilities = compatible_capabilities(set(entry.capabilities) | set(entry.verified_capabilities))
+            if record.source == "declared":
+                entry.capabilities = compatible_capabilities(set(entry.capabilities) | set(record.capabilities))
+            entry.capability_source = "probed" if entry.verified_capabilities else (
+                "declared" if record.source == "declared" else entry.capability_source)
+            entry.roles = list(dict.fromkeys(entry.roles + [
+                CAPABILITY_TO_ROLE[cap] for cap in entry.capabilities if cap in CAPABILITY_TO_ROLE
+            ]))
 
     @staticmethod
     def _sort_key(entry: ModelInfo) -> tuple[int, int, str]:
@@ -493,11 +519,21 @@ class ModelRegistry:
             "moderation": [],
             "ocr": [],
         }
+        from .model_capabilities import ALL_CAPABILITIES, confirmed_free_probe
+        from .model_availability import availability_service
+        verified_categories = {cap: [] for cap in ALL_CAPABILITIES}
+        verified_free_models = []
         serialized = [model.to_dict() for model in models]
         by_provider: Dict[str, List[Dict[str, object]]] = {}
         for model, item in zip(models, serialized):
             by_provider.setdefault(model.provider, []).append(item)
             caps = set(model.capabilities)
+            active = model.availability == "ok" and availability_service.is_available(model.id)
+            if active and confirmed_free_probe(model) and model.verified_capabilities:
+                verified_free_models.append(model.id)
+                for cap in model.verified_capabilities:
+                    if cap in verified_categories:
+                        verified_categories[cap].append(item)
             if "chat" in caps:
                 categories["chat"].append(item)
             if "code" in caps:
@@ -522,6 +558,8 @@ class ModelRegistry:
             "by_provider": by_provider,
             "categories": categories,
             "provider_status": self.provider_status(),
+            "verified_free_models": verified_free_models,
+            "verified_categories": verified_categories,
         }
 
     async def get_model(self, model_id: str) -> Optional[ModelInfo]:
@@ -1120,7 +1158,12 @@ class ModelRegistry:
         """Discover the hosted NVIDIA NIM catalog from its OpenAI-compatible API."""
         settings = self._settings
         if not settings.nvidia_api_key:
+            self._set_provider_status("nvidia", "not_configured")
             return []
+        if self._provider_in_backoff("nvidia"):
+            if self._provider_status.get("nvidia", {}).get("status") == "invalid_credentials":
+                return []
+            return self._cached_provider("nvidia")
 
         try:
             async with httpx.AsyncClient(timeout=15.0) as client:
@@ -1131,6 +1174,17 @@ class ModelRegistry:
                 response.raise_for_status()
                 data = response.json()
         except (httpx.RequestError, httpx.HTTPStatusError) as exc:
+            status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+            if status in (401, 403):
+                self._set_provider_status("nvidia", "invalid_credentials", error=f"HTTP {status}", retry_seconds=3600)
+                return []
+            retry = 300
+            if status == 429:
+                try:
+                    retry = max(retry, int(exc.response.headers.get("Retry-After", "0")))
+                except ValueError:
+                    pass
+            self._set_provider_status("nvidia", "unavailable", error=f"HTTP {status}" if status else type(exc).__name__, retry_seconds=retry)
             logger.warning("Failed to discover NVIDIA NIM models: %s", safe_http_error(exc))
             return self._cached_provider("nvidia")
 
@@ -1173,7 +1227,9 @@ class ModelRegistry:
                 free_endpoint=is_nvidia_build_free_endpoint(model_id),
             ))
 
-        logger.info("NVIDIA NIM catalog: %d listed, %d disabled, %d discovered", len(data.get("data", [])), len(disabled_models), len(models))
+        self._set_provider_status("nvidia", "healthy")
+        disabled_count = sum(1 for item in data.get("data", []) if item.get("id") in disabled_models)
+        logger.info("NVIDIA NIM catalog: %d listed, %d disabled, %d discovered", len(data.get("data", [])), disabled_count, len(models))
         return models
 
     async def _discover_kimi(self) -> List[ModelInfo]:

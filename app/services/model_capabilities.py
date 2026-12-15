@@ -7,16 +7,22 @@ Three stages, cheapest first:
                Cloudflare task types, HuggingFace pipeline tags). Free.
 2. probed    - actually talk to the model with a minimal request when the
                provider publishes nothing useful. Costs tokens, so it is
-               gated by CAPABILITY_PROBE_MODE and cached permanently.
+               gated by CAPABILITY_PROBE_MODE and expires with its verification TTL.
 3. availability - track whether a model answers, is out of quota, is
                unauthorised or gone, so callers never offer a dead model.
 
 Results live in a JSON store on disk and survive restarts. A model is only
-re-probed when it is new or when the operator forces it.
+re-probed when its evidence expires or when the operator forces it.
 """
 from __future__ import annotations
 
 import asyncio
+import base64
+import math
+import re
+import secrets
+import struct
+import zlib
 import json
 import logging
 import os
@@ -41,6 +47,9 @@ IMAGE_GEN = "image_gen"
 VIDEO_GEN = "video_gen"
 AUDIO_IN = "audio_in"
 AUDIO_OUT = "audio_out"
+VIDEO_IN = "video_in"
+SPEECH_TO_TEXT = "speech_to_text"
+TEXT_TO_SPEECH = "text_to_speech"
 OCR = "ocr"
 EMBEDDING = "embedding"
 TOOLS = "tools"
@@ -50,8 +59,34 @@ MODERATION = "moderation"
 
 ALL_CAPABILITIES = (
     CHAT, VISION, IMAGE_GEN, VIDEO_GEN, AUDIO_IN, AUDIO_OUT,
-    OCR, EMBEDDING, TOOLS, REASONING, CODE, MODERATION,
+    OCR, EMBEDDING, TOOLS, REASONING, CODE, MODERATION, VIDEO_IN,
+    SPEECH_TO_TEXT, TEXT_TO_SPEECH,
 )
+
+def compatible_capabilities(values: Iterable[str]) -> List[str]:
+    caps = set(values)
+    if caps & {"audio_in", "audio_out", "speech_to_text", "text_to_speech"}:
+        caps.add("audio")
+    if caps & {"tools", "function_calling"}:
+        caps.update(("tools", "function_calling"))
+    return sorted(caps)
+
+
+def confirmed_free_probe(model) -> bool:
+    """Price/allowance evidence, not public-serving permission."""
+    mid, provider = model.id, model.provider
+    status = getattr(model, "free_status", "unknown")
+    if status == "paid":
+        return False
+    if provider == "openrouter":
+        return mid.endswith(":free") and status == "catalog_free"
+    if provider == "ollama":
+        from .ollama_node_router import LOCAL_OLLAMA_PLACEMENT
+        return mid.removeprefix("ollama/") in LOCAL_OLLAMA_PLACEMENT and status == "catalog_free"
+    if os.getenv("CAPABILITY_FREE_PROBE_CONFIRMED", "").lower() not in {"1", "true", "yes"}:
+        return False
+    return mid in {x.strip() for x in os.getenv("CAPABILITY_FREE_PROBE_MODEL_IDS", "").split(",") if x.strip()}
+
 
 # ── Availability states ──────────────────────────────────────────────────────
 AVAIL_OK = "ok"                  # answered successfully
@@ -60,7 +95,18 @@ AVAIL_RATE_LIMITED = "rate_limited"  # temporary 429 - worth retrying later
 AVAIL_UNAUTHORISED = "unauthorised"  # 401 / 403
 AVAIL_MISSING = "not_found"      # 404 - model no longer exists
 AVAIL_ERROR = "error"            # 5xx / network
-AVAIL_UNKNOWN = "unknown"        # never checked
+AVAIL_UNKNOWN = "unknown"        # never checked or evidence expired
+
+# Discovery timestamps are not inference evidence. Expiry makes a model
+# eligible for a retry, never automatically healthy.
+HEALTH_TTL_SECONDS = {
+    AVAIL_OK: 24 * 3600,
+    AVAIL_QUOTA: 24 * 3600,
+    AVAIL_RATE_LIMITED: 300,
+    AVAIL_UNAUTHORISED: 3600,
+    AVAIL_MISSING: 3600,
+    AVAIL_ERROR: 300,
+}
 
 
 # ── Probe modes ──────────────────────────────────────────────────────────────
@@ -114,6 +160,30 @@ class CapabilityRecord:
     context_length: Optional[int] = None
     checked_at: float = 0.0
     probed_at: float = 0.0
+    runtime_at: float = 0.0
+    runtime_availability: str = AVAIL_UNKNOWN
+    runtime_retry_until: float = 0.0
+    verified_at: Dict[str, float] = field(default_factory=dict)
+    reported_capabilities: List[str] = field(default_factory=list)
+    reported_at: float = 0.0
+
+    def verified_capabilities(self, now: float | None = None) -> List[str]:
+        now = time.time() if now is None else now
+        return sorted(cap for cap, stamp in self.verified_at.items()
+                      if cap in ALL_CAPABILITIES and 0 <= now - stamp < 24 * 3600)
+
+    def effective_availability(self, now: float | None = None) -> str:
+        now = time.time() if now is None else now
+        if self.runtime_at and self.runtime_at >= self.probed_at:
+            state, observed_at = self.runtime_availability, self.runtime_at
+            if state != AVAIL_OK:
+                return state if now < self.runtime_retry_until else AVAIL_UNKNOWN
+        else:
+            state, observed_at = self.availability, self.probed_at
+        ttl = HEALTH_TTL_SECONDS.get(state, 0)
+        if observed_at > 0 and 0 <= now - observed_at < ttl:
+            return state
+        return AVAIL_UNKNOWN
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -125,7 +195,7 @@ class CapabilityRecord:
 
     @property
     def usable(self) -> bool:
-        return self.availability in (AVAIL_OK, AVAIL_UNKNOWN, AVAIL_RATE_LIMITED)
+        return self.effective_availability() == AVAIL_OK
 
 
 class CapabilityStore:
@@ -135,6 +205,8 @@ class CapabilityStore:
         self.path = path
         self._records: Dict[str, CapabilityRecord] = {}
         self._dirty = False
+        self._probe_budget: Dict[str, Any] = {}
+        self._provider_cooldowns: Dict[str, float] = {}
         self._lock = asyncio.Lock()
         self.load()
 
@@ -147,6 +219,8 @@ class CapabilityStore:
             if raw.get("version") != STORE_VERSION:
                 logger.warning("Capability store version mismatch, starting fresh")
                 return
+            self._probe_budget = raw.get("probe_budget") or {}
+            self._provider_cooldowns = raw.get("provider_cooldowns") or {}
             for mid, data in (raw.get("models") or {}).items():
                 self._records[mid] = CapabilityRecord.from_dict(data)
             logger.info("Loaded %d capability records", len(self._records))
@@ -162,6 +236,8 @@ class CapabilityStore:
                 "version": STORE_VERSION,
                 "saved_at": time.time(),
                 "models": {m: r.to_dict() for m, r in self._records.items()},
+                "probe_budget": self._probe_budget,
+                "provider_cooldowns": self._provider_cooldowns,
             }
             tmp = self.path.with_suffix(".tmp")
             tmp.write_text(json.dumps(payload, indent=1, sort_keys=True))
@@ -184,7 +260,62 @@ class CapabilityStore:
 
     def needs_probe(self, model_id: str) -> bool:
         rec = self._records.get(model_id)
-        return rec is None or rec.probed_at == 0.0
+        return rec is None or rec.effective_availability() == AVAIL_UNKNOWN or (
+            rec.effective_availability() == AVAIL_OK and
+            (not rec.probed_at or time.time() - rec.probed_at >= 24 * 3600))
+
+    def provider_in_cooldown(self, provider: str) -> bool:
+        return time.time() < self._provider_cooldowns.get(provider, 0)
+
+    def defer_provider(self, provider: str, seconds: float) -> None:
+        self._provider_cooldowns[provider] = max(
+            self._provider_cooldowns.get(provider, 0), time.time() + seconds)
+        self._dirty = True
+        self.save()
+
+    def reserve_probe(self, provider: str, limit: int) -> bool:
+        """Reserve before sending; failed requests also consume the budget."""
+        if self.provider_in_cooldown(provider):
+            return False
+        day = time.strftime("%Y-%m-%d", time.gmtime())
+        budget = self._probe_budget.get(provider, {})
+        used = int(budget.get("used", 0)) if budget.get("day") == day else 0
+        if used >= limit:
+            return False
+        self._probe_budget[provider] = {"day": day, "used": used + 1}
+        self._dirty = True
+        self.save()
+        # If persistence failed, do not spend a non-recoverable allowance.
+        return not self._dirty
+
+    def record_runtime(self, model_id: str, state: str, *, retry_seconds: float = 0, verify_chat: bool = True) -> None:
+        """Record actual execution separately from capability/entitlement probes."""
+        record = self.get(model_id) or CapabilityRecord(
+            model_id=model_id, provider=model_id.split("/", 1)[0])
+        now = time.time()
+        # Avoid rewriting a large JSON catalog on every successful token
+        # request. Negative transitions are always persisted immediately.
+        if (state == AVAIL_OK and record.runtime_availability == AVAIL_OK
+                and record.runtime_at >= record.probed_at and now - record.runtime_at < 60):
+            return
+        record.runtime_at = now
+        record.runtime_availability = state
+        if state == AVAIL_OK and verify_chat:
+            record.verified_at[CHAT] = now
+            if CHAT not in record.capabilities:
+                record.capabilities = sorted(set(record.capabilities) | {CHAT})
+        record.runtime_retry_until = record.runtime_at + max(0, retry_seconds)
+        self.put(record)
+        self.save()
+
+    def clear_runtime(self, model_id: str) -> None:
+        record = self.get(model_id)
+        if record:
+            record.runtime_at = 0.0
+            record.runtime_availability = AVAIL_UNKNOWN
+            record.runtime_retry_until = 0.0
+            self.put(record)
+            self.save()
 
     def by_capability(self, capability: str, usable_only: bool = True) -> List[str]:
         return sorted(
@@ -207,7 +338,8 @@ class CapabilityStore:
         by_avail: Dict[str, int] = {}
         for r in self._records.values():
             by_source[r.source] = by_source.get(r.source, 0) + 1
-            by_avail[r.availability] = by_avail.get(r.availability, 0) + 1
+            state = r.effective_availability()
+            by_avail[state] = by_avail.get(state, 0) + 1
         return {
             "total": len(self._records),
             "by_source": by_source,
@@ -235,6 +367,8 @@ def capabilities_from_openrouter(entry: Dict[str, Any]) -> List[str]:
         caps.add(AUDIO_IN)
     if "audio" in outputs:
         caps.add(AUDIO_OUT)
+    if "video" in inputs:
+        caps.add(VIDEO_IN)
     if "video" in outputs:
         caps.add(VIDEO_GEN)
     if "embeddings" in outputs or "embedding" in outputs:
@@ -262,8 +396,7 @@ def capabilities_from_gemini(supported_methods: Iterable[str]) -> List[str]:
         caps.add(IMAGE_GEN)
     if "predictlongrunning" in methods:
         caps.add(VIDEO_GEN)
-    if "counttokens" in methods and CHAT in caps:
-        caps.add(TOOLS)
+    # Counting tokens does not imply support for function calling.
     return sorted(caps)
 
 
@@ -280,8 +413,8 @@ def capabilities_from_huggingface(pipeline_tag: str) -> List[str]:
         "text-to-image": [IMAGE_GEN],
         "text-to-video": [VIDEO_GEN],
         "image-to-image": [IMAGE_GEN],
-        "automatic-speech-recognition": [AUDIO_IN],
-        "text-to-speech": [AUDIO_OUT],
+        "automatic-speech-recognition": [AUDIO_IN, SPEECH_TO_TEXT],
+        "text-to-speech": [AUDIO_OUT, TEXT_TO_SPEECH],
         "text-to-audio": [AUDIO_OUT],
         "feature-extraction": [EMBEDDING],
         "sentence-similarity": [EMBEDDING],
@@ -338,169 +471,199 @@ PROBE_ENDPOINTS: Dict[str, Dict[str, Any]] = {
     "nvidia":    {"base": "https://integrate.api.nvidia.com/v1", "env": "NVIDIA_API_KEY", "style": "openai"},
     "mistral":   {"base": "https://api.mistral.ai/v1",        "env": "MISTRAL_API_KEY",   "style": "openai"},
     "kimi":      {"base": "https://api.moonshot.ai/v1",       "env": "KIMI_API_KEY",      "style": "openai"},
+    "openrouter": {"base": "https://openrouter.ai/api/v1", "env": "OPENROUTER_API_KEY", "style": "openai"},
     "ollama":    {"base": "http://localhost:11434/v1",        "env": "",                  "style": "openai"},
     "anthropic": {"base": "https://api.anthropic.com/v1",     "env": "ANTHROPIC_API_KEY", "style": "anthropic"},
 }
 
-# Smallest valid PNG (1x1, transparent) - enough to ask "do you accept images?"
-TINY_PNG_B64 = (
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk"
-    "YPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
-)
-
-PROBE_TOOL_SCHEMA = [{
-    "type": "function",
-    "function": {
-        "name": "ping",
-        "description": "probe",
-        "parameters": {"type": "object", "properties": {"x": {"type": "string"}}},
-    },
-}]
-
-
 def _strip_provider(model_id: str, provider: str) -> str:
-    """'groq/llama-3.3-70b' -> 'llama-3.3-70b'. OpenRouter ids keep their slash."""
-    prefix = f"{provider}/"
-    return model_id[len(prefix):] if model_id.startswith(prefix) else model_id
+    return model_id.removeprefix(provider + "/")
 
 
 def _auth_headers(provider: str, key: str) -> Dict[str, str]:
     if provider == "anthropic":
         return {"x-api-key": key, "anthropic-version": "2023-06-01",
                 "content-type": "application/json"}
-    headers = {"content-type": "application/json"}
-    if key:
-        headers["authorization"] = f"Bearer {key}"
-    return headers
+    return {"content-type": "application/json", **({"authorization": f"Bearer {key}"} if key else {})}
 
+
+# Self-description is deliberately not capability evidence. Ask the model
+# for its own report, then independently verify supported response types.
+CAPABILITY_PROMPT = (
+    "Return only a JSON object with a capabilities array. List ONLY features "
+    "you believe this exact deployed API model supports, not external tools: "
+    + ", ".join(ALL_CAPABILITIES)
+    + ". If uncertain, omit it. Example: {\"capabilities\":[\"chat\"]}."
+)
+
+def reported_capabilities(text: str) -> List[str]:
+    try:
+        cleaned = re.sub(r"^\x60{3}(?:json)?\s*|\s*\x60{3}$", "", text.strip())
+        data = json.loads(cleaned)
+        values = data.get("capabilities") if isinstance(data, dict) else None
+        return sorted({v for v in values if isinstance(v, str) and v in ALL_CAPABILITIES}) if isinstance(values, list) else []
+    except (ValueError, TypeError):
+        return []
+
+def vision_challenge() -> tuple[str, str]:
+    """A synthetic 32x32 PNG, with a random answer not present in the prompt."""
+    colors = {"RED": (255, 0, 0), "GREEN": (0, 255, 0), "BLUE": (0, 0, 255),
+              "YELLOW": (255, 255, 0)}
+    answer = secrets.choice(tuple(colors))
+    def chunk(kind, value):
+        return struct.pack(">I", len(value)) + kind + value + struct.pack(">I", zlib.crc32(kind + value))
+    raw = (b"\x00" + bytes(colors[answer]) * 32) * 32
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 32, 32, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+    return "data:image/png;base64," + base64.b64encode(png).decode(), answer
+
+def _message(data):
+    if not isinstance(data, dict) or data.get("error"):
+        return {}
+    choices = data.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        msg = choices[0].get("message")
+        return msg if isinstance(msg, dict) else {}
+    blocks = data.get("content")
+    if isinstance(blocks, list):
+        return {"content": " ".join(str(b.get("text", "")) for b in blocks if isinstance(b, dict) and b.get("type") == "text"),
+                "tool_calls": [{"function": {"name": b.get("name"), "arguments": b.get("input")}} for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"]}
+    return {}
+
+def _valid_embedding(data):
+    try:
+        values = data["data"][0]["embedding"]
+        return isinstance(values, list) and bool(values) and all(type(v) in (float, int) and math.isfinite(v) for v in values)
+    except (KeyError, IndexError, TypeError, ValueError):
+        return False
 
 class ProbeResult:
-    __slots__ = ("capabilities", "availability", "detail")
-
     def __init__(self) -> None:
         self.capabilities: Set[str] = set()
+        self.reported: List[str] = []
         self.availability: str = AVAIL_UNKNOWN
         self.detail: str = ""
-
+        self.attempted = False
 
 class ModelProber:
-    """Sends minimal requests to find out what a model actually accepts.
-
-    Every probe caps output at one token. A 200 means the capability is
-    real; a 4xx that is not auth/quota means the model rejected that kind
-    of input, which is itself a useful answer.
-    """
-
-    def __init__(self, concurrency: int = 4, timeout: float = 25.0) -> None:
+    """Bounded, typed checks; a 200 with no valid output is not success."""
+    def __init__(self, concurrency: int = 2, timeout: float = 35.0, store=None) -> None:
         self._sem = asyncio.Semaphore(concurrency)
         self._timeout = timeout
-        # Providers that returned 401/429 - stop hammering them.
+        self._store = store
         self._blocked: Dict[str, str] = {}
+        self._locks: Dict[str, asyncio.Lock] = {}
+        self._hints: Dict[str, Set[str]] = {}
 
-    def _payload(self, style: str, model: str, kind: str) -> tuple[str, Dict[str, Any]]:
-        """Build (path, body) for one probe kind."""
-        if style == "anthropic":
-            body: Dict[str, Any] = {"model": model, "max_tokens": 1,
-                                    "messages": [{"role": "user", "content": "hi"}]}
-            if kind == "vision":
-                body["messages"] = [{"role": "user", "content": [
-                    {"type": "image", "source": {"type": "base64",
-                     "media_type": "image/png", "data": TINY_PNG_B64}},
-                    {"type": "text", "text": "hi"},
-                ]}]
-            elif kind == "tools":
-                body["tools"] = [{"name": "ping", "description": "probe",
-                                  "input_schema": {"type": "object",
-                                                   "properties": {"x": {"type": "string"}}}}]
-            return "/messages", body
-
-        body = {"model": model, "max_tokens": 1,
-                "messages": [{"role": "user", "content": "hi"}]}
-        if kind == "vision":
-            body["messages"] = [{"role": "user", "content": [
-                {"type": "text", "text": "hi"},
-                {"type": "image_url",
-                 "image_url": {"url": f"data:image/png;base64,{TINY_PNG_B64}"}},
-            ]}]
-        elif kind == "tools":
-            body["tools"] = PROBE_TOOL_SCHEMA
-        elif kind == "embedding":
-            return "/embeddings", {"model": model, "input": "probe"}
-        return "/chat/completions", body
-
-    async def _request(self, client: httpx.AsyncClient, provider: str, cfg: Dict[str, Any],
-                       model: str, kind: str) -> tuple[int, str]:
-        path, body = self._payload(cfg["style"], model, kind)
-        url = cfg["base"].rstrip("/") + path
+    async def _request(self, client, provider, cfg, model, path, body):
+        if provider in self._blocked:
+            return None, self._blocked[provider], "provider cooldown"
+        # Probe budget is distinct from the user/provider account allowance.
+        if self._store is not None and not self._store.reserve_probe(provider, 8 if provider == "openrouter" else 12):
+            return None, AVAIL_UNKNOWN, "daily probe budget exhausted"
+        if provider == "openrouter":
+            # Never fall back to a differently priced model. Only explicitly
+            # zero-priced :free chat variants reach the automated scheduler.
+            body["provider"] = {"allow_fallbacks": False, "max_price": {"prompt": 0, "completion": 0}}
         try:
-            r = await client.post(url, json=body,
+            r = await client.post(cfg["base"].rstrip("/") + path, json=body,
                                   headers=_auth_headers(provider, os.getenv(cfg["env"], "")),
                                   timeout=self._timeout)
-            return r.status_code, r.text[:200]
-        except httpx.TimeoutException:
-            return 0, "timeout"
-        except httpx.RequestError as exc:
-            return 0, f"{exc.__class__.__name__}"
+            state, detail = classify_http_status(r.status_code, r.text)
+            if state == AVAIL_OK:
+                data = r.json()
+                if not isinstance(data, dict) or data.get("error"):
+                    return None, AVAIL_ERROR, "invalid or embedded error response"
+                return data, AVAIL_OK, ""
+            if r.status_code in (401, 402, 429):
+                self._blocked[provider] = state
+                if self._store is not None:
+                    delay = HEALTH_TTL_SECONDS.get(state, 300)
+                    try:
+                        delay = max(delay, int(r.headers.get("Retry-After", "0")))
+                    except (ValueError, TypeError):
+                        pass
+                    self._store.defer_provider(provider, delay)
+            return None, state, detail
+        except (httpx.TimeoutException, httpx.RequestError, ValueError) as exc:
+            return None, AVAIL_ERROR, type(exc).__name__
 
     async def probe(self, model_id: str, provider: str) -> ProbeResult:
         result = ProbeResult()
         cfg = PROBE_ENDPOINTS.get(provider)
-        if not cfg:
-            result.detail = "no probe endpoint for provider"
+        if not cfg or (cfg["env"] and not os.getenv(cfg["env"])):
+            result.detail = "no configured probe endpoint"
             return result
-        if provider in self._blocked:
-            result.availability = self._blocked[provider]
-            result.detail = "provider blocked earlier in this run"
-            return result
-        if cfg["env"] and not os.getenv(cfg["env"]):
-            result.availability = AVAIL_UNAUTHORISED
-            result.detail = f"{cfg['env']} not set"
-            return result
-
         model = _strip_provider(model_id, provider)
+        hints = self._hints.get(model_id, {CHAT})
+        anthropic = cfg["style"] == "anthropic"
+        path = "/messages" if anthropic else "/chat/completions"
+        def chat_body(content):
+            return {"model": model, "max_tokens": 384, "messages": [{"role": "user", "content": content}]}
 
-        async with self._sem:
+        async with self._sem, self._locks.setdefault(provider, asyncio.Lock()):
+            if provider in self._blocked or (self._store is not None and
+                    self._store.provider_in_cooldown(provider)):
+                result.detail = "provider cooldown"
+                return result
             async with httpx.AsyncClient() as client:
-                # 1) text - also establishes availability
-                status, detail = await self._request(client, provider, cfg, model, "text")
-                state, note = classify_http_status(status, detail) if status else (AVAIL_ERROR, detail)
-                result.availability = state
-                result.detail = note
-
-                if state in (AVAIL_UNAUTHORISED, AVAIL_QUOTA, AVAIL_RATE_LIMITED):
-                    # Whole provider is unusable right now - do not probe further.
-                    self._blocked[provider] = state
-                    return result
-                if state == AVAIL_OK:
-                    result.capabilities.add(CHAT)
-                elif state == AVAIL_MISSING:
-                    return result
-
-                # 2) embedding - only worth trying when chat failed
-                if CHAT not in result.capabilities and cfg["style"] == "openai":
-                    st, _ = await self._request(client, provider, cfg, model, "embedding")
-                    if st in (200, 201):
+                if EMBEDDING in hints and CHAT not in hints and not anthropic:
+                    data, state, detail = await self._request(client, provider, cfg, model, "/embeddings", {"model": model, "input": "probe"})
+                    result.attempted = state != AVAIL_UNKNOWN
+                    result.availability, result.detail = state, detail
+                    if state == AVAIL_OK and _valid_embedding(data):
                         result.capabilities.add(EMBEDDING)
-                        result.availability = AVAIL_OK
-                        return result
-
-                if CHAT not in result.capabilities:
+                    elif state == AVAIL_OK:
+                        result.availability, result.detail = AVAIL_ERROR, "invalid embedding output"
                     return result
 
-                # 3) vision
-                st, _ = await self._request(client, provider, cfg, model, "vision")
-                if st in (200, 201):
-                    result.capabilities.add(VISION)
-                elif st == 429:
-                    self._blocked[provider] = AVAIL_QUOTA
+                if not hints & {CHAT, VISION, CODE, REASONING, TOOLS, "function_calling"}:
+                    result.detail = "dedicated modality endpoint not implemented"
+                    return result
+                data, state, detail = await self._request(client, provider, cfg, model, path, chat_body(CAPABILITY_PROMPT))
+                result.attempted = state != AVAIL_UNKNOWN
+                result.availability, result.detail = state, detail
+                msg = _message(data)
+                text = msg.get("content") if isinstance(msg, dict) else None
+                if state != AVAIL_OK:
+                    return result
+                if not isinstance(text, str) or not text.strip():
+                    result.availability, result.detail = AVAIL_ERROR, "empty text output"
+                    return result
+                result.capabilities.add(CHAT)
+                result.reported = reported_capabilities(text)
 
-                # 4) tool calling
-                st, _ = await self._request(client, provider, cfg, model, "tools")
-                if st in (200, 201):
-                    result.capabilities.add(TOOLS)
-                elif st == 429:
-                    self._blocked[provider] = AVAIL_QUOTA
-
+                # Only test capabilities supported by provider metadata or
+                # reported by the model. Never assume a generated image/audio
+                # is supported because a text model says it is.
+                candidates = hints | set(result.reported)
+                if VISION in candidates:
+                    uri, expected = vision_challenge()
+                    blocks = ([{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": uri.split(",", 1)[1]}}]
+                              if anthropic else [{"type": "image_url", "image_url": {"url": uri}}])
+                    blocks.append({"type": "text", "text": "What color is the square? Reply only RED, GREEN, BLUE or YELLOW."})
+                    data, state, _ = await self._request(client, provider, cfg, model, path, chat_body(blocks))
+                    answer = str(_message(data).get("content") or "").strip().upper().strip(".")
+                    if state == AVAIL_OK and answer == expected:
+                        result.capabilities.add(VISION)
+                if candidates & {TOOLS, "function_calling"} and provider not in self._blocked:
+                    nonce = secrets.token_hex(4)
+                    schema = {"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]}
+                    body = chat_body("Call ping with x=" + nonce + ". Do not answer in text.")
+                    if anthropic:
+                        body["tools"] = [{"name": "ping", "description": "test", "input_schema": schema}]
+                    else:
+                        body["tools"] = [{"type": "function", "function": {"name": "ping", "description": "test", "parameters": schema}}]
+                    data, state, _ = await self._request(client, provider, cfg, model, path, body)
+                    for call in _message(data).get("tool_calls") or []:
+                        try:
+                            fn = call["function"]
+                            args = fn["arguments"]
+                            if isinstance(args, str):
+                                args = json.loads(args)
+                            if state == AVAIL_OK and fn["name"] == "ping" and args.get("x") == nonce:
+                                result.capabilities.add(TOOLS)
+                        except (KeyError, TypeError, AttributeError, ValueError):
+                            pass
         return result
 
     @property
@@ -586,6 +749,9 @@ async def refresh_capabilities(
              "mode": mode, "errors": 0}
 
     to_probe: List[tuple] = []
+    hints: Dict[str, Set[str]] = {}
+    # Exact, operator-confirmed, budgeted cloud probes only. Never infer
+    # zero-cost execution from a provider name or a public catalog label.
 
     for m in models:
         mid = getattr(m, "id", None)
@@ -602,10 +768,10 @@ async def refresh_capabilities(
         table = declared.get(provider) or {}
         caps = table.get(bare) or table.get(mid)
         if caps:
-            record.capabilities = caps
+            record.capabilities = compatible_capabilities(caps)
             record.source = "declared"
             stats["declared"] += 1
-        elif not existing or existing.source == "heuristic":
+        elif not existing or existing.source == "heuristic" or not existing.capabilities:
             # Fall back to whatever the registry guessed from the name.
             record.capabilities = sorted(set(getattr(m, "capabilities", []) or []))
             record.source = "heuristic"
@@ -633,17 +799,46 @@ async def refresh_capabilities(
         if mode == MODE_FREE and provider == "ollama":
             stats["skipped_probe"] += 1
             continue
-        if provider in PROBE_ENDPOINTS and provider_is_probeable(provider, mode):
+        supported_probe = bool(set(record.capabilities) & {CHAT, VISION, CODE, REASONING, TOOLS, "function_calling", EMBEDDING})
+        if supported_probe and provider in PROBE_ENDPOINTS and (
+            provider_is_probeable(provider, mode) or
+            (mode == MODE_FREE and confirmed_free_probe(m))
+        ):
             if force or store.needs_probe(mid):
                 to_probe.append((mid, provider))
+                hints[mid] = set(record.capabilities)
+                if record.reported_at and 0 <= now - record.reported_at < 24 * 3600:
+                    hints[mid].update(record.reported_capabilities)
             else:
                 stats["skipped_probe"] += 1
 
+    # Oldest evidence first, including never-checked models. A stable sort
+    # prevents repeatedly testing the first models in the catalog.
+    to_probe.sort(key=lambda item: (
+        max(store.get(item[0]).probed_at, store.get(item[0]).runtime_at),
+        item[1], item[0],
+    ))
     if probe_limit and len(to_probe) > probe_limit:
-        to_probe = to_probe[:probe_limit]
+        # Round-robin across providers instead of letting the largest catalog
+        # monopolize all scheduled slots.
+        from collections import deque
+        queues = {}
+        for item in to_probe:
+            if mode != MODE_FREE or not store.provider_in_cooldown(item[1]):
+                queues.setdefault(item[1], deque()).append(item)
+        to_probe = []
+        while queues and len(to_probe) < probe_limit:
+            for provider in list(queues):
+                to_probe.append(queues[provider].popleft())
+                if not queues[provider]:
+                    del queues[provider]
+                if len(to_probe) >= probe_limit:
+                    break
 
     if to_probe:
-        prober = ModelProber()
+        probe_started = time.time()
+        prober = ModelProber(store=store if mode == MODE_FREE else None)
+        prober._hints = hints
         logger.info("Probing %d models (mode=%s)", len(to_probe), mode)
         results = await asyncio.gather(
             *(prober.probe(mid, prov) for mid, prov in to_probe),
@@ -651,25 +846,27 @@ async def refresh_capabilities(
         )
         for (mid, prov), res in zip(to_probe, results):
             rec = store.get(mid) or CapabilityRecord(model_id=mid, provider=prov)
+            if rec.runtime_at > probe_started:
+                continue
             if isinstance(res, Exception):
                 rec.availability = AVAIL_ERROR
-                rec.availability_detail = str(res)[:120]
+                rec.availability_detail = type(res).__name__
                 stats["errors"] += 1
             else:
+                if not res.attempted:
+                    stats["skipped_probe"] += 1
+                    continue
                 rec.availability = res.availability
                 rec.availability_detail = res.detail
                 stats["probed"] += 1
                 if res.capabilities:
-                    # Probed facts win over declared/heuristic guesses.
-                    rec.capabilities = sorted(set(rec.capabilities) | res.capabilities
-                                              if rec.source == "declared"
-                                              else res.capabilities)
+                    rec.capabilities = compatible_capabilities(set(rec.capabilities) | res.capabilities)
+                    rec.verified_at.update({cap: time.time() for cap in res.capabilities})
+                    rec.reported_capabilities = res.reported
+                    rec.reported_at = time.time()
                     rec.source = "probed"
-                elif res.availability in (AVAIL_MISSING, AVAIL_UNAUTHORISED):
-                    # The model does not answer at all - its inherited
-                    # heuristic capabilities are worthless, drop them.
-                    rec.capabilities = []
-                    rec.source = "probed"
+                # Failure says nothing about supported capabilities. Keep
+                # discovery metadata so a later successful retry can recover.
             rec.probed_at = time.time()
             store.put(rec)
 

@@ -149,6 +149,8 @@ class ModelsResponse(BaseModel):
     model_count: int
     models: List[str]
     model_details: List[dict[str, Any]] = Field(default_factory=list)
+    active_models: List[str] = Field(default_factory=list)
+    verified_free_models: List[str] = Field(default_factory=list)
     backend: str
     upgrade_available: bool
 
@@ -156,7 +158,7 @@ class ModelsResponse(BaseModel):
 SUPPORTED_CHAT_PROVIDERS = {
     "ollama", "openai", "anthropic", "gemini", "mistral", "groq",
     "cerebras", "nvidia", "cohere", "openrouter", "together", "fireworks",
-    "cloudflare", "huggingface", "github",
+    "cloudflare", "huggingface", "github", "kimi",
 }
 
 PROVIDER_KEY_ENVS = {
@@ -176,6 +178,7 @@ PROVIDER_KEY_ENVS = {
     "fireworks": ("FIREWORKS_API_KEY",),
     "huggingface": ("HUGGINGFACE_API_KEY", "HF_TOKEN"),
     "github": ("GITHUB_TOKEN", "OPENROUTER_API_KEY"),
+    "kimi": ("KIMI_API_KEY",),
 }
 
 
@@ -439,6 +442,14 @@ def _ollama_multimodal_messages(messages: List[dict]) -> List[dict]:
     return converted
 
 
+def _require_model_cooldown(model: str) -> None:
+    if not availability_service.is_available(model):
+        retry = availability_service.retry_after_seconds(model)
+        raise HTTPException(503, detail={"error": "model_in_cooldown", "model": model,
+                                        "retryable": True, "retry_after": retry},
+                            headers={"Retry-After": str(retry)})
+
+
 async def call_ollama(
     model: str,
     messages: List[dict],
@@ -454,6 +465,7 @@ async def call_ollama(
     from app.services.ollama_node_router import ollama_candidates
 
     model_name = normalize_ollama_model(model)
+    _require_model_cooldown(f"ollama/{model_name}")
     payload = {
         "model": model_name,
         "messages": _ollama_multimodal_messages(messages),
@@ -503,7 +515,7 @@ async def call_ollama(
                     )
                     # Do not retry an exhausted free-tier request on another
                     # account/node. Legacy premium/internal behavior is retained.
-                    if not allow_model_fallback and last_status in (402, 429):
+                    if last_status == 402 or (not allow_model_fallback and last_status == 429):
                         break
                     continue
 
@@ -588,6 +600,7 @@ async def call_ollama(
         allow_model_fallback
         and not is_fallback
         and model_name != fallback_name
+        and last_status not in (401, 402, 403, 404)
         and not _messages_have_images(messages)
     ):
         logger.warning(
@@ -627,6 +640,8 @@ async def call_openrouter(
 
     # Normalisiere Model-Name
     model_name = normalize_openrouter_model(model)
+    canonical_id = f"openrouter/{model_name}"
+    _require_model_cooldown(canonical_id)
 
     headers = {
         "Authorization": f"Bearer {OPENROUTER_API_KEY}",
@@ -653,8 +668,10 @@ async def call_openrouter(
         if response.status_code in (402, 429, 500, 502, 503, 504):
             logger.warning(f"OpenRouter {response.status_code} für {model} - Fallback zu Ollama")
             # Markiere Model als unavailable
-            availability_service.mark_error(model, 402, "Payment Required")
-            # Fallback zu Ollama (kostenlos)
+            availability_service.mark_error(canonical_id, response.status_code, response.text)
+            # Do not silently spend a second cloud allowance after a billing failure.
+            if response.status_code == 402 and ":cloud" in LOCAL_FALLBACK_MODEL:
+                raise HTTPException(402, "OpenRouter quota or payment required")
             return await call_ollama(
                 model=LOCAL_FALLBACK_MODEL,
                 messages=messages,
@@ -681,6 +698,7 @@ async def call_registered_model(
     tool_choice: Any = "auto",
 ) -> dict:
     """Call any chat-capable registry model through the normalized adapter."""
+    _require_model_cooldown(registry.normalize_model_id(model))
     model_info = await registry.get_model(model)
     if not model_info or "chat" not in model_info.capabilities:
         raise HTTPException(404, f"Chat model not available: {model}")
@@ -719,8 +737,11 @@ async def call_registered_model(
             "provider_diagnostics": provider_diagnostics,
         }
         logger.warning("Provider returned empty assistant response: %s", detail)
+        # A reasoning model can exhaust a caller's output budget. That is
+        # not evidence that the whole model is unavailable to other callers.
         raise HTTPException(status_code=502, detail=detail)
-    availability_service.mark_success(model)
+    if not result.get("is_fallback") and not result.get("fallback_from"):
+        availability_service.mark_success(registry.normalize_model_id(model))
     prompt_tokens = sum(len(str(item.get("content", "")).split()) for item in messages)
     completion_tokens = len(content.split())
     return {
@@ -1042,6 +1063,7 @@ async def _stream_ollama_text(
     from app.services.ollama_node_router import ollama_candidates
 
     model_name = normalize_ollama_model(model)
+    _require_model_cooldown(f"ollama/{model_name}")
     payload = {
         "model": model_name,
         "messages": _ollama_multimodal_messages(messages),
@@ -1157,6 +1179,7 @@ async def client_chat_stream(
             raise HTTPException(400, f"Selected model does not support vision: {model}")
 
     backend = "ollama" if is_ollama else str(model_info.provider)
+    _require_model_cooldown(registry.normalize_model_id(model))
 
     async def ndjson_stream():
         started = time.monotonic()
@@ -1262,7 +1285,9 @@ async def get_client_models(
     # model after an upstream quota/auth/availability failure.
     models = availability_service.filter_available(models)
     runtime_status = availability_service.get_all_status()
+    from ..services.model_capabilities import confirmed_free_probe
     model_details = []
+    verified_free_models = []
     for model_id in models:
         entry = by_id.get(model_id)
         if entry is not None:
@@ -1274,11 +1299,14 @@ async def get_client_models(
             # Free Endpoint is a NVIDIA Build listing label, not AILinux guest
             # authorization. Clients must not promote it to an entitlement.
             detail["eligible_for_tier"] = True
+            detail["active"] = detail.get("availability") == "ok" and availability_service.is_available(model_id)
             detail["free_badge"] = entry.free_status != "paid" and bool(
                 entry.free_status == "catalog_free"
                 or (entry.provider == "nvidia" and is_public_free_nvidia_model(entry.id))
                 or (entry.provider == "gemini" and is_confirmed_free_gemini(entry.id))
             )
+            if detail["active"] and confirmed_free_probe(entry) and "chat" in detail.get("verified_capabilities", []):
+                verified_free_models.append(model_id)
             model_details.append(detail)
         else:
             provider = model_id.split("/", 1)[0] if "/" in model_id else "other"
@@ -1296,6 +1324,8 @@ async def get_client_models(
         model_count=len(models),
         models=models,
         model_details=model_details,
+        active_models=[d["id"] for d in model_details if d.get("active")],
+        verified_free_models=verified_free_models,
         backend=backend,
         upgrade_available=(tier in (UserTier.GUEST, UserTier.REGISTERED))
     )
@@ -1352,13 +1382,17 @@ async def analyze_file(
     model = get_default_model(tier)
     messages = [{"role": "user", "content": prompt}]
 
-    # Free: Ollama, Pro+: OpenRouter
-    if tier == UserTier.GUEST:
-        result = await call_ollama(model, messages)
+    # The configured default is an Ollama ID for every tier.
+    if model.startswith("ollama/"):
+        result = await call_ollama(model, messages, allow_model_fallback=tier in (UserTier.PRO, UserTier.ENTERPRISE))
         backend = "ollama"
     else:
-        result = await call_openrouter(normalize_openrouter_model(model), messages)
-        backend = "openrouter"
+        if tier == UserTier.GUEST and not is_guest_free_model(model):
+            raise HTTPException(403, "Model not entitled")
+        if tier == UserTier.REGISTERED and not is_registered_free_model(model):
+            raise HTTPException(403, "Model not entitled")
+        result = await call_registered_model(model, messages)
+        backend = model.split("/", 1)[0]
 
     response_text = result.get("choices", [{}])[0].get("message", {}).get("content", "")
 

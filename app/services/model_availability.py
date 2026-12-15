@@ -109,7 +109,7 @@ class ModelAvailabilityService:
 
     def __init__(self):
         self._status: Dict[str, ModelStatus] = {}
-        self._excluded_models: Set[str] = set(KNOWN_QUOTA_EXHAUSTED)
+        self._excluded_models: Set[str] = set()
         self._check_interval = timedelta(minutes=15)
         self._rate_limit_cooldown = timedelta(minutes=5)
         self._quota_cooldown = timedelta(hours=24)
@@ -122,13 +122,7 @@ class ModelAvailabilityService:
             "cerebras": os.getenv("CEREBRAS_API_KEY", ""),
         }
         
-        for model in KNOWN_QUOTA_EXHAUSTED:
-            self._status[model] = ModelStatus(
-                model_id=model,
-                status=AvailabilityStatus.QUOTA_EXHAUSTED,
-                last_error="Known quota exhausted",
-                retry_after=datetime.now() + timedelta(days=7)
-            )
+        # Do not recreate historical quota failures on every service restart.
         
         logger.info(f"ModelAvailability: {len(self._excluded_models)} models excluded")
     
@@ -147,23 +141,53 @@ class ModelAvailabilityService:
                 status = None
             else:
                 return False
-        # Actual failures take precedence over historical known-working IDs.
-        if status:
-            return status.is_available()
-        if model_id in KNOWN_WORKING:
-            return True
-        return True  # Unknown = assume available
+        # Runtime failures and fresh persisted evidence survive catalog
+        # refreshes and process restarts. Unknown remains eligible for an
+        # explicitly requested execution, not a verified catalog entry.
+        if status and not status.is_available():
+            return False
+        from .model_capabilities import get_store, AVAIL_OK, AVAIL_UNKNOWN
+        record = get_store().get(model_id)
+        return record is None or record.effective_availability() in (AVAIL_OK, AVAIL_UNKNOWN)
+
+    def retry_after_seconds(self, model_id: str) -> int:
+        import math
+        import time
+        from .model_capabilities import get_store, HEALTH_TTL_SECONDS
+        status = self._status.get(model_id)
+        remaining = (status.retry_after - datetime.now()).total_seconds() if status and status.retry_after else 0
+        record = get_store().get(model_id)
+        if record:
+            if record.runtime_at >= record.probed_at:
+                remaining = max(remaining, record.runtime_retry_until - time.time())
+            elif record.effective_availability() != "unknown":
+                remaining = max(remaining, record.probed_at + HEALTH_TTL_SECONDS.get(record.availability, 0) - time.time())
+        return max(1, math.ceil(remaining))
+
+    @staticmethod
+    def _record_runtime(model_id: str, state: str, seconds: float = 0, *, verify_chat: bool = True) -> None:
+        try:
+            from .model_capabilities import get_store
+            get_store().record_runtime(model_id, state, retry_seconds=seconds, verify_chat=verify_chat)
+        except Exception:
+            logger.exception("Could not persist model health for %s", model_id)
     
     def mark_error(self, model_id: str, error_code: int, error_msg: str = ""):
+        from .model_capabilities import classify_http_status, AVAIL_QUOTA
+        state, detail = classify_http_status(error_code, error_msg)
+        # Invalid prompts, unsupported request parameters, etc. must not
+        # disable a globally shared model.
+        if error_code not in (401, 402, 403, 404, 429) and not (500 <= error_code < 600) and state != AVAIL_QUOTA:
+            return
         if model_id not in self._status:
             self._status[model_id] = ModelStatus(model_id=model_id)
         status = self._status[model_id]
         status.last_check = datetime.now()
-        status.last_error = f"{error_code}: {error_msg[:100]}"
+        status.last_error = detail
         status.error_count += 1
         
         if error_code == 429:
-            if "quota" in error_msg.lower() or "exhausted" in error_msg.lower():
+            if state == AVAIL_QUOTA:
                 status.status = AvailabilityStatus.QUOTA_EXHAUSTED
                 status.retry_after = datetime.now() + self._quota_cooldown
                 self._excluded_models.add(model_id)
@@ -171,7 +195,7 @@ class ModelAvailabilityService:
             else:
                 status.status = AvailabilityStatus.RATE_LIMITED
                 status.retry_after = datetime.now() + self._rate_limit_cooldown
-        elif error_code == 402:
+        elif state == AVAIL_QUOTA:
             # Payment Required - Keine Credits
             status.status = AvailabilityStatus.QUOTA_EXHAUSTED
             status.retry_after = datetime.now() + self._quota_cooldown
@@ -179,13 +203,19 @@ class ModelAvailabilityService:
             logger.warning(f"Model {model_id} PAYMENT REQUIRED (402) - excluded")
         elif error_code == 404:
             status.status = AvailabilityStatus.API_ERROR
-            status.retry_after = datetime.now() + timedelta(days=30)
+            status.retry_after = datetime.now() + timedelta(hours=1)
             self._excluded_models.add(model_id)
             logger.warning(f"Model {model_id} NOT FOUND")
         elif error_code in (401, 403):
             status.status = AvailabilityStatus.API_ERROR
             status.retry_after = datetime.now() + timedelta(hours=1)
-    
+        else:
+            status.status = AvailabilityStatus.API_ERROR
+            status.retry_after = datetime.now() + self._rate_limit_cooldown
+        if status.status == AvailabilityStatus.QUOTA_EXHAUSTED:
+            state = AVAIL_QUOTA
+        self._record_runtime(model_id, state, (status.retry_after - datetime.now()).total_seconds())
+
     def mark_quota_exhausted(
         self,
         model_id: str,
@@ -205,13 +235,16 @@ class ModelAvailabilityService:
         cooldown = timedelta(seconds=seconds) if seconds else self._quota_cooldown
         status.retry_after = datetime.now() + cooldown
         self._excluded_models.add(model_id)
+        self._record_runtime(model_id, "quota_exceeded", cooldown.total_seconds())
         logger.warning(
             "Model %s QUOTA EXHAUSTED; retry in %ss",
             model_id,
             int(cooldown.total_seconds()),
         )
 
-    def mark_success(self, model_id: str):
+    def mark_success(self, model_id: str, *, verified: bool = True):
+        if not verified and not model_id.startswith("account:"):
+            return
         if model_id not in self._status:
             self._status[model_id] = ModelStatus(model_id=model_id)
         status = self._status[model_id]
@@ -221,15 +254,18 @@ class ModelAvailabilityService:
         status.error_count = 0
         status.retry_after = None
         self._excluded_models.discard(model_id)
-    
+        self._record_runtime(model_id, "ok", verify_chat=verified and not model_id.startswith("account:"))
+
     def filter_available(self, model_ids: List[str]) -> List[str]:
         return [m for m in model_ids if self.is_available(m)]
     
     def get_excluded_models(self) -> Set[str]:
-        return self._excluded_models.copy()
+        return {mid for mid in list(self._excluded_models) if not self.is_available(mid)}
     
     def get_all_status(self) -> Dict[str, dict]:
-        return {k: v.to_dict() for k, v in self._status.items()}
+        return {k: v.to_dict() for k, v in self._status.items()
+                if not (v.status == AvailabilityStatus.AVAILABLE and
+                        datetime.now() - v.last_check >= timedelta(hours=24))}
     
     async def check_provider_health(self, provider: str) -> dict:
         results = {
@@ -280,7 +316,9 @@ class ModelAvailabilityService:
         if model_id in self._status:
             del self._status[model_id]
         self._excluded_models.discard(model_id)
-    
+        from .model_capabilities import get_store
+        get_store().clear_runtime(model_id)
+
     def add_exclusion(self, model_id: str, reason: str = "manual"):
         self._excluded_models.add(model_id)
         self._status[model_id] = ModelStatus(
