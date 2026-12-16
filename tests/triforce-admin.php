@@ -16,7 +16,7 @@ class WP_REST_Request {
     function __construct(public $data) {}
     function get_json_params() { return $this->data; }
 }
-class WP_REST_Response { function __construct(public $data, $status, $headers) {} }
+class WP_REST_Response { function __construct(public $data, $status, $headers=[]) {} }
 class WP_Error {}
 require __DIR__.'/../docker/wordpress/html/wp-content/mu-plugins/triforce-owner.php';
 function check_result($value) { if (!$value) throw new Exception("WP contract failed"); }
@@ -36,3 +36,20 @@ check_result($routes['/exchange']($request) instanceof WP_Error);
 $admin->roles = ['administrator'];
 check_result($routes['/check']($check) instanceof WP_Error);
 echo "WordPress role, exchange, replay and removal checks passed\n";
+
+function wp_get_current_user() { global $admin; return $admin; }
+$raw = '{"keys":{"gemini_api_key":"example"}}';
+$vault = $routes['/vault-check'];
+$proof = triforce_vault_proof('PUT', $raw);
+$binding = hash('sha256', "PUT\n" . $raw);
+$req = new WP_REST_Request(['proof'=>$proof, 'binding'=>$binding]);
+check_result($routes['/exchange']($req) instanceof WP_Error);
+check_result($vault($req)->data['uid'] === 7);
+check_result($vault($req) instanceof WP_Error);
+$req->data['proof'] = triforce_vault_proof('GET', '');
+check_result($vault($req) instanceof WP_Error);
+$req->data['proof'] = triforce_vault_proof('PUT', $raw);
+$admin->roles = ['editor'];
+check_result($vault($req) instanceof WP_Error);
+check_result(triforce_vault_proof('PUT', $raw) === '');
+echo "WordPress vault binding, replay, scope and removal checks passed\n";

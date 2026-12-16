@@ -97,6 +97,7 @@ INTERNAL_SECRET_PATHS = {
 # `/v1/mcp` uses `require_mcp_auth`, which intentionally accepts either a
 # normal MCP credential or a valid AICoder account JWT.
 ROUTE_JWT_AUTH_PATHS = {
+    "/v1/tristar/settings/wordpress-keys",  # Single-use WordPress admin proof.
     "/v1/mcp/triforce",  # Dev validates a separate, resource-bound token.
     "/v1/project-memory/sync",
     "/v1/mcp",

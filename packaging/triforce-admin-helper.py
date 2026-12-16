@@ -177,7 +177,7 @@ def config_init() -> None:
         stripped = line.lstrip()
         if stripped and not stripped.startswith("#") and "=" in stripped:
             key = stripped.split("=", 1)[0].strip()
-            if key in {"MCP_OAUTH_USER", "MCP_OAUTH_PASS"}:
+            if key in {"MCP_OAUTH_USER", "MCP_OAUTH_PASS", "MCP_BASIC_BASE64_KEY"}:
                 continue
             if key in SECRET_ENV_KEYS:
                 sanitized.append(f"{key}=")

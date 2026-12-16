@@ -278,3 +278,58 @@ def test_retired_urls_never_challenge_for_basic(client):
         response = client.post(path, json=RPC)
         assert response.status_code == 410
         assert "www-authenticate" not in response.headers
+
+
+def test_wordpress_provider_key_dashboard(monkeypatch):
+    import hashlib
+    from unittest.mock import AsyncMock
+    from app.routes import tristar_settings as settings
+
+    app = FastAPI()
+    app.add_middleware(AuthMiddleware)
+    app.include_router(settings.router, prefix="/v1")
+    dashboard = TestClient(
+        app, base_url=auth.ISSUER, headers={"X-Forwarded-Port": "9100"}
+    )
+    path = "/v1/tristar/settings/wordpress-keys"
+    proof = "a" * 64
+    headers = {"X-TriForce-Vault-Proof": proof, "Content-Type": "application/json"}
+    check = AsyncMock(return_value={"uid": 7})
+    monkeypatch.setattr(auth, "wordpress", check)
+    read = AsyncMock(return_value={"gemini_api_key": "example", "redis_url": "private"})
+    write = AsyncMock()
+    monkeypatch.setattr(settings.settings_controller, "get_api_keys", read)
+    monkeypatch.setattr(settings.settings_controller, "set_api_keys", write)
+    assert dashboard.get(path).status_code == 403
+    check.assert_not_awaited()
+    assert dashboard.get(path, headers=headers).json() == {
+        "api_keys": {"gemini_api_key": "****"}
+    }
+    check.assert_awaited_with(
+        "vault-check", {"proof": proof, "binding": hashlib.sha256(b"GET\n").hexdigest()}
+    )
+    for key, value in (("redis_url", "blocked"), ("gemini_api_key", "abc\ninvalid")):
+        assert (
+            dashboard.put(
+                path, headers=headers, json={"keys": {key: value}}
+            ).status_code
+            == 400
+        )
+    write.assert_not_awaited()
+    raw = b'{"keys":{"gemini_api_key":"example"}}'
+    result = dashboard.put(path, headers=headers, content=raw)
+    assert result.status_code == 200 and result.headers["cache-control"] == "no-store"
+    assert "private" not in result.text and "example" not in result.text
+    check.assert_awaited_with(
+        "vault-check",
+        {"proof": proof, "binding": hashlib.sha256(b"PUT\n" + raw).hexdigest()},
+    )
+    write.assert_awaited_once_with(
+        {"gemini_api_key": "example"}, modified_by="wordpress:7"
+    )
+    check.side_effect = HTTPException(403, "revoked")
+    assert dashboard.get(path, headers=headers).status_code == 403
+    assert (
+        dashboard.get("/v1/tristar/settings/api-keys", headers=headers).status_code
+        == 401
+    )

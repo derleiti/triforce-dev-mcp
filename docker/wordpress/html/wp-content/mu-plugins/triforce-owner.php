@@ -39,7 +39,37 @@ function triforce_owner_login() {
 add_action('admin_post_triforce_owner', 'triforce_owner_login');
 add_action('admin_post_nopriv_triforce_owner', 'triforce_owner_login');
 
+// A single request for the WordPress key dashboard. Never accepted by Dev OAuth.
+function triforce_vault_proof(string $method, string $body): string {
+    $user = wp_get_current_user();
+    if (!triforce_is_admin($user) || !in_array($method, ['GET', 'PUT'], true)) {
+        return '';
+    }
+    $proof = bin2hex(random_bytes(32));
+    $key = 'tf_vault_' . hash('sha256', $proof);
+    $binding = hash('sha256', $method . "\n" . $body);
+    return set_transient($key, [$user->ID, $binding], 30) ? $proof : '';
+}
+
 add_action('rest_api_init', function () {
+    register_rest_route('triforce/v1', '/vault-check', [
+        'methods' => 'POST',
+        'permission_callback' => '__return_true',
+        'callback' => function (WP_REST_Request $request) {
+            $params = $request->get_json_params();
+            $proof = $params['proof'] ?? '';
+            $binding = $params['binding'] ?? '';
+            if (is_string($proof) && preg_match('/^[a-f0-9]{64}$/D', $proof) && is_string($binding)) {
+                $key = 'tf_vault_' . hash('sha256', $proof);
+                $data = get_transient($key);
+                if (is_array($data) && delete_transient($key) && hash_equals($data[1], $binding)
+                    && triforce_is_admin(get_userdata($data[0]))) {
+                    return new WP_REST_Response(['uid' => $data[0]], 200, ['Cache-Control' => 'no-store']);
+                }
+            }
+            return new WP_Error('invalid_proof', 'Access denied', ['status' => 403]);
+        },
+    ]);
     register_rest_route('triforce/v1', '/check', [
         'methods' => 'POST',
         'permission_callback' => '__return_true',
