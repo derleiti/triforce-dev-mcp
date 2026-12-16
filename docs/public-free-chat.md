@@ -16,7 +16,10 @@ New candidates enter at startup or on even UTC hours. Each must return HTTP 200
 with a validated capabilities and tasks object, then HTTP 200 with a visible OK.
 A current profile survives restarts. Active models get only the short OK request
 once per hour, normally capped at eight tokens. Reasoning endpoints can use up
-to 128 to accommodate internal thinking. Failed entries retry both stages two
+to 128 to accommodate internal thinking. If a heartbeat hits this limit or
+returns reasoning alone, the next scheduled check allows up to 512 tokens for
+that reasoning model. No extra request is made. The prompt stays "Reply only OK".
+Failed entries retry both stages two
 clock hours after the failed check. Missing or older schemas re-enter profiling.
 No provider fallback may supply evidence for a failed route.
 

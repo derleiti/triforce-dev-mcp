@@ -488,3 +488,27 @@ async def test_two_days_paced_under_realistic_load(setup, monkeypatch):
     assert min(hourly) >= 1 and sum(hourly[:24]) == 48
     assert hourly[24:] == [2] * 24 and not replies
     assert all(clock.now - store.get(m.id).heartbeat_at <= 6 * fc.HOUR for m in entries)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish,next_limit", [("length", 512), ("stop", 128)])
+async def test_reasoning_limit_recovery_is_scheduled_and_persistent(setup, monkeypatch, finish, next_limit):
+    store, entry, _, _ = setup
+    entry.capabilities.append("reasoning")
+    limits = []
+    replies = [(CONFIG_OK[1], "stop"), ("", finish), (CONFIG_OK[1], "stop"), ("OK", "stop")]
+
+    async def post(self, url, json, **kwargs):
+        limits.append(json["max_tokens"])
+        answer, end = replies.pop(0)
+        return httpx.Response(200, json={"choices": [{"message": {"content": answer}, "finish_reason": end}]})
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    await fc.refresh_public([entry], store, "available", 8)
+    await fc.refresh_public([entry], store, "available", 8)
+    assert limits == [1024, 128] and not fc.active(entry, store)
+    store.get(entry.id).heartbeat_at -= 7201
+    await fc.refresh_public([entry], store, "available", 1)
+    store = mc.CapabilityStore(store.path)
+    await fc.refresh_public([entry], store, "available", 1)
+    assert limits == [1024, 128, 1024, next_limit] and fc.active(entry, store)

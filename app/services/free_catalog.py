@@ -253,9 +253,13 @@ async def refresh_public(models, store, mode, limit, *, candidates=True):
                         return
                     remaining -= 1
                     tokens = mc.probe_max_tokens(model, entry.capabilities, mode)
+                    # Remember an observed truncation through re-profiling and restarts.
+                    # Never increase the number of attempts or accept a partial reply.
+                    extended = rec.public_check.get("extended_heartbeat") is True
                     if prompt == HEARTBEAT:
                         # Some reasoning APIs count hidden tokens against this limit.
-                        tokens = 128 if tokens >= 1024 and not mc.ollama_chat_options(model) else 8
+                        reasoning = tokens >= 1024 and not mc.ollama_chat_options(model)
+                        tokens = (512 if extended else 128) if reasoning else 8
                     body = {"model": model, "messages": [{"role": "user", "content": prompt}],
                             "max_tokens": tokens}
                     if provider == "nvidia" and model in {
@@ -281,6 +285,9 @@ async def refresh_public(models, store, mode, limit, *, candidates=True):
                     ok = state == mc.AVAIL_OK and (
                         profile is not None if prompt == CONFIG else answer.upper() == "OK")
                     rec.public_check = check_result(prompt, data, state, detail, ok)
+                    if extended or (prompt == HEARTBEAT and tokens == 128
+                                    and rec.public_check["reason"] in ("output_limit", "reasoning_only")):
+                        rec.public_check["extended_heartbeat"] = True
                     ok = rec.public_check["reason"] == "ok" and ok
                     if ok and prompt == CONFIG:
                         rec.public_profile = profile
