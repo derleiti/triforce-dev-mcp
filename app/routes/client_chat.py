@@ -383,7 +383,7 @@ COPA_OCR_MODEL_ID = "mistral/mistral-ocr-latest"
 
 
 def user_has_copa_entitlement(user_id: Optional[str]) -> bool:
-    if not user_id or user_id in ("anonymous", "app:ai-adventure"):
+    if not user_id or user_id == "anonymous" or str(user_id).startswith("app:"):
         return False
     try:
         from .client_auth import USER_REGISTRY, get_user_entitlements
@@ -393,63 +393,117 @@ def user_has_copa_entitlement(user_id: Optional[str]) -> bool:
         return False
 
 
-# ── AI Adventure app key ────────────────────────────────────────────────────
-# No AILinux login in the game. The app presents a revocable app key; the
-# server stores only its SHA-256 (AI_ADVENTURE_APP_KEY_SHA256) or, in the
-# server .env only, the key itself (AI_ADVENTURE_APP_KEY). Scope is the
-# curated chat list plus a global daily token budget and rate limit.
+# ── Scoped app keys ─────────────────────────────────────────────────────────
+# Callers without an AILinux login present a revocable app key; the server
+# stores only its SHA-256 (<PREFIX>_APP_KEY_SHA256) or, in the server .env
+# only, the key itself (<PREFIX>_APP_KEY). Scope per app is the curated
+# chat list plus its own daily token budget and rate limit. Keys never
+# ship in a browser: the website key lives server-side in WordPress and
+# is only sent server-to-server by the WP proxy.
+APP_KEY_APPS = {
+    "ai-adventure": {
+        "env_prefix": "AI_ADVENTURE",
+        "name": "AI Adventure",
+        "daily_default": 2000000,
+        "per_minute_default": 120,
+    },
+    "ailinux-website": {
+        "env_prefix": "AILINUX_WEBSITE",
+        "name": "AILinux Website",
+        "daily_default": 500000,
+        "per_minute_default": 30,
+    },
+}
 
-def is_ai_adventure_app_key(value: Optional[str]) -> bool:
+
+def _app_key_matches(value: Optional[str], env_prefix: str) -> bool:
     if not isinstance(value, str) or not value:
         return False
     digest = hashlib.sha256(value.encode()).hexdigest()
-    expected = (os.getenv("AI_ADVENTURE_APP_KEY_SHA256") or "").strip().lower()
+    expected = (os.getenv(f"{env_prefix}_APP_KEY_SHA256") or "").strip().lower()
     if expected:
         return hmac.compare_digest(digest, expected)
-    plain = os.getenv("AI_ADVENTURE_APP_KEY") or ""
+    plain = os.getenv(f"{env_prefix}_APP_KEY") or ""
     return bool(plain) and hmac.compare_digest(
         digest, hashlib.sha256(plain.encode()).hexdigest())
 
 
-_app_usage: dict = {"day": "", "tokens": 0, "minute": 0, "requests": 0}
+def resolve_app_key(value: Optional[str]) -> Optional[str]:
+    """Return the app id for a valid scoped app key, else None."""
+    for app_id, cfg in APP_KEY_APPS.items():
+        if _app_key_matches(value, cfg["env_prefix"]):
+            return app_id
+    return None
 
 
-def check_app_budget() -> None:
+def is_ai_adventure_app_key(value: Optional[str]) -> bool:
+    return _app_key_matches(value, "AI_ADVENTURE")
+
+
+def app_id_from_user(user_id: Optional[str]) -> Optional[str]:
+    if isinstance(user_id, str) and user_id.startswith("app:"):
+        app_id = user_id[4:]
+        if app_id in APP_KEY_APPS:
+            return app_id
+    return None
+
+
+_app_usage: dict = {}
+
+
+def _usage_for(app_id: str) -> dict:
+    return _app_usage.setdefault(
+        app_id, {"day": "", "tokens": 0, "minute": 0, "requests": 0})
+
+
+def check_app_budget(app_id: str = "ai-adventure") -> None:
+    cfg = APP_KEY_APPS.get(app_id) or APP_KEY_APPS["ai-adventure"]
+    usage = _usage_for(app_id)
     now = time.time()
     day = time.strftime("%Y-%m-%d", time.gmtime(now))
-    if _app_usage["day"] != day:
-        _app_usage.update(day=day, tokens=0)
+    if usage["day"] != day:
+        usage.update(day=day, tokens=0)
     try:
-        daily = max(0, int(os.getenv("AI_ADVENTURE_DAILY_TOKEN_LIMIT", "2000000")))
+        daily = max(0, int(os.getenv(
+            f"{cfg['env_prefix']}_DAILY_TOKEN_LIMIT",
+            str(cfg["daily_default"]))))
     except ValueError:
-        daily = 2000000
-    if daily and _app_usage["tokens"] >= daily:
+        daily = cfg["daily_default"]
+    if daily and usage["tokens"] >= daily:
         raise HTTPException(429, {"error": "app_daily_budget_exhausted",
                                   "retryable": True})
     minute = int(now // 60)
-    if _app_usage["minute"] != minute:
-        _app_usage.update(minute=minute, requests=0)
+    if usage["minute"] != minute:
+        usage.update(minute=minute, requests=0)
     try:
-        per_minute = max(1, int(os.getenv("AI_ADVENTURE_REQUESTS_PER_MINUTE", "120")))
+        per_minute = max(1, int(os.getenv(
+            f"{cfg['env_prefix']}_REQUESTS_PER_MINUTE",
+            str(cfg["per_minute_default"]))))
     except ValueError:
-        per_minute = 120
-    if _app_usage["requests"] >= per_minute:
+        per_minute = cfg["per_minute_default"]
+    if usage["requests"] >= per_minute:
         raise HTTPException(429, {"error": "app_rate_limited", "retryable": True},
                             headers={"Retry-After": "30"})
-    _app_usage["requests"] += 1
+    usage["requests"] += 1
 
 
-def track_app_tokens(tokens: Optional[int]) -> None:
+def track_app_tokens(tokens: Optional[int],
+                     app_id: str = "ai-adventure") -> None:
     if tokens:
-        _app_usage["tokens"] = int(_app_usage.get("tokens", 0)) + int(tokens)
+        usage = _usage_for(app_id)
+        day = time.strftime("%Y-%m-%d", time.gmtime(time.time()))
+        if usage["day"] != day:
+            usage.update(day=day, tokens=0)
+        usage["tokens"] = int(usage.get("tokens", 0)) + int(tokens)
 
 
 def resolve_caller(authorization, x_user_id, x_app_key):
     """Return (user_id, tier, is_app). Invalid app key fails closed."""
     if isinstance(x_app_key, str) and x_app_key:
-        if not is_ai_adventure_app_key(x_app_key):
+        app_id = resolve_app_key(x_app_key)
+        if not app_id:
             raise HTTPException(401, {"error": "invalid_app_key"})
-        return "app:ai-adventure", UserTier.REGISTERED, True
+        return f"app:{app_id}", UserTier.REGISTERED, True
     user_id, tier = get_user_and_tier_from_headers(authorization, x_user_id)
     return user_id, tier, False
 
@@ -1057,7 +1111,7 @@ async def client_chat(
     user_id, tier, is_app = resolve_caller(authorization, x_user_id, x_app_key)
     require_authenticated_caller(user_id, tier, is_app)
     if is_app:
-        check_app_budget()
+        check_app_budget(app_id_from_user(user_id) or 'ai-adventure')
         if request.tools:
             raise HTTPException(403, {"error": "tools_not_allowed_for_app"})
     logger.debug(f"Chat request: user={user_id}, auth={'yes' if authorization else 'no'}")
@@ -1204,7 +1258,7 @@ async def client_chat(
 
     # Tokens tracken - NUR bei erfolgreicher Operation und NICHT für unlimited Ollama
     if is_app:
-        track_app_tokens(tokens)
+        track_app_tokens(tokens, app_id_from_user(user_id) or 'ai-adventure')
     if tokens and not is_app and user_id != "anonymous" and (response_text or tool_calls):
         # Pro mit Ollama = nicht tracken (unlimited)
         if not (tier == UserTier.PRO and is_ollama):
@@ -1312,7 +1366,7 @@ async def client_chat_stream(
     user_id, tier, is_app = resolve_caller(authorization, x_user_id, x_app_key)
     require_authenticated_caller(user_id, tier, is_app)
     if is_app:
-        check_app_budget()
+        check_app_budget(app_id_from_user(user_id) or 'ai-adventure')
     if request.messages:
         messages = [m.model_dump(exclude_none=True) for m in request.messages]
     elif request.message:
@@ -1386,7 +1440,7 @@ async def client_chat_stream(
             approx_tokens = max(1, len(combined.split()) + sum(len(str(m.get("content", "")).split()) for m in messages))
             unlimited = tier == UserTier.ENTERPRISE or (tier == UserTier.PRO and is_ollama)
             if is_app:
-                track_app_tokens(approx_tokens)
+                track_app_tokens(approx_tokens, app_id_from_user(user_id) or 'ai-adventure')
             elif user_id != "anonymous" and not unlimited:
                 tier_service.track_tokens(user_id, approx_tokens, model)
             availability_service.mark_success(model)
@@ -1459,7 +1513,7 @@ async def get_client_models(
     config = tier_service.get_tier_info(tier)
     return ModelsResponse(
         tier="app" if is_app else tier.value,
-        tier_name="AI Adventure" if is_app else config["name"],
+        tier_name=(APP_KEY_APPS[app_id_from_user(user_id)]["name"] if is_app and app_id_from_user(user_id) else config["name"]),
         model_count=len(models),
         models=models,
         model_details=model_details,
@@ -1468,7 +1522,7 @@ async def get_client_models(
         backend="curated",
         upgrade_available=False,
         curated=True,
-        app_id="ai-adventure" if is_app else None,
+        app_id=app_id_from_user(user_id) if is_app else None,
     )
 
 

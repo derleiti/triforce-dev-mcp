@@ -1202,7 +1202,12 @@
         });
         if (!chatModels.length) return;
         _populateModelSel(chatModels);
-      } catch(e) { /* keep default */ }
+      } catch(e) {
+        // Honest failure state instead of eternal "Loading models…".
+        if (modelSel && !_modelsCache) {
+          modelSel.innerHTML = '<option value="">— models unavailable —</option>';
+        }
+      }
     }
 
     function _populateModelSel(chatModels) {
