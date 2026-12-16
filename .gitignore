@@ -156,6 +156,7 @@ tests/
 !tests/
 tests/*
 !tests/test_lemonsqueezy_shop_contract.py
+!tests/test_provider_probe_errors.py
 !tests/test_aicoder_mcp_contract.py
 !tests/test_mcp_http_compatibility.py
 !tests/test_mcp_method_dispatch_authz.py
