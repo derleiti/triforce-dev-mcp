@@ -51,7 +51,11 @@ def test_self_report_not_verified(tmp_path,monkeypatch):
     assert m.reported_capabilities==["video_gen"]
     assert "video_gen" not in m.capabilities
     assert "function_calling" in m.capabilities
-    assert r.model_catalog([m])["verified_free_models"]==[m.id]
+    assert r.model_catalog([m])["verified_free_models"] == []
+    record = s.get(m.id)
+    record.configured_at = record.heartbeat_at = now
+    record.heartbeat_ok = True
+    assert r.model_catalog([m])["verified_free_models"] == [m.id]
 
 @pytest.mark.asyncio
 async def test_empty_http_success_not_verified(monkeypatch):

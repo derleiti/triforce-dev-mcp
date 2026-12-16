@@ -192,6 +192,10 @@ class CapabilityRecord:
     verified_at: Dict[str, float] = field(default_factory=dict)
     reported_capabilities: List[str] = field(default_factory=list)
     reported_at: float = 0.0
+    # Public admission is independent of private runtime and metadata TTLs.
+    configured_at: float = 0.0
+    heartbeat_at: float = 0.0
+    heartbeat_ok: bool = False
 
     def verified_capabilities(self, now: float | None = None) -> List[str]:
         now = time.time() if now is None else now
@@ -494,7 +498,7 @@ def classify_http_status(status: int, body: str = "") -> tuple[str, str]:
     healthy one.
     """
     text = (body or "").lower()
-    if status in (200, 201):
+    if status == 200:
         return AVAIL_OK, ""
     if status in (401, 403):
         return AVAIL_UNAUTHORISED, f"HTTP {status}"
@@ -572,8 +576,8 @@ def probe_config(provider: str, model_id: str) -> dict | None:
     env = cfg["env"]
     cfg["key"] = os.getenv(env, "") if env else ""
     if provider == "gemini":
-        from .google_genai import resolve_api_key
-        cfg["key"] = resolve_api_key() or ""
+        from .google_genai import model_key
+        cfg["key"] = model_key(model_id) or ""
     elif provider == "huggingface":
         cfg["key"] = cfg["key"] or os.getenv("HF_TOKEN", "")
     elif provider == "cloudflare":
@@ -594,6 +598,11 @@ def probe_config(provider: str, model_id: str) -> dict | None:
 
 def _strip_provider(model_id: str, provider: str) -> str:
     return model_id.removeprefix(provider + "/")
+
+
+def ollama_chat_options(model: str) -> dict:
+    # MiniCPM can exhaust the output budget with no visible answer.
+    return {"think": False} if model.startswith("openbmb/minicpm-v4.7:") else {}
 
 
 def _auth_headers(provider: str, key: str) -> Dict[str, str]:
@@ -731,6 +740,7 @@ class ModelProber:
         elif style == "ollama":
             path = "/api/chat"
             body = {"model": model, "messages": body["messages"], "stream": False,
+                    **ollama_chat_options(model),
                     "options": {"num_predict": body["max_tokens"]}}
         elif provider == "openai" and path == "/chat/completions":
             path = "/responses"
@@ -751,7 +761,7 @@ class ModelProber:
                     if not isinstance(code, int):
                         code = 502
                     state, detail = classify_http_status(code, str(err))
-                    if code in (401, 402) or state == AVAIL_QUOTA:
+                    if code in (401, 402):
                         self._blocked[provider] = state
                         if self._store is not None:
                             self._store.defer_provider(provider, HEALTH_TTL_SECONDS.get(state, 300))
@@ -772,7 +782,7 @@ class ModelProber:
             # is per-model gating (Cloudflare) and a 429 rate limit is
             # per-model on free pools (OpenRouter); deferring the provider
             # for those blocked every healthy model behind one bad one.
-            if r.status_code in (401, 402) or state == AVAIL_QUOTA:
+            if r.status_code in (401, 402):
                 self._blocked[provider] = state
                 if self._store is not None:
                     delay = HEALTH_TTL_SECONDS.get(state, 300)

@@ -26,6 +26,7 @@ from ..services.user_tiers import (
 from ..services.model_registry import OPENROUTER_FREE_ROUTER, registry
 from ..services.provider_chat import chat_completion, normalize_tools, stream_completion
 from ..services.model_availability import availability_service
+from ..services.free_catalog import is_confirmed_free_gemini
 from ..services.nvidia_public_access import is_public_free_nvidia_model
 from ..mcp.agent_instructions import merge_system_policy
 
@@ -169,8 +170,7 @@ PROVIDER_KEY_ENVS = {
     "openai": ("OPENAI_API_KEY", "OPENROUTER_API_KEY"),
     "anthropic": ("ANTHROPIC_API_KEY",),
     "gemini": (
-        "GEMINI_API_KEY", "GOOGLE_AI_STUDIO_KEY", "GOOGLE_API_KEY",
-        "OPENROUTER_API_KEY",
+        "GEMINI_API_KEY", "GOOGLE_AI_STUDIO_KEY", "GOOGLE_GEMINI_KEY",
     ),
     "mistral": ("MISTRAL_API_KEY",),
     "groq": ("GROQ_API_KEY",),
@@ -286,27 +286,6 @@ def guest_free_model_ids(models) -> List[str]:
     ]
 
 
-# Officially documented text-generation Free Tier models (2026-11-29).
-# https://ai.google.dev/gemini-api/docs/pricing
-# A free price column is not proof that our key's project uses the Free Tier.
-# Operators must explicitly attest that every configured Gemini credential
-# used by the adapter has no billable overage before granting these IDs.
-GEMINI_DOCUMENTED_FREE_TEXT_IDS = frozenset({
-    "gemini/gemini-3.8-flash",
-    "gemini/gemini-3.6-flash",
-    "gemini/gemini-3.5-flash-lite",
-    "gemini/gemini-3.1-flash-lite",
-    "gemini/gemini-2.5-flash-lite",
-})
-
-def is_confirmed_free_gemini(model: str) -> bool:
-    if os.getenv("TRIFORCE_GEMINI_FREE_CONFIRMED", "").lower() not in {"1", "true", "yes"}:
-        return False
-    ids = {value.strip() for value in os.getenv("TRIFORCE_GEMINI_FREE_MODEL_IDS", "").split(",") if value.strip()}
-    return (model in GEMINI_DOCUMENTED_FREE_TEXT_IDS and model in ids
-            and any(os.getenv(k) for k in ("GEMINI_API_KEY", "GOOGLE_AI_STUDIO_KEY", "GOOGLE_API_KEY")))
-
-
 def is_registered_free_model(model: str) -> bool:
     """Registered users may use verified self-hosted models and free providers."""
     if verified_guest_extension(model):
@@ -335,11 +314,8 @@ def registered_free_model_ids(models) -> List[str]:
 
 
 # ── Curated HTTP-200 model list ─────────────────────────────────────────────
-# There is no guest catalog anymore. Authenticated callers (AILinux login
-# or AI Adventure app key) see the same curated list: models whose
-# last capability probe or real inference returned HTTP 200 with valid
-# output, from every configured provider with quota. Failures drop out;
-# the hourly registry cycle re-probes and re-admits recovered models.
+# Private accounts retain their own verified models and OCR entitlements.
+# Public app keys always go through caller_chat_ids for listing and dispatch.
 
 def is_curated_model(entry, capability: str = "chat") -> bool:
     if entry is None:
@@ -372,6 +348,17 @@ def is_curated_model(entry, capability: str = "chat") -> bool:
 
 def curated_model_ids(models, capability: str = "chat") -> List[str]:
     return [m.id for m in models if is_curated_model(m, capability)]
+
+
+def caller_chat_ids(models, is_app):
+    """App credentials, including the website, can only see and call public chat."""
+    if not is_app:
+        return curated_model_ids(models)
+    from ..services.free_catalog import active
+    from ..services.model_capabilities import get_store
+    store = get_store()
+    return list(dict.fromkeys(m.id for m in models if m.provider in SUPPORTED_CHAT_PROVIDERS
+                              and provider_is_configured(m.provider) and active(m, store)))
 
 
 def is_curated_chat_model(model: str) -> bool:
@@ -681,7 +668,9 @@ async def call_ollama(
 
     model_name = normalize_ollama_model(model)
     _require_model_cooldown(f"ollama/{model_name}")
+    from ..services.model_capabilities import ollama_chat_options
     payload = {
+        **ollama_chat_options(model_name),
         "model": model_name,
         "messages": _ollama_multimodal_messages(messages),
         "stream": False,
@@ -1145,7 +1134,7 @@ async def client_chat(
 
     # Model bestimmen: nur kuratierte HTTP-200-Modelle, für alle Caller.
     all_models = await registry.list_models()
-    curated = curated_model_ids(all_models)
+    curated = caller_chat_ids(all_models, is_app)
     model = request.model or next(
         (m for m in ("mistral/mistral-medium-latest",
                      "mistral/ministral-3b-latest") if m in curated),
@@ -1156,10 +1145,6 @@ async def client_chat(
 
     # === APP: kuratierte Liste, keine Tools ===
     if is_app:
-        if not is_app:  # app has its own global budget (check_app_budget)
-            limit_check = tier_service.check_token_limit(user_id, model)
-            if not limit_check["allowed"]:
-                raise HTTPException(429, f"Token-Limit erreicht ({limit_check['limit']}/Tag)")
         if model.startswith("ollama/") or tier_service.is_ollama_model(model):
             if not model.startswith("ollama/"):
                 model = f"ollama/{model}"
@@ -1292,7 +1277,9 @@ async def _stream_ollama_text(
 
     model_name = normalize_ollama_model(model)
     _require_model_cooldown(f"ollama/{model_name}")
+    from ..services.model_capabilities import ollama_chat_options
     payload = {
+        **ollama_chat_options(model_name),
         "model": model_name,
         "messages": _ollama_multimodal_messages(messages),
         "stream": True,
@@ -1387,7 +1374,7 @@ async def client_chat_stream(
     for item in messages:
         _validate_chat_content(item.get("content"))
 
-    curated = curated_model_ids(await registry.list_models())
+    curated = caller_chat_ids(await registry.list_models(), is_app)
     model = request.model or (curated[0] if curated else get_default_model(tier))
     if model not in curated:
         raise HTTPException(403, {"error": "model_not_curated", "model": model,
@@ -1475,21 +1462,21 @@ async def get_client_models(
 ):
     """Curated HTTP-200 model list under the known path.
 
-    No guest catalog: AILinux-login apps (AICoder, CopaOCR, ...) and the
-    AI Adventure app key receive only models whose capability probe / real
-    inference last returned HTTP 200. Anonymous callers receive 401.
+    Both public app keys use the same validated free subset. Private login
+    callers retain their account catalog. Anonymous callers receive 401.
     CopaOCR entitlement additionally surfaces the Mistral OCR model.
     """
     user_id, tier, is_app = resolve_caller(authorization, x_user_id, x_app_key)
     require_authenticated_caller(user_id, tier, is_app)
     all_models = await registry.list_models()
     by_id = {entry.id: entry for entry in all_models}
-    models = curated_model_ids(all_models)
-    if user_has_copa_entitlement(user_id):
+    models = caller_chat_ids(all_models, is_app)
+    if not is_app and user_has_copa_entitlement(user_id):
         ocr_entry = by_id.get(COPA_OCR_MODEL_ID)
         if is_curated_model(ocr_entry, "ocr") and COPA_OCR_MODEL_ID not in models:
             models.append(COPA_OCR_MODEL_ID)
-    from ..services.model_capabilities import confirmed_free_probe, get_store
+    from ..services.model_capabilities import get_store
+    from ..services.free_catalog import active
     store = get_store()
     model_details = []
     verified_free_models = []
@@ -1503,11 +1490,11 @@ async def get_client_models(
         if record is not None:
             detail["last_verified_at"] = max(record.verified_at.values(), default=0) or None
             detail["last_checked_at"] = record.probed_at or record.runtime_at or None
-        detail["free_badge"] = bool(
-            entry.free_status == "catalog_free"
-            or (entry.provider == "nvidia" and is_public_free_nvidia_model(entry.id))
-            or (entry.provider == "gemini" and is_confirmed_free_gemini(entry.id)))
-        if confirmed_free_probe(entry) and "chat" in detail.get("verified_capabilities", []):
+        detail["free_badge"] = active(entry, store)
+        if detail["free_badge"]:
+            detail["availability"] = "ok"
+            detail["verified_capabilities"] = sorted(set(detail["verified_capabilities"]) | {"chat"})
+            detail["last_verified_at"] = detail["last_checked_at"] = record.heartbeat_at
             verified_free_models.append(model_id)
         model_details.append(detail)
     config = tier_service.get_tier_info(tier)

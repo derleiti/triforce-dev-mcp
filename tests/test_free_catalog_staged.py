@@ -102,7 +102,7 @@ async def test_runtime_success_visible_to_clients(monkeypatch):
     result=await c.get_client_models()
     detail=next(d for d in result.model_details if d["id"]==name)
     assert detail["availability"]=="ok" and detail["curated"] is True
-    assert detail["free_badge"] is True
+    assert detail["free_badge"] is False  # no validated configuration and heartbeat
     assert row.availability=="ok"
 
 @pytest.mark.asyncio

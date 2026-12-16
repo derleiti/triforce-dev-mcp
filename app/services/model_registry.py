@@ -29,7 +29,6 @@ MODERATION_PATTERN = re.compile(r"(moderation|safety|guard)", re.IGNORECASE)
 OCR_PATTERN = re.compile(r"(ocr|document)", re.IGNORECASE)
 
 OPENROUTER_FREE_ROUTER = "openrouter/openrouter/free"
-OPENROUTER_AUTO_ROUTER = "openrouter/openrouter/auto"
 
 
 PROVIDER_SORT_ORDER = {
@@ -147,9 +146,9 @@ def refresh_interval_seconds() -> float:
 
 
 def cycle_probe_limit(interval_seconds: float) -> int:
-    """Probes per cycle, capped so probes/hour never exceed the old 96.
+    """Default request budget per cycle. Operators may override the cycle limit.
 
-    10-minute cycles probe 16 models each (96/hour, same as the old
+    10-minute cycles allow 16 requests each (96/hour, same as the old
     hourly cycle); daily caps (48/provider, 512 total) still apply in
     the store, so free quota use does not grow.
     """
@@ -366,17 +365,28 @@ class ModelRegistry:
         return {name: dict(state) for name, state in self._provider_status.items()}
 
     async def _refresh_loop(self) -> None:
-        # One discovery + capability-probe cycle per interval (hourly in
-        # production): newly unlocked APIs/models enter the curated list on
-        # the next cycle, failures drop out via runtime/probe evidence.
+        # Discovery is cheap. Public inference has an independent two-hour clock.
         while True:
             try:
-                from .model_capabilities import get_store, refresh_capabilities, probe_mode
+                from .model_capabilities import get_store, probe_mode
+                from .free_catalog import refresh_public
                 models = await self.refresh_models_now()
                 probe_limit = cycle_probe_limit(self._refresh_interval)
-                stats = await refresh_capabilities(
-                    models, get_store(), mode=probe_mode(),
-                    probe_limit=probe_limit, refresh_metadata=True)
+                store = get_store()
+                mode = probe_mode()
+                stats = await refresh_public(models, store, mode, probe_limit)
+                # Private checks never confer public entitlement. Keep the existing
+                # operator-selected probe path for separately authorized models.
+                private_ids = {v.strip() for v in os.getenv(
+                    "CAPABILITY_PRIVATE_PROBE_MODEL_IDS", "").split(",") if v.strip()}
+                remaining = probe_limit - stats.get("requests", 0)
+                if private_ids and remaining > 0 and mode in ("full", "available"):
+                    from .free_catalog import approved
+                    from .model_capabilities import refresh_capabilities
+                    private = [m for m in models if m.id in private_ids and not approved(m)]
+                    if private:
+                        stats["private"] = await refresh_capabilities(
+                            private, store, mode=mode, probe_limit=remaining, refresh_metadata=False)
                 async with self._lock:
                     self._project_cache()
                 logger.info("Model registry refresh cycle: %s", stats)
@@ -471,6 +481,16 @@ class ModelRegistry:
                 else:
                     deduped[normalized.id] = normalized
 
+            # A missing discovery page is not an inference failure. Recheck
+            # previously admitted IDs on their normal heartbeat schedule.
+            from .free_catalog import active
+            from .model_capabilities import get_store
+            disabled = {m.strip() for m in os.getenv("NVIDIA_DISABLED_MODELS", "").split(",")}
+            for prior in self._discovery_cache or []:
+                if prior.provider == "nvidia" and (prior.id in disabled or prior.id[7:] in disabled):
+                    continue
+                if prior.id not in deduped and active(prior, get_store()):
+                    deduped[prior.id] = prior
             self._discovery_cache = list(deduped.values())
             self._project_cache()
             self._cache_expiry = now + self._ttl_seconds
@@ -554,7 +574,8 @@ class ModelRegistry:
             "moderation": [],
             "ocr": [],
         }
-        from .model_capabilities import ALL_CAPABILITIES, confirmed_free_probe
+        from .model_capabilities import ALL_CAPABILITIES, get_store
+        from .free_catalog import active as public_active
         from .model_availability import availability_service
         verified_categories = {cap: [] for cap in ALL_CAPABILITIES}
         verified_free_models = []
@@ -564,11 +585,11 @@ class ModelRegistry:
         for model, item in zip(models, serialized):
             by_provider.setdefault(model.provider, []).append(item)
             caps = set(model.capabilities)
+            if public_active(model, get_store()):
+                verified_free_models.append(model.id)
             active = model.availability == "ok" and availability_service.is_available(model.id)
             if active and model.verified_capabilities:
                 verified_models.append(model.id)
-                if confirmed_free_probe(model):
-                    verified_free_models.append(model.id)
                 for cap in model.verified_capabilities:
                     if cap in verified_categories:
                         verified_categories[cap].append(item)
@@ -826,40 +847,26 @@ class ModelRegistry:
     async def _discover_gemini(self) -> List[ModelInfo]:
         """Discover models from Google Gemini API."""
         settings = self._settings
-        if not settings.gemini_api_key:
-            return []
-
+        from .google_genai import discover_google
         models: List[ModelInfo] = []
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                response = await client.get(
-                    "https://generativelanguage.googleapis.com/v1beta/models",
-                    headers={"x-goog-api-key": settings.gemini_api_key},
-                )
-                response.raise_for_status()
-                data = response.json()
-        except httpx.RequestError as exc:
-            logger.warning("Failed to discover Gemini models: %s", exc)
-            return self._gemini_fallback_models()
-        except httpx.HTTPStatusError as exc:
-            logger.warning("Gemini API returned HTTP %s: %s", exc.response.status_code, safe_http_error(exc))
-            return self._gemini_fallback_models()
-
-        for model in data.get("models", []):
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            rows = await discover_google(client, settings)
+        for model in rows:
             name = model.get("name", "")
             # Extract model ID from full path (e.g., "models/gemini-2.0-flash" -> "gemini-2.0-flash")
             if name.startswith("models/"):
                 name = name[7:]
 
-            # Skip excluded models and provider-listed legacy IDs that the
-            # Gemini Developer API explicitly rejects for current/new accounts.
-            if GEMINI_EXCLUDE_PATTERN.search(name) or name in {"gemini-2.5-pro"}:
+            # Listing is discovery only. Admission requires validated responses.
+            if GEMINI_EXCLUDE_PATTERN.search(name):
                 continue
 
             # Use the detect_capabilities function for consistent detection
             supported_methods = model.get("supportedGenerationMethods", [])
             capabilities, roles, api_method = detect_capabilities(name, supported_methods)
 
+            if "generateContent" not in supported_methods:
+                capabilities = [cap for cap in capabilities if cap != "chat"]
             # Add vision for most Gemini chat models
             if "chat" in capabilities and "vision" not in capabilities:
                 if not EMBEDDING_PATTERN.search(name) and not AUDIO_PATTERN.search(name):
@@ -878,35 +885,8 @@ class ModelRegistry:
         if models:
             logger.info("Discovered %d Gemini models from API", len(models))
             return models
-        return self._gemini_fallback_models()
+        return self._cached_provider("gemini")
 
-    def _gemini_fallback_models(self) -> List[ModelInfo]:
-        """Fallback Gemini models if API discovery fails."""
-        return [
-            # Gemini text / multimodal
-            ModelInfo(id="gemini/gemini-3.5-flash", provider="gemini", capabilities=["chat", "vision", "reasoning", "code", "function_calling"], roles=["assistant", "vision_analyst", "reasoning_engine", "code_assistant", "tool_user"]),
-            ModelInfo(id="gemini/gemini-3.1-pro-preview", provider="gemini", capabilities=["chat", "vision", "reasoning", "code", "function_calling"], roles=["assistant", "vision_analyst", "reasoning_engine", "code_assistant", "tool_user"]),
-            ModelInfo(id="gemini/gemini-3.1-pro-preview-customtools", provider="gemini", capabilities=["chat", "vision", "reasoning", "code", "function_calling"], roles=["assistant", "vision_analyst", "reasoning_engine", "code_assistant", "tool_user"]),
-            ModelInfo(id="gemini/gemini-3.1-flash-lite", provider="gemini", capabilities=["chat", "vision"], roles=["assistant", "vision_analyst"]),
-            ModelInfo(id="gemini/gemini-3-pro-preview", provider="gemini", capabilities=["chat", "vision", "reasoning", "code"], roles=["assistant", "vision_analyst", "reasoning_engine", "code_assistant"]),
-            ModelInfo(id="gemini/gemini-2.5-flash", provider="gemini", capabilities=["chat", "vision"], roles=["assistant", "vision_analyst"]),
-            ModelInfo(id="gemini/gemini-2.5-flash-lite", provider="gemini", capabilities=["chat", "vision"], roles=["assistant", "vision_analyst"]),
-            ModelInfo(id="gemini/gemini-live-2.5-flash-preview", provider="gemini", capabilities=["chat", "vision", "audio"], roles=["assistant", "vision_analyst", "audio_processor"]),
-            ModelInfo(id="gemini/gemini-2.5-flash-preview-native-audio-dialog", provider="gemini", capabilities=["chat", "audio"], roles=["assistant", "audio_processor"]),
-            ModelInfo(id="gemini/gemini-2.5-flash-exp-native-audio-thinking-dialog", provider="gemini", capabilities=["chat", "audio", "reasoning"], roles=["assistant", "audio_processor", "reasoning_engine"]),
-            ModelInfo(id="gemini/gemini-2.0-flash", provider="gemini", capabilities=["chat", "vision"], roles=["assistant", "vision_analyst"]),
-            # Gemini/Imagen image generation
-            ModelInfo(id="gemini/gemini-2.5-flash-image", provider="gemini", capabilities=["image_gen"], roles=["image_generator"]),
-            ModelInfo(id="gemini/imagen-4.0-generate-001", provider="gemini", capabilities=["image_gen"], roles=["image_generator"], api_method="predict"),
-            ModelInfo(id="gemini/imagen-4.0-fast-generate-001", provider="gemini", capabilities=["image_gen"], roles=["image_generator"], api_method="predict"),
-            ModelInfo(id="gemini/imagen-4.0-ultra-generate-001", provider="gemini", capabilities=["image_gen"], roles=["image_generator"], api_method="predict"),
-            # Veo video generation
-            ModelInfo(id="gemini/veo-3.1-generate-preview", provider="gemini", capabilities=["video_gen"], roles=["video_generator"], api_method="predictLongRunning"),
-            ModelInfo(id="gemini/veo-3.0-generate-001", provider="gemini", capabilities=["video_gen"], roles=["video_generator"], api_method="predictLongRunning"),
-            ModelInfo(id="gemini/veo-3.0-fast-generate-001", provider="gemini", capabilities=["video_gen"], roles=["video_generator"], api_method="predictLongRunning"),
-            ModelInfo(id="gemini/veo-2.0-generate-001", provider="gemini", capabilities=["video_gen"], roles=["video_generator"], api_method="predictLongRunning"),
-            ModelInfo(id="gemini/gemini-embedding-001", provider="gemini", capabilities=["embedding"], roles=["embedder"]),
-        ]
     async def _discover_anthropic(self) -> List[ModelInfo]:
         """Discover models from Anthropic API, falling back to documented static IDs."""
         settings = self._settings
@@ -1241,13 +1221,15 @@ class ModelRegistry:
         models: List[ModelInfo] = []
         for item in data.get("data", []):
             model_id = str(item.get("id") or "")
-            if not model_id or model_id in disabled_models:
+            if not model_id or model_id in disabled_models or f"nvidia/{model_id}" in disabled_models:
                 continue
 
             capabilities, roles, api_method = detect_capabilities(model_id)
             lower = model_id.lower()
             # /v1/models is broader than chat: keep obvious non-chat entries out of AICoder.
-            if EMBEDDING_PATTERN.search(lower):
+            if any(token in lower for token in ("-detector", "gliner", "ising-calibration", "riva-translate", "nemoguard", "safety-guard", "pplx-decider", "nvclip", "-decision-")):
+                capabilities, roles = [], []
+            elif EMBEDDING_PATTERN.search(lower):
                 capabilities = ["embedding"]
                 roles = ["embedder"]
             elif MODERATION_PATTERN.search(lower):
@@ -1256,6 +1238,11 @@ class ModelRegistry:
             elif any(token in lower for token in ("deplot", "kosmos", "fuyu")):
                 capabilities = ["vision"]
                 roles = ["vision_analyst"]
+            elif set(capabilities) & {"vision", "code", "reasoning"} and not (
+                    set(capabilities) & {"video_gen", "image_gen", "audio", "ocr"}):
+                # A reasoning or code tag does not preclude text generation.
+                capabilities.append("chat")
+                roles.append("assistant")
 
             models.append(ModelInfo(
                 id=f"nvidia/{model_id}",
@@ -1423,10 +1410,10 @@ class ModelRegistry:
                 data = response.json()
         except httpx.RequestError as exc:
             logger.warning("Failed to discover OpenRouter models: %s", exc)
-            return self._openrouter_fallback_models()
+            return self._cached_provider("openrouter")
         except httpx.HTTPStatusError as exc:
             logger.warning("OpenRouter API returned HTTP %s: %s", exc.response.status_code, safe_http_error(exc))
-            return self._openrouter_fallback_models()
+            return self._cached_provider("openrouter")
 
         for model in data.get("data", []):
             model_id = model.get("id", "")
@@ -1506,30 +1493,7 @@ class ModelRegistry:
         if models:
             logger.info("Discovered %d OpenRouter models from API", len(models))
             return models
-        return self._openrouter_fallback_models()
-
-    def _openrouter_fallback_models(self) -> List[ModelInfo]:
-        """Fallback to OpenRouter's maintained free router if discovery is unavailable.
-
-        Exact model aliases are intentionally not hard-coded here because that
-        catalog changes over time. OpenRouter maintains stable ``openrouter/free``
-        and ``openrouter/auto`` routers; request requirements such as tool calling
-        are enforced by the provider routing payload.
-        """
-        return [
-            ModelInfo(
-                id=OPENROUTER_FREE_ROUTER,
-                provider="openrouter",
-                capabilities=["chat", "function_calling"],
-                roles=["assistant", "tool_user"],
-            ),
-            ModelInfo(
-                id=OPENROUTER_AUTO_ROUTER,
-                provider="openrouter",
-                capabilities=["chat", "function_calling"],
-                roles=["assistant", "tool_user"],
-            ),
-        ]
+        return self._cached_provider("openrouter")
 
     async def _discover_together(self) -> List[ModelInfo]:
         """Discover models from Together AI API ($25 free credits)."""

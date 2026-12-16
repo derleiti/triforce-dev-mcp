@@ -15,9 +15,6 @@ from ..config import get_settings
 logger = logging.getLogger("ailinux.google_genai")
 
 CANONICAL_KEY_ENV = "GOOGLE_AI_STUDIO_KEY"
-# GEMINI_API_KEY / GOOGLE_GEMINI_KEY held a credential that Google rejects
-# with HTTP 401 on ListModels. GOOGLE_AI_STUDIO_KEY is the working AI Studio
-# credential and is now canonical; the old names stay as fallbacks only.
 LEGACY_KEY_ENVS = ("GEMINI_API_KEY", "GOOGLE_GEMINI_KEY")
 
 
@@ -45,14 +42,57 @@ def configured_key_names() -> tuple[str, ...]:
 
 
 def warn_on_ambiguous_environment() -> None:
-    names = configured_key_names()
-    if len(names) > 1:
-        logger.warning(
-            "Multiple Gemini API key environment aliases are configured (%s); "
-            "prefer GEMINI_API_KEY only",
-            ", ".join(names),
-        )
+    if len(configured_key_names()) > 1:
+        logger.info("Separate Gemini credentials configured")
 
+
+# Only source labels, never secrets. First successful catalogue wins per ID.
+_sources: dict[str, str] = {}
+
+
+def model_key(model: str) -> str | None:
+    source = _sources.get(model.removeprefix("gemini/"))
+    if source == "direct":
+        return os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_GEMINI_KEY") or get_settings().gemini_api_key
+    if source == "studio":
+        return resolve_ai_studio_key()
+    return resolve_api_key()
+
+
+async def discover_google(client, settings):
+    import httpx
+    rows, sources, seen = {}, {}, set()
+    for source, key in (("studio", getattr(settings, "google_ai_studio_key", None)),
+                        ("direct", settings.gemini_api_key)):
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        token = None
+        tokens = set()
+        try:
+            while token not in tokens and len(tokens) < 50:
+                tokens.add(token)
+                params = {"pageSize": 1000}
+                if token:
+                    params["pageToken"] = token
+                response = await client.get(
+                    "https://generativelanguage.googleapis.com/v1beta/models",
+                    headers={"x-goog-api-key": key}, params=params)
+                response.raise_for_status()
+                page = response.json()
+                for row in page.get("models", []):
+                    name = row["name"].removeprefix("models/")
+                    if name and name not in rows:
+                        rows[name] = row
+                        sources[name] = source
+                token = page.get("nextPageToken")
+                if not token:
+                    break
+        except (httpx.HTTPError, KeyError, ValueError, TypeError, AttributeError) as exc:
+            logger.warning("Google discovery source=%s status=%s", source,
+                           getattr(getattr(exc, "response", None), "status_code", type(exc).__name__))
+    _sources.update(sources)
+    return list(rows.values())
 
 
 def resolve_ai_studio_key() -> str | None:

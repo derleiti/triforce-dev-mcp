@@ -437,7 +437,8 @@ function nova_proxy_models(WP_REST_Request $r): WP_REST_Response {
         return new WP_REST_Response(['models' => [], 'count' => 0, 'error' => 'model_catalog_unavailable'], 502);
     }
     $body = json_decode(wp_remote_retrieve_body($resp), true);
-    if (!is_array($body) || !isset($body['models']) || !is_array($body['models'])) {
+    if (!is_array($body) || ($body['tier'] ?? '') !== 'app' || ($body['curated'] ?? false) !== true
+        || !is_array($body['models'] ?? null) || !is_array($body['verified_free_models'] ?? null)) {
         return new WP_REST_Response(['models' => [], 'count' => 0, 'error' => 'invalid_model_catalog'], 502);
     }
     $details = [];
@@ -451,6 +452,11 @@ function nova_proxy_models(WP_REST_Request $r): WP_REST_Response {
         $id = is_string($value) ? $value : (is_array($value) ? ($value['id'] ?? '') : '');
         if (!is_string($id) || $id === '') continue;
         $entry = $details[$id] ?? [];
+        if (!in_array($id, $body['verified_free_models'], true)
+            || ($entry['free_status'] ?? '') === 'paid' || ($entry['availability'] ?? '') !== 'ok'
+            || empty($entry['eligible_for_tier']) || empty($entry['curated'])
+            || !in_array('chat', (array) ($entry['verified_capabilities'] ?? []), true)
+            || !in_array('chat', (array) ($entry['capabilities'] ?? []), true)) continue;
         $parts = explode('/', $id, 2);
         $caps = is_array($entry['capabilities'] ?? null) ? $entry['capabilities'] : ['chat'];
         $row = [
