@@ -192,6 +192,8 @@ class CapabilityRecord:
     verified_at: Dict[str, float] = field(default_factory=dict)
     reported_capabilities: List[str] = field(default_factory=list)
     reported_at: float = 0.0
+    # Measured role profile (model_profiles.py); {} = not checked yet.
+    profile: Dict[str, Any] = field(default_factory=dict)
 
     def verified_capabilities(self, now: float | None = None) -> List[str]:
         now = time.time() if now is None else now
@@ -242,9 +244,15 @@ class CapabilityStore:
             if not self.path.exists():
                 return
             raw = json.loads(self.path.read_text())
-            if raw.get("version") != STORE_VERSION:
-                logger.warning("Capability store version mismatch, starting fresh")
+            if not isinstance(raw, dict):
+                logger.warning("Capability store is not an object, starting fresh")
                 return
+            if raw.get("version") != STORE_VERSION:
+                # Defensive migration: old records keep every known field;
+                # new fields (profile) default to not_checked. Never drop
+                # evidence because the schema grew.
+                logger.info("Migrating capability store v%s -> v%s",
+                            raw.get("version"), STORE_VERSION)
             self._probe_budget = raw.get("probe_budget") or {}
             self._provider_cooldowns = raw.get("provider_cooldowns") or {}
             for mid, data in (raw.get("models") or {}).items():
@@ -789,6 +797,49 @@ class ModelProber:
                             pass
         return result
 
+
+    async def probe_role(self, model_id: str, provider: str, role: str) -> Dict[str, Any]:
+        """One canonical role prompt check with a deterministic validator.
+
+        Counts against the same probe budget as availability probes
+        (reserve_probe in _request). Returns a result dict for
+        model_profiles.record_role_result; never raises for provider errors.
+        """
+        from .model_profiles import ROLE_PROMPTS, VALIDATORS, failure_class_for
+        prompt, max_tokens = ROLE_PROMPTS[role]
+        cfg = probe_config(provider, model_id)
+        if not cfg:
+            return {"score": None, "validator": "fail", "http_status": None,
+                    "latency_ms": None, "failure_class": "provider_error"}
+        model = _strip_provider(model_id, provider)
+        anthropic = cfg["style"] == "anthropic"
+        path = "/messages" if anthropic else "/chat/completions"
+        body = {"model": model, "max_tokens": max_tokens,
+                "messages": [{"role": "user", "content": prompt}]}
+        async with self._sem, self._locks.setdefault(provider, asyncio.Lock()):
+            if provider in self._blocked or (self._store is not None and
+                    self._store.provider_in_cooldown(provider)):
+                return {"score": None, "validator": "fail", "http_status": None,
+                        "latency_ms": None, "failure_class": "rate_limited"}
+            started = time.time()
+            async with httpx.AsyncClient() as client:
+                data, state, detail = await self._request(
+                    client, provider, cfg, model, path, body)
+            latency_ms = int((time.time() - started) * 1000)
+        if state != AVAIL_OK:
+            return {"score": None, "validator": "fail",
+                    "http_status": None, "latency_ms": latency_ms,
+                    "failure_class": failure_class_for(state, detail)}
+        text = _message(data).get("content")
+        verdict = VALIDATORS[role](text)
+        result = {"score": verdict["score"], "validator": verdict["validator"],
+                  "http_status": 200, "latency_ms": latency_ms,
+                  "failure_class": None if verdict["validator"] == "pass"
+                  else "schema_invalid"}
+        if "schema_valid" in verdict:
+            result["schema_valid"] = verdict["schema_valid"]
+        return result
+
     @property
     def blocked_providers(self) -> Dict[str, str]:
         return dict(self._blocked)
@@ -1016,6 +1067,57 @@ async def refresh_capabilities(
                 # discovery metadata so a later successful retry can recover.
             rec.probed_at = time.time()
             store.put(rec)
+
+    # Role profiles: rotating, rarer than availability probes, only for
+    # models already curated (HTTP-200 chat verified). Same probe budget:
+    # every role check reserves through reserve_probe like any probe.
+    # CAPABILITY_ROLE_PROBE_LIMIT caps role checks per cycle (default 8);
+    # 0 disables. Oldest role evidence first.
+    try:
+        role_limit = max(0, min(96, int(os.getenv("CAPABILITY_ROLE_PROBE_LIMIT", "8"))))
+    except ValueError:
+        role_limit = 8
+    if role_limit and mode == MODE_AVAILABLE:
+        from .model_profiles import CHECKED_ROLES, normalize_profile, record_role_result
+        curated = []
+        for m in models:
+            mid = getattr(m, "id", None)
+            provider = getattr(m, "provider", "") or ""
+            rec = store.get(mid) if mid else None
+            if not mid or rec is None or provider not in PROBE_ENDPOINTS:
+                continue
+            if provider == "openrouter" and not mid.endswith(":free"):
+                continue
+            if rec.effective_availability() != AVAIL_OK:
+                continue
+            if CHAT not in rec.verified_capabilities():
+                continue
+            if store.provider_in_cooldown(provider):
+                continue
+            profile = normalize_profile(rec.profile, capabilities=rec.capabilities)
+            for role in CHECKED_ROLES:
+                entry = profile["roles"][role]
+                if entry["status"] in ("not_checked", "stale"):
+                    curated.append((entry.get("last_verified_at") or "", mid, provider, role))
+                    break
+        curated.sort()
+        done = 0
+        for _stamp, mid, provider, role in curated:
+            if done >= role_limit:
+                break
+            prober = ModelProber(store=store, mode=mode)
+            outcome = await prober.probe_role(mid, provider, role)
+            rec = store.get(mid)
+            if rec is None:
+                continue
+            if outcome.get("failure_class") == "rate_limited" and outcome.get("score") is None \
+                    and store.provider_in_cooldown(provider):
+                stats["skipped_probe"] += 1
+                continue
+            rec.profile = record_role_result(rec.profile, role, **outcome)
+            store.put(rec)
+            done += 1
+        stats["role_probed"] = done
 
     store.save()
     stats["store_total"] = len(store.all())

@@ -171,6 +171,7 @@ tests/*
 !tests/test_registration_gate_s2.py
 !tests/test_c2_guest_file_read.py
 !tests/test_mcp_node_ws_auth_header.py
+!tests/test_model_profiles.py
 # DKIM-Keys — private keys, never commit
 docker/mailserver/config/opendkim/
 # Temp/debug files

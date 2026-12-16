@@ -1449,6 +1449,19 @@ async def get_client_models(
         if record is not None:
             detail["last_verified_at"] = max(record.verified_at.values(), default=0) or None
             detail["last_checked_at"] = record.probed_at or record.runtime_at or None
+        # Measured role profile (backward compatible addition). Nested
+        # under "profile" because "roles" already exists as a capability
+        # role list; missing evidence reads as not_checked, never as a
+        # recommendation. Internal _checked_ts never leaves the server.
+        from ..services.model_profiles import normalize_profile
+        profile = normalize_profile(
+            getattr(record, "profile", None) if record is not None else None,
+            capabilities=detail.get("capabilities"))
+        for role_entry in profile["roles"].values():
+            role_entry.pop("_checked_ts", None)
+        detail["profile"] = profile
+        detail["profile_version"] = profile["profile_version"]
+        detail["profile_generated_at"] = profile["profile_generated_at"]
         detail["free_badge"] = bool(
             entry.free_status == "catalog_free"
             or (entry.provider == "nvidia" and is_public_free_nvidia_model(entry.id))
