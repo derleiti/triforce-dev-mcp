@@ -365,21 +365,48 @@ class ModelRegistry:
         return {name: dict(state) for name, state in self._provider_status.items()}
 
     async def _refresh_loop(self) -> None:
-        # Discovery is cheap. Public inference has an independent two-hour clock.
+        # Discovery latency must not shift the hourly heartbeat.
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(self._discovery_loop())
+            tasks.create_task(self._heartbeat_loop())
+
+    async def _heartbeat_loop(self) -> None:
+        from .free_catalog import HOUR, next_hour, refresh_public
+        from .model_capabilities import get_store, probe_mode
+
+        first = True
+        while True:
+            try:
+                # The discovery task fills the cache at startup. Subsequent
+                # hourly checks must not await another round of network GETs.
+                models = list(self._cache or []) or await self.list_models()
+                hour = int(time.time()) // HOUR
+                stats = await refresh_public(
+                    models, get_store(), probe_mode(), cycle_probe_limit(HOUR),
+                    candidates=first or hour % 2 == 0)
+                first = False
+                async with self._lock:
+                    self._project_cache()
+                logger.info("Public model heartbeat slot=%d %s", hour, stats)
+            except Exception:
+                logger.exception("Public model heartbeat failed")
+            now = time.time()
+            await asyncio.sleep(next_hour(now) - now)
+
+    async def _discovery_loop(self) -> None:
         while True:
             try:
                 from .model_capabilities import get_store, probe_mode
-                from .free_catalog import refresh_public
                 models = await self.refresh_models_now()
                 probe_limit = cycle_probe_limit(self._refresh_interval)
                 store = get_store()
                 mode = probe_mode()
-                stats = await refresh_public(models, store, mode, probe_limit)
+                stats = {"discovered": len(models)}
                 # Private checks never confer public entitlement. Keep the existing
                 # operator-selected probe path for separately authorized models.
                 private_ids = {v.strip() for v in os.getenv(
                     "CAPABILITY_PRIVATE_PROBE_MODEL_IDS", "").split(",") if v.strip()}
-                remaining = probe_limit - stats.get("requests", 0)
+                remaining = probe_limit
                 if private_ids and remaining > 0 and mode in ("full", "available"):
                     from .free_catalog import approved
                     from .model_capabilities import refresh_capabilities
@@ -575,7 +602,7 @@ class ModelRegistry:
             "ocr": [],
         }
         from .model_capabilities import ALL_CAPABILITIES, get_store
-        from .free_catalog import active as public_active
+        from .free_catalog import active as public_active, category_index, project_profile
         from .model_availability import availability_service
         verified_categories = {cap: [] for cap in ALL_CAPABILITIES}
         verified_free_models = []
@@ -586,6 +613,7 @@ class ModelRegistry:
             by_provider.setdefault(model.provider, []).append(item)
             caps = set(model.capabilities)
             if public_active(model, get_store()):
+                project_profile(item, get_store().get(model.id))
                 verified_free_models.append(model.id)
             active = model.availability == "ok" and availability_service.is_available(model.id)
             if active and model.verified_capabilities:
@@ -618,6 +646,7 @@ class ModelRegistry:
             "categories": categories,
             "provider_status": self.provider_status(),
             "verified_free_models": verified_free_models,
+            "free_categories": category_index(serialized),
             "verified_models": verified_models,
             "verified_categories": verified_categories,
         }

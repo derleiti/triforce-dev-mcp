@@ -55,6 +55,8 @@ def test_self_report_not_verified(tmp_path,monkeypatch):
     record = s.get(m.id)
     record.configured_at = record.heartbeat_at = now
     record.heartbeat_ok = True
+    assert r.model_catalog([m])["verified_free_models"] == []  # pre-profile evidence
+    record.public_profile = {"schema": 1, "source": "self_report", "capabilities": ["chat"], "tasks": []}
     assert r.model_catalog([m])["verified_free_models"] == [m.id]
 
 @pytest.mark.asyncio

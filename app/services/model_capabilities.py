@@ -193,6 +193,7 @@ class CapabilityRecord:
     reported_capabilities: List[str] = field(default_factory=list)
     reported_at: float = 0.0
     # Public admission is independent of private runtime and metadata TTLs.
+    public_profile: Dict[str, Any] = field(default_factory=dict)
     configured_at: float = 0.0
     heartbeat_at: float = 0.0
     heartbeat_ok: bool = False

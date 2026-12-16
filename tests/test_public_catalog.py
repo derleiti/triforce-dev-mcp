@@ -26,6 +26,8 @@ def setup(monkeypatch, tmp_path):
         assert json["provider"]["max_price"] == {"prompt": 0, "completion": 0}
         assert not json["provider"]["allow_fallbacks"]
         calls.append(json["messages"][0]["content"])
+        if calls[-1] == fc.HEARTBEAT:
+            assert json["max_tokens"] == 8
         code, answer = replies.pop(0)
         return httpx.Response(code, json={"choices": [{"message": {"content": answer}}]})
 
@@ -33,7 +35,7 @@ def setup(monkeypatch, tmp_path):
     return store, entry, replies, calls
 
 
-CONFIG_OK = (200, '{"chat":true}')
+CONFIG_OK = (200, '{"capabilities":["vision","chat","tools"],"tasks":["dialogue","storytelling"]}')
 OK = (200, "OK")
 
 
@@ -100,7 +102,13 @@ async def test_clients_agree_and_cannot_bypass(setup, monkeypatch):
         monkeypatch.setenv(prefix+"_APP_KEY_SHA256", hashlib.sha256(key.encode()).hexdigest())
         response = await api.get_client_models(None, None, key)
         assert response.models == response.verified_free_models == [entry.id]
-        assert response.model_details[0]["verified_capabilities"] == ["chat"]
+        detail = response.model_details[0]
+        assert detail["verified_capabilities"] == ["chat"]
+        assert detail["capabilities"] == ["chat"]
+        assert detail["reported_capabilities"] == ["chat", "tools", "vision"]
+        assert response.free_categories["dialogue"] == response.free_categories["vision"] == [entry.id]
+        assert detail["public_profile"]["source"] == "self_report"
+        assert api.registry.model_catalog([entry])["free_categories"] == response.free_categories
         for fn in (api.client_chat, api.client_chat_stream):
             with pytest.raises(HTTPException) as exc:
                 await fn(api.ChatRequest(model=paid.id, message="test"), authorization=None,
@@ -169,3 +177,77 @@ def test_hydrogen_requires_explicit_free_project(monkeypatch):
     monkeypatch.setenv("TRIFORCE_GEMINI_FREE_CONFIRMED", "true")
     assert fc.is_confirmed_free_gemini(mid)
     assert not fc.is_confirmed_free_gemini("gemini/gemini-4-neon")
+
+
+@pytest.mark.asyncio
+async def test_wall_clock_slots_and_recovery(setup, monkeypatch):
+    store, entry, replies, calls = setup
+    clock = SimpleNamespace(now=12 * fc.HOUR + 3598)
+    monkeypatch.setattr(fc, "time", SimpleNamespace(time=lambda: clock.now))
+    replies.extend([CONFIG_OK, OK, OK, OK, (503, ""), CONFIG_OK, OK])
+
+    async def tick(candidates=False):
+        await fc.refresh_public([entry], store, "available", 8, candidates=candidates)
+
+    await tick()
+    assert not calls
+    await tick(True)
+    profile = store.get(entry.id).public_profile
+    assert fc.next_hour(clock.now) == 13 * fc.HOUR
+    clock.now += 2
+    await tick()
+    store = mc.CapabilityStore(store.path)
+    await tick(True)
+    assert calls == [fc.CONFIG, fc.HEARTBEAT, fc.HEARTBEAT]
+    assert store.get(entry.id).public_profile == profile
+    clock.now += fc.HOUR
+    await tick(True)
+    assert calls[-1] == fc.HEARTBEAT and calls.count(fc.CONFIG) == 1
+    clock.now += fc.HOUR
+    await tick()
+    assert not fc.active(entry, store)
+    clock.now += fc.HOUR
+    await tick(True)
+    assert not fc.active(entry, store) and len(calls) == 5
+    clock.now += fc.HOUR
+    await tick()
+    assert fc.active(entry, store) and calls[-2:] == [fc.CONFIG, fc.HEARTBEAT]
+
+
+@pytest.mark.parametrize("answer", [
+    '{"chat":true}', '{"capabilities":["chat","admin"],"tasks":[]}',
+    '{"capabilities":["chat"],"tasks":["dialogue"],"price":0}',
+    '{"capabilities":["vision"],"tasks":[]}', '{"capabilities":["chat"],"tasks":"coding"}',
+    '{"capabilities":["chat"],"tasks":["unknown"]}', ' ' * 4097,
+])
+def test_untrusted_profile_is_not_a_permission(answer):
+    assert fc.parse_profile(answer) is None
+
+
+@pytest.mark.asyncio
+async def test_hourly_loop_realigns_after_slow_work(monkeypatch):
+    import asyncio
+    from app.services import model_registry as mr
+    clock = SimpleNamespace(now=3600 * 20 + 51)
+    registry = mr.ModelRegistry()
+    registry._cache = [object()]
+    monkeypatch.setattr(registry, "_project_cache", lambda: None)
+    monkeypatch.setattr(mr, "time", SimpleNamespace(time=lambda: clock.now))
+    ticks = []
+
+    async def probe(*args, candidates):
+        ticks.append((clock.now, candidates))
+        clock.now += 27
+        return {}
+
+    async def sleep(seconds):
+        assert 0 < seconds <= fc.HOUR
+        clock.now += seconds
+        if len(ticks) == 3:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(fc, "refresh_public", probe)
+    monkeypatch.setattr(mr.asyncio, "sleep", sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await registry._heartbeat_loop()
+    assert ticks == [(72051, True), (75600, False), (79200, True)]

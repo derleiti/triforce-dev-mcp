@@ -7,22 +7,51 @@ are separate. The WordPress REST and AJAX pickers must never fall back to /v1/mo
 
 ## Evidence
 
-Discovery refreshes every ten minutes by default. Candidates must be chat capable
-and have free serving permission. The first request asks for a JSON chat flag.
-The second asks for OK. Both require HTTP 200 and a validated final answer.
-The configuration response measures basic JSON compliance only. It grants no
-tool, vision, role or price capability. Probes run directly against the requested
-model. No provider fallback may supply evidence for a failed route.
+Discovery refreshes every ten minutes by default. A separate worker starts
+a sweep on startup and at each full UTC hour. It uses the latest cached discovery
+rows so slow provider GETs cannot shift the next tick. Each provider has a serial
+queue. The hour marks the start of the sweep, not simultaneous dispatch.
 
-Successful entries remain public until a failed heartbeat or loss of eligibility.
-A user request can still trigger a temporary transport cooldown. A successful
-user request cannot reinstate a failed heartbeat. New models are checked on
-discovery. Retries and subsequent heartbeats become due after two hours and run
-on the next refresh with available budget. Daily limits, the per-cycle request
-limit, and provider backoff take precedence. Exhaustion defers without demotion.
-Both stages consume a request each. At 48 requests per day, 13 models cannot all
-receive twelve daily heartbeats. Check last heartbeat timestamps before raising
-any limits. The scheduler never raises them automatically.
+New candidates enter at startup or on even UTC hours. Each must return HTTP 200
+with a validated capabilities and tasks object, then HTTP 200 with a visible OK.
+A current profile survives restarts. Active models get only the short OK request
+once per hour, normally capped at eight tokens. Reasoning endpoints can use up
+to 128 to accommodate internal thinking. Failed entries retry both stages two
+clock hours after the failed check. Missing or older schemas re-enter profiling.
+No provider fallback may supply evidence for a failed route.
+
+The JSON capability store persists public_profile and the check timestamps.
+GET /v1/client/models and ModelRegistry.model_catalog expose the same fields.
+The following example illustrates a single model's public metadata.
+
+```json
+{
+  "verified_free_models": ["example/model"],
+  "free_categories": {"chat":["example/model"], "dialogue":["example/model"]},
+  "model_details": [{
+    "id":"example/model",
+    "categories":["chat","dialogue"],
+    "verified_capabilities":["chat"],
+    "reported_capabilities":["chat"],
+    "public_profile":{
+      "schema":1,"source":"self_report","capabilities":["chat"],"tasks":["dialogue"],
+      "configured_at":1797429590,"heartbeat_at":1797429600,"next_heartbeat_at":1797433200
+    }
+  }]
+}
+```
+
+Search by free_categories and use verified_capabilities for execution. Categories
+combine verified labels and validated self-reports. A claim never grants tools,
+vision, billing entitlement or permission. Timestamps are POSIX seconds. The
+next heartbeat is the due time. A past due time indicates delayed verification.
+
+Runtime cooldowns are independent. Only a failed heartbeat or loss of eligibility
+removes a public entry. A successful user request cannot reinstate it. Each HTTP
+request consumes a budget slot. Daily caps, per-sweep limits and provider backoff
+defer work without demotion. Thirteen active models require 312 checks per day,
+plus initial configuration and retries. A 48-request provider budget can only
+sustain two already configured models hourly. Limits are never raised implicitly.
 
 ## Operator settings
 

@@ -479,13 +479,21 @@ function nova_proxy_models(WP_REST_Request $r): WP_REST_Response {
             'free_badge' => ($entry['free_badge'] ?? false) === true,
             'capabilities' => $caps,
         ];
+        $row['public_profile'] = $entry['public_profile'] ?? null;
+        $row['verified_capabilities'] = $entry['verified_capabilities'] ?? [];
+        $row['reported_capabilities'] = $entry['reported_capabilities'] ?? [];
         $row['categories'] = [];
         foreach (['chat','vision','media_image','media_video','audio','ocr','embedding','code','reasoning'] as $cat) {
             if (!empty($row[$cat])) $row['categories'][] = $cat;
         }
+        if (is_array($entry['categories'] ?? null)) $row['categories'] = $entry['categories'];
         $models[] = $row;
     }
-    return new WP_REST_Response(['models' => $models, 'count' => count($models), 'tier' => $body['tier'] ?? 'guest'], 200);
+    $index = [];
+    foreach ($models as $row) {
+        foreach ($row['categories'] as $label) $index[$label][] = $row['id'];
+    }
+    return new WP_REST_Response(['free_categories' => $index, 'models' => $models, 'count' => count($models), 'tier' => $body['tier'] ?? 'guest'], 200);
 }
 function nova_proxy_chat(WP_REST_Request $r): WP_REST_Response {
     $params = $r->get_json_params();

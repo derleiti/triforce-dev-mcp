@@ -154,6 +154,7 @@ class ModelsResponse(BaseModel):
     model_details: List[dict[str, Any]] = Field(default_factory=list)
     active_models: List[str] = Field(default_factory=list)
     verified_free_models: List[str] = Field(default_factory=list)
+    free_categories: dict[str, list[str]] = Field(default_factory=dict)
     backend: str
     upgrade_available: bool
     curated: bool = True
@@ -1476,7 +1477,7 @@ async def get_client_models(
         if is_curated_model(ocr_entry, "ocr") and COPA_OCR_MODEL_ID not in models:
             models.append(COPA_OCR_MODEL_ID)
     from ..services.model_capabilities import get_store
-    from ..services.free_catalog import active
+    from ..services.free_catalog import active, category_index, project_profile
     store = get_store()
     model_details = []
     verified_free_models = []
@@ -1492,9 +1493,7 @@ async def get_client_models(
             detail["last_checked_at"] = record.probed_at or record.runtime_at or None
         detail["free_badge"] = active(entry, store)
         if detail["free_badge"]:
-            detail["availability"] = "ok"
-            detail["verified_capabilities"] = sorted(set(detail["verified_capabilities"]) | {"chat"})
-            detail["last_verified_at"] = detail["last_checked_at"] = record.heartbeat_at
+            project_profile(detail, record)
             verified_free_models.append(model_id)
         model_details.append(detail)
     config = tier_service.get_tier_info(tier)
@@ -1506,6 +1505,7 @@ async def get_client_models(
         model_details=model_details,
         active_models=list(models),
         verified_free_models=verified_free_models,
+        free_categories=category_index(model_details),
         backend="curated",
         upgrade_available=False,
         curated=True,
