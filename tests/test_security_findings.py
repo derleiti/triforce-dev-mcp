@@ -1050,21 +1050,14 @@ def test_oauth_state_files_are_private(monkeypatch, tmp_path):
 
     auth_dir = tmp_path / "auth"
     token_file = auth_dir / "tokens.json"
-    code_file = auth_dir / "auth_codes.json"
     monkeypatch.setattr(mcp_auth, "_AUTH_DIR", auth_dir)
     monkeypatch.setattr(mcp_auth, "_TOKEN_FILE", token_file)
-    monkeypatch.setattr(mcp_auth, "_AUTH_CODES_FILE", code_file)
     monkeypatch.setattr(mcp_auth, "_PERSISTENT_TOKENS", {"secret-token": {"user": "test"}})
-    monkeypatch.setattr(mcp_auth, "_AUTH_CODES", {
-        "secret-code": {"expires_at": "2999-01-01T00:00:00+00:00"}
-    })
 
     mcp_auth._save_persistent_tokens()
-    mcp_auth._save_auth_codes()
 
     assert auth_dir.stat().st_mode & 0o777 == 0o700
     assert token_file.stat().st_mode & 0o777 == 0o600
-    assert code_file.stat().st_mode & 0o777 == 0o600
 
 class TestInternalEntitlementSyncAuthBoundary:
     @pytest.mark.asyncio

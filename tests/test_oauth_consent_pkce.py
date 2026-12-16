@@ -18,7 +18,7 @@ from app.utils.auth_middleware import AuthMiddleware
 
 URI = "https://chatgpt.com/connector_platform_oauth_redirect"
 VERIFIER = "x" * 64
-ORIGIN = {"origin": auth.ISSUER}
+ORIGIN = {"origin": "https://api.ailinux.me"}
 RPC = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
 
 
@@ -36,7 +36,7 @@ def client(tmp_path, monkeypatch):
     app.include_router(routes.router)
     return TestClient(
         app,
-        base_url=auth.ISSUER,
+        base_url="https://api.ailinux.me",
         follow_redirects=False,
         headers={"X-Forwarded-Port": "9100"},
     )
@@ -292,7 +292,7 @@ def test_wordpress_provider_key_dashboard(monkeypatch):
     app.add_middleware(AuthMiddleware)
     app.include_router(settings.router, prefix="/v1")
     dashboard = TestClient(
-        app, base_url=auth.ISSUER, headers={"X-Forwarded-Port": "9100"}
+        app, base_url="https://api.ailinux.me", headers={"X-Forwarded-Port": "9100"}
     )
     path = "/v1/tristar/settings/wordpress-keys"
     proof = "a" * 64
