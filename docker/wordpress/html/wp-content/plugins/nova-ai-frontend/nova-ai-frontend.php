@@ -388,24 +388,32 @@ function nova_proxy(string $path, string $method='GET', ?array $body=null): WP_R
 }
 
 /* ── Frontend proxy callbacks ───────────────────────────────────────────────── */
-function nova_proxy_auth(string $path, string $method='GET', ?array $body=null): WP_REST_Response {
-    $base = nova_get_backend_base();
-    $url  = rtrim($base, '/') . $path;
-    $args = ['method'=>$method, 'timeout'=>15, 'headers'=>[
+function nova_vault_request(string $method, ?array $body=null): WP_REST_Response {
+    $url = 'https://api.ailinux.me/v1/tristar/settings/wordpress-keys';
+    $raw = $body === null ? '' : wp_json_encode($body);
+    if (!is_string($raw) || !function_exists('triforce_vault_proof')) {
+        return new WP_REST_Response(['ok'=>false,'error'=>'vault_unavailable'], 503);
+    }
+    $proof = triforce_vault_proof($method, $raw);
+    if ($proof === '') return new WP_REST_Response(['ok'=>false,'error'=>'access_denied'], 403);
+    $args = ['method'=>$method, 'timeout'=>15, 'redirection'=>0, 'headers'=>[
         'Content-Type'=>'application/json',
-        // FIX 2026-04-11: Credentials aus wp-config.php / Environment
-            'Authorization'=>'Basic '.base64_encode(
-                (function_exists('ailinux_triforce_setting') ? ailinux_triforce_setting('mcp_user', '') : (defined('NOVA_MCP_USER') ? NOVA_MCP_USER : (getenv('MCP_OAUTH_USER') ?: '')))
-                .':'.
-                (function_exists('ailinux_triforce_setting') ? ailinux_triforce_setting('mcp_pass', '') : (defined('NOVA_MCP_PASS') ? NOVA_MCP_PASS : (getenv('MCP_OAUTH_PASS') ?: '')))
-            ),
+        'X-TriForce-Vault-Proof'=>$proof,
     ]];
-    if ($body !== null) $args['body'] = json_encode($body);
+    if ($body !== null) $args['body'] = $raw;
     $resp = wp_remote_request($url, $args);
-    if (is_wp_error($resp)) return new WP_REST_Response(['error'=>$resp->get_error_message()], 502);
+    if (is_wp_error($resp)) return new WP_REST_Response(['ok'=>false,'error'=>$resp->get_error_message()], 502);
     $code = wp_remote_retrieve_response_code($resp);
-    $data = json_decode(wp_remote_retrieve_body($resp), true) ?? [];
-    return new WP_REST_Response($data, $code);
+    $data = json_decode(wp_remote_retrieve_body($resp), true);
+    if ($code !== 200 || !is_array($data['api_keys'] ?? null)
+        || ($method === 'PUT' && ($data['success'] ?? false) !== true)) {
+        return new WP_REST_Response(['ok'=>false, 'error'=>'vault_request_failed'], $code >= 400 ? $code : 502);
+    }
+    // Both WordPress dashboards use this route. Return names and presence only.
+    $masked = array_map(static fn($v) => $v ? '****' : '', $data['api_keys']);
+    return new WP_REST_Response([
+        'ok'=>true, 'success'=>true, 'api_keys'=>$masked, 'keys'=>array_keys(array_filter($masked)),
+    ], 200, ['Cache-Control'=>'no-store']);
 }
 
 function nova_proxy_health(WP_REST_Request $r): WP_REST_Response  { return nova_proxy('/health'); }
@@ -898,7 +906,7 @@ function nova_admin_crawler_set(WP_REST_Request $r): WP_REST_Response {
 }
 
 function nova_admin_vault_keys(): WP_REST_Response {
-    return nova_proxy_auth('/v1/tristar/settings/api-keys');
+    return nova_vault_request('GET');
 }
 
 function nova_admin_vault_set(WP_REST_Request $r): WP_REST_Response {
@@ -906,7 +914,7 @@ function nova_admin_vault_set(WP_REST_Request $r): WP_REST_Response {
     $key    = sanitize_text_field($params['key'] ?? '');
     $value  = $params['value'] ?? '';
     if (!$key) return new WP_REST_Response(['error'=>'key required'],400);
-    return nova_proxy_auth('/v1/tristar/settings/api-keys', 'PUT', ['keys'=>[$key=>$value]]);
+    return nova_vault_request('PUT', ['keys'=>[$key=>$value]]);
 }
 
 function nova_admin_settings_get(): WP_REST_Response {

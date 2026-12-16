@@ -184,8 +184,6 @@ class Settings(BaseSettings):
     tristar_gui_password: str = Field(default="", validation_alias="TRISTAR_GUI_PASSWORD")
 
     # MCP Authentication (User/Password only - no API keys)
-    mcp_oauth_user: Optional[str] = Field(default=None, validation_alias="MCP_OAUTH_USER")
-    mcp_oauth_pass: Optional[str] = Field(default=None, validation_alias="MCP_OAUTH_PASS")
     mcp_allow_unauthenticated_local: bool = Field(default=False, validation_alias="MCP_ALLOW_UNAUTHENTICATED_LOCAL")
     mcp_dev_allowed_roots: Optional[str] = Field(
         default=None,

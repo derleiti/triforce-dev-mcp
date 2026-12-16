@@ -1,39 +1,18 @@
-"""
-MCP Authentication - OAuth 2.0 + Basic Auth + Bearer Token
-==========================================================
-
-Unified authentication for ALL MCP routes supporting:
-1. Bearer Token (from OAuth 2.0 flow)
-2. Basic Auth (username:password from .env)
-3. OAuth 2.0 Password Grant
-4. OAuth 2.0 Authorization Code with PKCE
-
-Compatible with:
-- Claude Code CLI, Codex CLI, Gemini CLI, OpenCode CLI
-- Claude.ai, ChatGPT web interfaces
-- Any OAuth 2.0 compliant client
-
-Credentials from .env:
-- MCP_OAUTH_USER: Username
-- MCP_OAUTH_PASS: Password
-"""
+"""Workspace and internal request authentication. Dev OAuth is resource-specific."""
 
 from __future__ import annotations
 
 import os
 import logging
 import secrets
-import hashlib
-import base64
 import json
 from pathlib import Path
 
 from app.paths import LOG_DIR, TRISTAR_DIR
 from datetime import datetime, timezone, timedelta
-from typing import Any, Dict, Optional, Set, Tuple
+from typing import Any, Dict, Optional, Set
 
-from fastapi import Depends, HTTPException, Request, status
-from fastapi.security import OAuth2PasswordRequestForm
+from fastapi import HTTPException, Request, status
 
 from ..config import get_settings
 
@@ -80,9 +59,8 @@ DEFAULT_ISSUER = "https://api.ailinux.me"
 # Settings
 _settings = get_settings()
 
-# OAuth credentials from .env
-MCP_AUTH_USER = _settings.mcp_oauth_user or os.getenv("MCP_OAUTH_USER", "")
-MCP_AUTH_PASS = _settings.mcp_oauth_pass or os.getenv("MCP_OAUTH_PASS", "")
+# Compatibility names for imports only. No password authentication.
+MCP_AUTH_USER = MCP_AUTH_PASS = ""
 MCP_ALLOW_UNAUTHENTICATED_LOCAL = _settings.mcp_allow_unauthenticated_local
 
 # Token Storage (file-based for multi-worker support)
@@ -294,65 +272,9 @@ def _safe_compare(a: str, b: str) -> bool:
     return secrets.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
 
 
-def _validate_credentials(username: str, password: str) -> bool:
-    """
-    Validate OAuth username/password or static client_id/client_secret
-    against MCP_OAUTH_USER / MCP_OAUTH_PASS from the live environment.
-    Reads os.environ at call time so systemd/env rotations work after restart.
-    """
-    import os
-    import secrets
-    import logging
-
-    expected_user = os.getenv("MCP_OAUTH_USER", "").strip()
-    expected_pass = os.getenv("MCP_OAUTH_PASS", "").strip()
-
-    username = (username or "").strip()
-    password = (password or "").strip()
-
-    if not expected_user or not expected_pass:
-        logging.getLogger("ailinux.auth").error(
-            "AUTH_ERROR | MCP_OAUTH_USER/PASS not configured"
-        )
-        return False
-
-    ok = (
-        secrets.compare_digest(username, expected_user)
-        and secrets.compare_digest(password, expected_pass)
-    )
-
-    if not ok:
-        logging.getLogger("ailinux.auth").warning(
-            "AUTH_FAIL | user_len=%s expected_user_len=%s pass_len=%s expected_pass_len=%s",
-            len(username), len(expected_user), len(password), len(expected_pass)
-        )
-
-    return ok
-
-
-def _extract_basic_auth(request: Request) -> Tuple[str, str]:
-    """Extract username and password from Basic Auth header."""
-    auth_header = request.headers.get("Authorization", "")
-    if auth_header.startswith("Basic "):
-        try:
-            creds = base64.b64decode(auth_header[6:]).decode("utf-8")
-            if ":" in creds:
-                return tuple(creds.split(":", 1))
-        except Exception:
-            pass
-    return ("", "")
-
-
 def _verify_pkce(verifier: str, challenge: str, method: str = "S256") -> bool:
-    """Verify PKCE code verifier against challenge."""
-    if method == "plain":
-        return _safe_compare(verifier, challenge)
-    elif method == "S256":
-        computed = base64.urlsafe_b64encode(
-            hashlib.sha256(verifier.encode()).digest()
-        ).rstrip(b"=").decode()
-        return _safe_compare(computed, challenge)
-    return False
+    from ..services.dev_oauth import pkce
+    return method == "S256" and _safe_compare(pkce(verifier), challenge)
 
 
 def _unauthorized(detail: str, www_auth: str = "Bearer") -> HTTPException:
@@ -570,17 +492,13 @@ async def require_mcp_auth(request: Request) -> str:
         logger.debug("AUTH_OK | IP: %s | Method: public_guest", client_ip)
         return "public_guest"
     
-    if not MCP_AUTH_USER or not MCP_AUTH_PASS:
-        logger.error("AUTH_ERROR | MCP_OAUTH_USER/PASS not configured")
-        raise _unauthorized("Server authentication not configured")
-    
     # Method 0: query parameter fallback for MCP clients that drop headers
     if query_token:
         if is_valid_token(query_token):
             metadata = get_token_metadata(query_token)
             request.state.mcp_auth_user = str(metadata.get("user") or "oauth_client")
             request.state.mcp_auth_method = "query"
-            request.state.mcp_auth_full_access = _token_has_full_mcp_access(query_token)
+            request.state.mcp_auth_full_access = not _is_public_guest_mcp_path(request.url.path) and _token_has_full_mcp_access(query_token)
             request.state.mcp_auth_client_id = metadata.get("client_id")
             request.state.mcp_workspace_subject = metadata.get("workspace_subject")
             logger.debug(
@@ -598,7 +516,7 @@ async def require_mcp_auth(request: Request) -> str:
             metadata = get_token_metadata(token)
             request.state.mcp_auth_user = str(metadata.get("user") or "oauth_client")
             request.state.mcp_auth_method = "bearer"
-            request.state.mcp_auth_full_access = _token_has_full_mcp_access(token)
+            request.state.mcp_auth_full_access = not _is_public_guest_mcp_path(request.url.path) and _token_has_full_mcp_access(token)
             request.state.mcp_auth_client_id = metadata.get("client_id")
             request.state.mcp_workspace_subject = metadata.get("workspace_subject")
             logger.debug(
@@ -616,7 +534,7 @@ async def require_mcp_auth(request: Request) -> str:
             request.state.mcp_authority_role = authority_role
             request.state.mcp_authority_level = authority_level
             request.state.mcp_authority_source = authority_source
-            request.state.mcp_auth_full_access = authority_role in {"human_owner", "human_admin"}
+            request.state.mcp_auth_full_access = not _is_public_guest_mcp_path(request.url.path) and authority_role in {"human_owner", "human_admin"}
             request.state.mcp_auth_client_id = jwt_payload.get("client_id")
             request.state.mcp_workspace_subject = None
             logger.debug(
@@ -627,62 +545,9 @@ async def require_mcp_auth(request: Request) -> str:
         logger.warning(f"AUTH_FAIL | IP: {client_ip} | Reason: invalid_bearer")
         raise _unauthorized("Invalid bearer token")
     
-    # Method 2: Basic Auth
-    if auth_header.lower().startswith("basic "):
-        username, password = _extract_basic_auth(request)
-        if _validate_credentials(username, password):
-            request.state.mcp_auth_user = username
-            request.state.mcp_auth_method = "basic"
-            logger.debug(f"AUTH_OK | IP: {client_ip} | Method: basic | User: {username}")
-            return username
-        else:
-            logger.warning(f"AUTH_FAIL | IP: {client_ip} | Reason: invalid_basic")
-            raise _unauthorized("Invalid credentials", "Basic")
-    
     # No auth provided outside the exact public MCP transport allowlist.
     logger.warning("AUTH_FAIL | IP: %s | Reason: no_credentials", client_ip)
     raise _unauthorized("Authentication required")
-
-
-async def issue_token(form_data: OAuth2PasswordRequestForm = Depends()) -> dict:
-    """
-    Issue a bearer token via OAuth 2.0 Password Grant.
-
-    Usage:
-        POST /token
-        Content-Type: application/x-www-form-urlencoded
-
-        grant_type=password&username=user&password=pass
-    """
-    username = form_data.username or ""
-    password = form_data.password or ""
-
-    logger.info(f"TOKEN_REQUEST | User: {username} | Grant: password")
-
-    if not _validate_credentials(username, password):
-        logger.warning(f"TOKEN_FAIL | User: {username} | Reason: invalid_credentials")
-        raise _unauthorized("Invalid credentials")
-
-    token = create_token(user=username, scope="mcp")
-    return {"access_token": token, "token_type": "bearer", "scope": "mcp"}
-
-
-# ============================================================================
-# OAuth 2.0 Discovery Helpers
-# ============================================================================
-
-def get_oauth_metadata(issuer: str) -> dict:
-    """Get OAuth 2.0 Authorization Server Metadata (RFC 8414)."""
-    return {
-        "issuer": issuer,
-        "authorization_endpoint": f"{issuer}/authorize",
-        "token_endpoint": f"{issuer}/token",
-        "response_types_supported": ["code", "token"],
-        "grant_types_supported": ["authorization_code", "password", "client_credentials"],
-        "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
-        "scopes_supported": ["mcp", "mcp:read", "mcp:write", "mcp:tools"],
-        "code_challenge_methods_supported": ["S256", "plain"],
-    }
 
 
 def get_protected_resource_metadata(issuer: str, resource: str = "/") -> dict:
