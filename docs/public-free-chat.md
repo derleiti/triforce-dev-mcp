@@ -127,3 +127,10 @@ For tool-free probes, use low reasoning effort on Mistral Large 4 and GLM 5.3
 false. These are probe settings only. Re-evaluate the aliases on model changes.
 See [Mistral reasoning](https://docs.mistral.ai/inference/conversations/reasoning)
 and [NVIDIA Bolt](https://docs.api.nvidia.com/nim/reference/nvidia-nemotron-3_5-bolt-e4b-infer).
+
+After bootstrap, the scheduler divides remaining provider requests by remaining
+UTC slots, rounding down with a minimum target of one while budget remains.
+A started admission may finish its second stage within the hard limits.
+The paced metric counts models left for later sweeps. Eleven established IDs
+sharing 48 daily slots get two checks per hour in rotation across the pool.
+A per-model hourly guarantee requires adequate provider and global allowances.

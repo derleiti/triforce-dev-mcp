@@ -329,13 +329,17 @@ class CapabilityStore:
         self._dirty = True
         self.save()
 
+    def provider_usage_today(self, provider: str) -> int:
+        budget = self._probe_budget.get(provider, {})
+        day = time.strftime("%Y-%m-%d", time.gmtime())
+        return int(budget.get("used", 0)) if budget.get("day") == day else 0
+
     def reserve_probe(self, provider: str, limit: int, *, total_limit: int = 0) -> bool:
         """Reserve before sending; failed requests also consume the budget."""
         if self.provider_in_cooldown(provider):
             return False
         day = time.strftime("%Y-%m-%d", time.gmtime())
-        budget = self._probe_budget.get(provider, {})
-        used = int(budget.get("used", 0)) if budget.get("day") == day else 0
+        used = self.provider_usage_today(provider)
         if used >= limit:
             return False
         if total_limit and sum(int(v.get("used", 0)) for v in self._probe_budget.values()

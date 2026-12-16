@@ -462,3 +462,29 @@ def test_mistral_thinking_is_never_an_answer():
     assert fc.check_result(fc.HEARTBEAT, {"choices": [{"message": msg}]}, mc.AVAIL_OK, "", False)["reason"] == "reasoning_only"
     parts.append({"type": "text", "text": "visible"})
     assert mc._message_text(msg) == "visible"
+
+
+@pytest.mark.asyncio
+async def test_two_days_paced_under_realistic_load(setup, monkeypatch):
+    from dataclasses import replace
+    import time
+    store, entry, replies, calls = setup
+    entries = [replace(entry, id=f"openrouter/m{i}:free") for i in range(11)]
+    monkeypatch.setenv("CAPABILITY_AVAILABLE_DAILY_LIMIT", "48")
+    clock = SimpleNamespace(now=20000 * 86400)
+    gmtime = time.gmtime
+    monkeypatch.setattr(fc, "time", SimpleNamespace(time=lambda: clock.now))
+    monkeypatch.setattr(mc.time, "gmtime", lambda: gmtime(clock.now))
+    replies.extend([CONFIG_OK, OK] * 11 + [OK] * 74)
+    hourly = []
+    for hour in range(48):
+        before = len(calls)
+        await fc.refresh_public(entries, store, "available", 96, candidates=hour % 2 == 0)
+        hourly.append(len(calls) - before)
+        if hour in (5, 23, 35):
+            store = mc.CapabilityStore(store.path)
+        assert all(fc.active(m, store) for m in entries)
+        clock.now += fc.HOUR
+    assert min(hourly) >= 1 and sum(hourly[:24]) == 48
+    assert hourly[24:] == [2] * 24 and not replies
+    assert all(clock.now - store.get(m.id).heartbeat_at <= 6 * fc.HOUR for m in entries)

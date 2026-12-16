@@ -187,6 +187,7 @@ async def refresh_public(models, store, mode, limit, *, candidates=True):
     now = time.time()
     queues = defaultdict(list)
     seen = set()
+    started = set()
     for entry in models:
         if entry.id in seen:
             continue
@@ -196,6 +197,8 @@ async def refresh_public(models, store, mode, limit, *, candidates=True):
         if not approved(entry):
             continue
         rec = store.get(entry.id) or mc.CapabilityRecord(entry.id, entry.provider)
+        if rec.heartbeat_at or rec.configured_at:
+            started.add(entry.provider)
         # Compare wall-clock slots, not elapsed runtime. A 13:00:07 completion
         # must still qualify at 14:00:00. A restart cannot duplicate this hour.
         if rec.heartbeat_ok and current_profile(rec):
@@ -222,8 +225,17 @@ async def refresh_public(models, store, mode, limit, *, candidates=True):
 
     async def run(queue):
         nonlocal remaining
+        provider = queue[0][1].provider
+        # Bootstrap once, then spread the remaining provider allowance over
+        # UTC slots. The store still enforces every hard limit per request.
+        slots = 24 - (int(now) // HOUR) % 24
+        available = mc.probe_daily_limit(provider, mode) - store.provider_usage_today(provider)
+        share = max(1, available // slots) if provider in started else limit
+        sent = 0
         for index, (rec, entry) in enumerate(queue):
-            provider = entry.provider
+            if sent >= share:
+                counts["paced"] += len(queue) - index
+                return
             cfg = mc.probe_config(provider, entry.id)
             if store.provider_in_cooldown(provider):
                 counts["cooldown"] += len(queue) - index
@@ -263,6 +275,7 @@ async def refresh_public(models, store, mode, limit, *, candidates=True):
                         counts["cooldown" if detail == "provider cooldown" else "budget_blocked"] += len(queue) - index
                         return
                     counts["requests"] += 1
+                    sent += 1
                     answer = mc._message_text(mc._message(data)).strip()
                     profile = parse_profile(answer) if prompt == CONFIG else None
                     ok = state == mc.AVAIL_OK and (
