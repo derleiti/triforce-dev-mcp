@@ -8,9 +8,9 @@ $admin = (object) ['ID'=>7, 'roles'=>['administrator'], 'user_email'=>'other@exa
 function add_action($name, $handler) { if ($name === 'rest_api_init') $handler(); }
 function register_rest_route($namespace, $path, $spec) { global $routes; $routes[$path] = $spec['callback']; }
 function user_can($user,$cap) { return $cap === 'manage_options'; }
-function get_userdata($id) { global $admin; return $id === $admin->ID ? $admin : false; }
+function get_userdata($id) { global $admin; return (int) $id === $admin->ID ? $admin : false; }
 function set_transient($key,$data,$ttl) { global $transients; $transients[$key] = $data; return true; }
-function get_transient($key) { global $transients; return $transients[$key] ?? false; }
+function get_transient($key) { global $transients; $v = $transients[$key] ?? false; return is_int($v) ? (string) $v : $v; } // Redis scalar round-trip
 function delete_transient($key) { global $transients; unset($transients[$key]); return true; }
 class WP_REST_Request {
     function __construct(public $data) {}

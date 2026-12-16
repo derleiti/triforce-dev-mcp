@@ -77,8 +77,9 @@ add_action('rest_api_init', function () {
             $ticket = $request->get_json_params()['ticket'] ?? '';
             if (is_string($ticket) && preg_match('/^[a-f0-9]{64}$/D', $ticket)) {
                 $key = 'tf_admin_' . hash('sha256', $ticket);
-                $uid = get_transient($key);
-                if ($uid && triforce_is_admin(get_userdata($uid))) {
+                // Object-cache transients may return scalar IDs as strings.
+                $uid = (int) get_transient($key);
+                if ($uid > 0 && triforce_is_admin(get_userdata($uid))) {
                     return new WP_REST_Response(['uid' => $uid], 200, ['Cache-Control' => 'no-store']);
                 }
                 delete_transient($key);

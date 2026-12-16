@@ -1,5 +1,6 @@
 """Dev authorization through the real routes and middleware, with offline providers."""
 
+import asyncio
 import re
 import time
 from types import SimpleNamespace
@@ -60,7 +61,9 @@ def begin(client):
     assert response.status_code == 200 and "code=" not in response.headers.get(
         "location", ""
     )
-    return q, re.search('data-nonce="([^"]+)"', response.text)[1]
+    assert "accounts.google.com/gsi" not in response.text
+    assert "Mit Google über AILinuX anmelden" in response.text
+    return q, re.search(r'admin-post\.php\?action=triforce_owner&(?:amp;)?state=([^"]+)', response.text)[1]
 
 
 def finish(client, q, response, choice="allow"):
@@ -333,3 +336,40 @@ def test_wordpress_provider_key_dashboard(monkeypatch):
         dashboard.get("/v1/tristar/settings/api-keys", headers=headers).status_code
         == 401
     )
+
+
+def test_wordpress_uid_string_from_transient(monkeypatch):
+    """Redis-backed WP transients return scalar uid ints as JSON strings."""
+
+    def fake_client(uid):
+        class Response:
+            status_code = 200
+
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {"uid": uid}
+
+        class Client:
+            def __init__(self, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                pass
+
+            async def post(self, url, json):
+                return Response()
+
+        return Client
+
+    monkeypatch.setattr(auth.httpx, "AsyncClient", fake_client("17"))
+    assert asyncio.run(auth.wordpress("check", {"ticket": "x"})) == {"uid": 17}
+    for bad in ("0", "017", " 17", True, 17.0, None):
+        monkeypatch.setattr(auth.httpx, "AsyncClient", fake_client(bad))
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(auth.wordpress("check", {"ticket": "x"}))
+        assert exc.value.status_code == 503

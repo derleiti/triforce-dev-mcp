@@ -25,12 +25,15 @@ async def wordpress(action, payload):
                 raise HTTPException(403, "WordPress-Zugriff verweigert")
             response.raise_for_status()
             result = response.json()
-            if (
-                isinstance(result, dict)
-                and type(result.get("uid")) is int
-                and result["uid"] > 0
-            ):
-                return result
+            if isinstance(result, dict):
+                uid = result.get("uid")
+                # Redis-backed WordPress transients return scalar ints as
+                # strings across processes; normalize only canonical IDs.
+                if isinstance(uid, str) and re.fullmatch(r"[1-9][0-9]*", uid):
+                    uid = int(uid)
+                if type(uid) is int and uid > 0:
+                    result["uid"] = uid
+                    return result
     except (httpx.HTTPError, ValueError):
         pass
     raise HTTPException(503, "WordPress nicht verfügbar")

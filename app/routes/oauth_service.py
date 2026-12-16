@@ -55,13 +55,36 @@ def landing():
 
 
 def allowed(uri):
-    configured = os.getenv("MCP_OAUTH_REDIRECT_URIS", "")
-    return (
-        isinstance(uri, str)
-        and uri.startswith("https://")
-        and not any(c in uri for c in "?#")
-        and uri in ({s.strip() for s in configured.split(",") if s.strip()} or CLIENTS)
-    )
+    """Any MCP client may register; owner admin proof + explicit consent gate access.
+
+    Redirect URIs must be HTTPS (loopback HTTP allowed for desktop clients),
+    without credentials or fragment. MCP_OAUTH_REDIRECT_URIS, when set,
+    restricts registration to that exact list again.
+    """
+    if not isinstance(uri, str) or not uri or len(uri) > 2048:
+        return False
+    if any(c.isspace() or ord(c) < 32 for c in uri):
+        return False
+    configured = {s.strip() for s in os.getenv("MCP_OAUTH_REDIRECT_URIS", "").split(",") if s.strip()}
+    if configured:
+        return uri in configured
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(uri)
+        host = parts.hostname
+        _ = parts.port
+    except ValueError:
+        return False
+    if not host or parts.username or parts.password or parts.fragment:
+        return False
+    if host in ("api.ailinux.me", "ailinux.me"):
+        return False
+    if parts.scheme == "https":
+        return "." in host
+    if parts.scheme == "http":
+        return host in ("localhost", "127.0.0.1", "::1")
+    return False
 
 
 @router.get("/.well-known/oauth-authorization-server")
@@ -148,21 +171,21 @@ async def authorize(request: Request):
     )
     with auth.transaction() as db:
         cookie = auth.save(db, "pending", data, 300)
-    google_id = os.getenv("GOOGLE_CLIENT_ID", "").strip()
-    google = "<p>Google ist nicht eingerichtet.</p>"
-    if google_id:
-        google = f"""<div id="g_id_onload" data-client_id="{escape(google_id)}" data-nonce="{nonce}"
-          data-callback="receive" data-auto_prompt="false"></div><div class="g_id_signin" data-type="standard"></div>
-          <form id="google" method="post" action="/authorize/google"><input type="hidden" name="credential"></form>
-          <script nonce="{nonce}">function receive(r){{const f=document.getElementById('google');f.credential.value=r.credential;f.submit()}}</script>
-          <script src="https://accounts.google.com/gsi/client" async defer></script>"""
+    # Google sign-in is looped through WordPress: the Site Kit
+    # "Sign in with Google" client ID is authorized for ailinux.me,
+    # not necessarily for this API origin. The WP admin session then
+    # issues the single-use proof for the wordpress provider below.
+    google = (
+        '<p><a class="action" href="https://ailinux.me/wp-admin/admin-post.php'
+        f'?action=triforce_owner&amp;state={nonce}">Mit Google über AILinuX anmelden</a></p>'
+        '<p>Google-Anmeldung läuft über WordPress (Site Kit auf ailinux.me). '
+        'Freigegeben wird danach nur ein WordPress-Administrator.</p>'
+    )
     return bind(
         page(
             f"""<small>TRIFORCE DEV MCP</small><h1>Anmelden</h1>
         <p>Rückgabe an <code>{escape(uri)}</code></p>
-        <p><a class="action" href="https://ailinux.me/wp-admin/admin-post.php?action=triforce_owner&amp;state={nonce}">Mit AILinuX anmelden</a></p>
-        <p>Für WordPress-Administratoren von ailinux.me</p>{google}<p>Google ist auf admin@ailinux.me beschränkt.</p>""",
-            nonce,
+        {google}"""
         ),
         cookie,
     )
