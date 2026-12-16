@@ -594,8 +594,6 @@ class TestGlobalAuthMiddlewareRegistration:
             "headers": [], "client": ("172.18.0.42", 12345),
             "server": ("backend", 9000), "state": {},
         })
-        monkeypatch.setattr(auth_middleware, "MCP_AUTH_USER", "test-user")
-        monkeypatch.setattr(auth_middleware, "MCP_AUTH_PASS", "test-pass")
 
         async def call_next(_request):
             return Response(status_code=204)
@@ -620,8 +618,6 @@ class TestGlobalAuthMiddlewareRegistration:
             "client": ("203.0.113.10", 12345),
             "server": ("backend", 9000), "state": {},
         })
-        monkeypatch.setattr(auth_middleware, "MCP_AUTH_USER", "test-user")
-        monkeypatch.setattr(auth_middleware, "MCP_AUTH_PASS", "test-pass")
 
         async def call_next(_request):
             return Response(status_code=204)
@@ -658,8 +654,6 @@ class TestGlobalAuthMiddlewareRegistration:
             "client": ("203.0.113.10", 12345),
             "server": ("backend", 9000), "state": {},
         })
-        monkeypatch.setattr(auth_middleware, "MCP_AUTH_USER", "test-user")
-        monkeypatch.setattr(auth_middleware, "MCP_AUTH_PASS", "test-pass")
 
         async def call_next(_request):
             return Response(status_code=204)
@@ -688,8 +682,6 @@ class TestGlobalAuthMiddlewareRegistration:
             "client": ("203.0.113.10", 12345),
             "server": ("backend", 9000), "state": {},
         })
-        monkeypatch.setattr(auth_middleware, "MCP_AUTH_USER", "test-user")
-        monkeypatch.setattr(auth_middleware, "MCP_AUTH_PASS", "test-pass")
 
         async def call_next(_request):
             return Response(status_code=204)

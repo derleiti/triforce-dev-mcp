@@ -379,8 +379,16 @@ def is_internal_full_request(request) -> bool:
     """
     if request is None:
         return False
-    from .mcp_auth import _is_public_guest_mcp_path
-    if _is_public_guest_mcp_path(getattr(getattr(request, "url", None), "path", "")):
+    # Public guest transports never receive internal-full, regardless of
+    # any other signal on the request. Keep this dependency-light: this
+    # module is also loaded standalone by the ai-coder contract tests.
+    if getattr(getattr(request, "url", None), "path", "") in {
+        "/v1/mcp", "/v1/mcp/", "/v1/mcp/sse", "/v1/mcp/sse/",
+        "/v1/mcp/messages", "/v1/mcp/messages/",
+        "/v1/mcp/stream", "/v1/mcp/stream/",
+        "/v1/sse", "/v1/sse/", "/v1/messages", "/v1/messages/",
+        "/mcp", "/mcp/", "/mcp/sse", "/mcp/sse/",
+    }:
         return False
     if _is_authenticated_full(request):
         return True
