@@ -112,3 +112,18 @@ changing routing. Only the public projection establishes current eligibility.
 * Dedicated extraction, decision, moderation, speech, image and tools-only
   models are excluded from generic chat probes even with old chat evidence.
   A dedicated label is metadata only. It never grants execution.
+
+## Constrained sweeps
+
+Pending admissions only need the first heartbeat for up to 24 hours after
+successful profiling, including across UTC midnight. A failure invalidates the
+profile immediately. Pending first heartbeats run before other due requests.
+Remaining work rotates by least recent attempt across recoveries, initial checks
+and established models. Check sweep counts for budget_blocked, cycle_limit,
+cooldown or missing_config. A refused reservation leaves the shared slot intact.
+
+For tool-free probes, use low reasoning effort on Mistral Large 4 and GLM 5.3
+(including the verified aliases and Flash). NVIDIA Bolt uses enable_thinking
+false. These are probe settings only. Re-evaluate the aliases on model changes.
+See [Mistral reasoning](https://docs.mistral.ai/inference/conversations/reasoning)
+and [NVIDIA Bolt](https://docs.api.nvidia.com/nim/reference/nvidia-nemotron-3_5-bolt-e4b-infer).

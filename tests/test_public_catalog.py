@@ -385,3 +385,80 @@ async def test_native_response_errors(setup, reply, reason):
         client, "gemini", cfg, "test", "/chat/completions", body)
     check = fc.check_result(fc.HEARTBEAT, data, state, detail, False)
     assert check["reason"] == reason and check["http_status"] == 200
+
+
+@pytest.mark.asyncio
+async def test_old_failure_gets_a_turn_even_with_single_slot(setup, monkeypatch):
+    from dataclasses import replace
+    store, active, replies, calls = setup
+    retry = replace(active, id="openrouter/zzz:free")
+    clock = SimpleNamespace(now=13 * fc.HOUR)
+    monkeypatch.setattr(fc, "time", SimpleNamespace(time=lambda: clock.now))
+    replies.extend([(503, ""), CONFIG_OK, OK, CONFIG_OK, OK, OK])
+    await fc.refresh_public([retry], store, "available", 1)
+    clock.now += fc.HOUR
+    await fc.refresh_public([active], store, "available", 2)
+    for _ in range(3):
+        clock.now += fc.HOUR
+        store = mc.CapabilityStore(store.path)
+        await fc.refresh_public([active, retry], store, "available", 1, candidates=False)
+    assert calls == [fc.CONFIG, fc.CONFIG, fc.HEARTBEAT, fc.CONFIG, fc.HEARTBEAT, fc.HEARTBEAT]
+    assert fc.active(retry, store) and fc.active(active, store)
+    assert store.get(active.id).heartbeat_at == clock.now
+
+
+@pytest.mark.asyncio
+async def test_pending_profile_survives_daily_reset(setup, monkeypatch):
+    store, entry, replies, calls = setup
+    replies.extend([CONFIG_OK, OK])
+    clock = SimpleNamespace(now=10 * fc.HOUR)
+    monkeypatch.setattr(fc, "time", SimpleNamespace(time=lambda: clock.now))
+    await fc.refresh_public([entry], store, "available", 1)
+    clock.now += 15 * fc.HOUR
+    store = mc.CapabilityStore(store.path)
+    await fc.refresh_public([entry], store, "available", 1, candidates=False)
+    assert calls == [fc.CONFIG, fc.HEARTBEAT] and fc.active(entry, store)
+
+
+@pytest.mark.asyncio
+async def test_full_provider_budget_leaves_sweep_slot_for_next(setup, monkeypatch):
+    store, entry, replies, calls = setup
+    monkeypatch.setenv("CAPABILITY_AVAILABLE_PROVIDERS", "nvidia,openrouter")
+    monkeypatch.setenv("CAPABILITY_AVAILABLE_DAILY_LIMIT", "1")
+    monkeypatch.setenv("NVIDIA_PUBLIC_FREE_ENABLED", "true")
+    n = ModelInfo("nvidia/vendor/m", "nvidia", capabilities=["chat"], free_endpoint=True)
+    monkeypatch.setenv("NVIDIA_PUBLIC_FREE_MODEL_IDS", n.id)
+    monkeypatch.setattr(mc, "probe_config", lambda *a: dict(style="openai", key="test", base="https://example.invalid", env=""))
+    assert store.reserve_probe("nvidia", 1)
+    replies.append(CONFIG_OK)
+    stats = await fc.refresh_public([n, entry], store, "available", 1)
+    assert stats["budget_blocked"] == 1 and stats["requests"] == 1
+    assert calls == [fc.CONFIG] and store.get(n.id) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider,model,expected", [
+    ("mistral", "mistral-large-4", {"reasoning_effort": "low"}),
+    ("mistral", "mistral-large-latest", {"reasoning_effort": "low"}),
+    ("mistral", "zai-glm-5-3-flash", {"reasoning_effort": "low"}),
+    ("mistral", "mistral-small-latest", {}),
+    ("mistral", "zai-glm-5-4", {}),
+    ("nvidia", "nvidia/nemotron-3.5-bolt-e4b", {"chat_template_kwargs": {"enable_thinking": False}}),
+    ("openai-compatible", "mistral-large-4", {}),
+])
+async def test_provider_specific_probe_controls(setup, provider, model, expected):
+    cfg = dict(style="openai", base="https://example.invalid", key="test", env="")
+    client = SimpleNamespace(post=AsyncMock(return_value=httpx.Response(200, json={})))
+    body = {"messages": [{"content": fc.HEARTBEAT}], "max_tokens": 128}
+    await mc.ModelProber(store=setup[0], mode="available")._request(
+        client, provider, cfg, model, "/chat/completions", dict(body))
+    assert client.post.await_args.kwargs["json"] == {**body, **expected}
+
+
+def test_mistral_thinking_is_never_an_answer():
+    parts = [{"type": "thinking", "thinking": [{"text": "OK"}]}]
+    msg = {"content": parts}
+    assert not mc._message_text(msg)
+    assert fc.check_result(fc.HEARTBEAT, {"choices": [{"message": msg}]}, mc.AVAIL_OK, "", False)["reason"] == "reasoning_only"
+    parts.append({"type": "text", "text": "visible"})
+    assert mc._message_text(msg) == "visible"

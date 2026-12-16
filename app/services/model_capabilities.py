@@ -676,6 +676,9 @@ def _message_text(msg) -> str:
 def _reasoning_text(msg) -> str:
     if not isinstance(msg, dict):
         return ""
+    parts = msg.get("content")
+    if isinstance(parts, list) and any(isinstance(p, dict) and p.get("type") == "thinking" for p in parts):
+        return "present"
     for key in ("reasoning_content", "reasoning", "thinking"):
         value = msg.get(key)
         if isinstance(value, str) and value.strip():
@@ -734,6 +737,16 @@ class ModelProber:
             body["provider"] = {"allow_fallbacks": False}
             if model.endswith(":free") or self._mode == MODE_FREE:
                 body["provider"]["max_price"] = {"prompt": 0, "completion": 0}
+        if path == "/chat/completions" and not body.get("tools"):
+            # Only known contracts. Large 4 defaults to high and rejects none.
+            if provider == "mistral" and model in {
+                "mistral-large-4", "mistral-large-4-0", "mistral-large-latest",
+                "zai-glm-5-3", "zai-glm-5", "zai-glm-latest", "glm-5-latest",
+                "glm-5-latest-short", "zai-glm-5-3-flash",
+            }:
+                body["reasoning_effort"] = "low"
+            if provider == "nvidia" and model == "nvidia/nemotron-3.5-bolt-e4b":
+                body["chat_template_kwargs"] = {"enable_thinking": False}
         # Native APIs are tested directly. Never use a fallback provider to
         # establish the health of the requested credential/model.
         style = cfg["style"]

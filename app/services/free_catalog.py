@@ -10,7 +10,6 @@ import httpx
 from . import model_capabilities as mc
 
 HOUR = 3600
-RETRY = 2 * HOUR
 SCHEMA = 1
 TASKS = ("dialogue", "storytelling", "gamemaster", "coding", "analysis",
          "translation", "summarization", "extraction", "structured_json", "planning")
@@ -172,6 +171,13 @@ def check_result(prompt, data, state, detail, valid):
     return dict(stage=stage, http_status=code, reason=reason, checked_at=time.time())
 
 
+def pending_heartbeat(rec, now):
+    # A validated profile can outlive today's remaining request allowance.
+    # A failed check clears configured_at, forcing both stages on recovery.
+    return (not rec.heartbeat_ok and current_profile(rec)
+            and rec.configured_at > rec.heartbeat_at and 0 <= now - rec.configured_at < 24 * HOUR)
+
+
 async def refresh_public(models, store, mode, limit, *, candidates=True):
     """One serialized queue per provider. Every HTTP request reserves its own slot."""
     if mode == mc.MODE_OFF or limit <= 0:
@@ -187,7 +193,7 @@ async def refresh_public(models, store, mode, limit, *, candidates=True):
         seen.add(entry.id)
         if mode == mc.MODE_AVAILABLE and entry.provider not in mc.available_probe_providers():
             continue
-        if not approved(entry) or store.provider_in_cooldown(entry.provider):
+        if not approved(entry):
             continue
         rec = store.get(entry.id) or mc.CapabilityRecord(entry.id, entry.provider)
         # Compare wall-clock slots, not elapsed runtime. A 13:00:07 completion
@@ -195,6 +201,8 @@ async def refresh_public(models, store, mode, limit, *, candidates=True):
         if rec.heartbeat_ok and current_profile(rec):
             if rec.heartbeat_at >= next_hour(now) - HOUR:
                 continue
+        elif pending_heartbeat(rec, now):
+            pass  # Finish admission even between discovery slots.
         elif not rec.heartbeat_ok and rec.heartbeat_at:
             # Failed at 13:00 -> eligible at 15:00, even on an odd hour.
             if now < (int(rec.heartbeat_at) // HOUR + 2) * HOUR:
@@ -206,21 +214,30 @@ async def refresh_public(models, store, mode, limit, *, candidates=True):
     counts = defaultdict(int)
     remaining = limit
 
+    def priority(pair):
+        rec, entry = pair
+        # Finish a two-stage check even if the sweep allows just one request.
+        # Otherwise rotate by last attempt across active and recovering IDs.
+        return (not pending_heartbeat(rec, now), max(rec.heartbeat_at, rec.configured_at), entry.id)
+
     async def run(queue):
         nonlocal remaining
-        # Rotate by last attempt. A broken or very large provider cannot monopolize slots.
-        for rec, entry in sorted(queue, key=lambda pair: (not pair[0].heartbeat_ok, pair[0].heartbeat_at)):
+        for index, (rec, entry) in enumerate(queue):
             provider = entry.provider
             cfg = mc.probe_config(provider, entry.id)
-            if not cfg or store.provider_in_cooldown(provider):
+            if store.provider_in_cooldown(provider):
+                counts["cooldown"] += len(queue) - index
+                return
+            if not cfg:
+                counts["missing_config"] += 1
                 continue
             model = mc._strip_provider(entry.id, provider)
-            pending = rec.configured_at > rec.heartbeat_at and now - rec.configured_at < RETRY
-            ready = current_profile(rec) and (rec.heartbeat_ok or pending)
+            ready = (current_profile(rec) and rec.heartbeat_ok) or pending_heartbeat(rec, now)
             prompts = [HEARTBEAT] if ready else [CONFIG, HEARTBEAT]
             async with prober._sem, httpx.AsyncClient() as client:
                 for prompt in prompts:
                     if remaining <= 0:
+                        counts["cycle_limit"] += len(queue) - index
                         return
                     remaining -= 1
                     tokens = mc.probe_max_tokens(model, entry.capabilities, mode)
@@ -239,7 +256,11 @@ async def refresh_public(models, store, mode, limit, *, candidates=True):
                     data, state, detail = await prober._request(
                         client, provider, cfg, model, "/chat/completions", body)
                     if state == mc.AVAIL_UNKNOWN or detail == "provider cooldown":
-                        counts["deferred"] += 1
+                        # No HTTP request was made. Do not steal a sweep slot from
+                        # a different provider whose daily budget is still open.
+                        remaining += 1
+                        counts["deferred"] += len(queue) - index
+                        counts["cooldown" if detail == "provider cooldown" else "budget_blocked"] += len(queue) - index
                         return
                     counts["requests"] += 1
                     answer = mc._message_text(mc._message(data)).strip()
@@ -275,8 +296,7 @@ async def refresh_public(models, store, mode, limit, *, candidates=True):
             await asyncio.sleep(0)
 
     # Start with the provider that has waited longest when the cycle cap is small.
-    ordered = sorted(queues.values(), key=lambda q: min(
-        max(rec.heartbeat_at, rec.configured_at) for rec, _ in q))
+    ordered = sorted((sorted(q, key=priority) for q in queues.values()), key=lambda q: priority(q[0]))
     await asyncio.gather(*(run(q) for q in ordered))
     return dict(counts)
 
