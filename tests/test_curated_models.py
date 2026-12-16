@@ -175,3 +175,46 @@ def test_wordpress_proxy_sends_website_key_server_side():
               "assets/nova-ai.js").read()
     assert "models unavailable" in js
     assert "website-secret" not in php and "website-secret" not in js
+
+
+def test_refresh_cadence_keeps_hourly_budget(monkeypatch):
+    from app.services.model_registry import cycle_probe_limit, refresh_interval_seconds
+    monkeypatch.delenv("CAPABILITY_PROBE_LIMIT", raising=False)
+    monkeypatch.delenv("CAPABILITY_REFRESH_INTERVAL_SECONDS", raising=False)
+    assert refresh_interval_seconds() == 600.0
+    assert cycle_probe_limit(600) == 16       # 16 x 6 = 96/hour, unchanged
+    assert cycle_probe_limit(3600) == 96
+    monkeypatch.setenv("CAPABILITY_REFRESH_INTERVAL_SECONDS", "3600")
+    assert refresh_interval_seconds() == 3600.0
+    monkeypatch.setenv("CAPABILITY_PROBE_LIMIT", "8")
+    assert cycle_probe_limit(600) == 8        # explicit operator cap wins
+
+
+def test_needs_probe_backoff_and_ok_refresh(tmp_path):
+    store = mc.CapabilityStore(path=tmp_path / "store.json")
+    now = time.time()
+    def rec(mid, state, age):
+        r = mc.CapabilityRecord(model_id=mid, provider="x", availability=state,
+                                probed_at=now - age)
+        store.put(r)
+    rec("x/fresh-ok", mc.AVAIL_OK, 3600)
+    rec("x/stale-ok", mc.AVAIL_OK, 13 * 3600)
+    rec("x/quota", mc.AVAIL_QUOTA, 3600)
+    rec("x/quota-old", mc.AVAIL_QUOTA, 7 * 3600)
+    rec("x/missing", mc.AVAIL_MISSING, 3600)
+    rec("x/error", mc.AVAIL_ERROR, 600)
+    rec("x/error-old", mc.AVAIL_ERROR, 3600)
+    assert not store.needs_probe("x/fresh-ok")
+    assert store.needs_probe("x/stale-ok")     # re-verify before 24h expiry
+    assert not store.needs_probe("x/quota")    # no budget burn on dead quota
+    assert store.needs_probe("x/quota-old")
+    assert not store.needs_probe("x/missing")
+    assert not store.needs_probe("x/error")
+    assert store.needs_probe("x/error-old")
+    assert store.needs_probe("x/never-seen")
+
+
+def test_probe_prompt_is_minimal():
+    # Reasoning models burned the token budget on the old capability-JSON
+    # prompt and returned empty text; the probe only proves HTTP-200 chat.
+    assert mc.CAPABILITY_PROMPT == "Reply with exactly: OK"

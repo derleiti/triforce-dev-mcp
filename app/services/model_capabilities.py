@@ -284,11 +284,29 @@ class CapabilityStore:
     def all(self) -> List[CapabilityRecord]:
         return list(self._records.values())
 
+    # Retry backoff per failure class: quota/auth/missing providers will
+    # not heal within minutes, and re-probing them every cycle burns the
+    # daily budget that free models need. Transient errors retry sooner.
+    RETRY_BACKOFF_SECONDS = {
+        AVAIL_QUOTA: 6 * 3600,
+        AVAIL_UNAUTHORISED: 6 * 3600,
+        AVAIL_MISSING: 24 * 3600,
+        AVAIL_RATE_LIMITED: 1800,
+        AVAIL_ERROR: 1800,
+    }
+
     def needs_probe(self, model_id: str) -> bool:
         rec = self._records.get(model_id)
-        return rec is None or rec.effective_availability() == AVAIL_UNKNOWN or (
-            rec.effective_availability() == AVAIL_OK and
-            (not rec.probed_at or time.time() - rec.probed_at >= 24 * 3600))
+        if rec is None or not rec.probed_at:
+            return True
+        age = time.time() - max(rec.probed_at, rec.runtime_at)
+        state = rec.effective_availability()
+        if state == AVAIL_OK:
+            # Refresh at half the 24h evidence TTL so a curated model is
+            # re-verified before it drops out of the list.
+            return age >= 12 * 3600
+        raw = rec.runtime_availability if rec.runtime_at >= rec.probed_at else rec.availability
+        return age >= self.RETRY_BACKOFF_SECONDS.get(raw, 1800)
 
     def provider_in_cooldown(self, provider: str) -> bool:
         return time.time() < self._provider_cooldowns.get(provider, 0)
@@ -553,12 +571,12 @@ def _auth_headers(provider: str, key: str) -> Dict[str, str]:
 
 # Self-description is deliberately not capability evidence. Ask the model
 # for its own report, then independently verify supported response types.
-CAPABILITY_PROMPT = (
-    "Return only a JSON object with a capabilities array. List ONLY features "
-    "you believe this exact deployed API model supports, not external tools: "
-    + ", ".join(ALL_CAPABILITIES)
-    + ". If uncertain, omit it. Example: {\"capabilities\":[\"chat\"]}."
-)
+# Minimal availability prompt. The old capability-JSON prompt made
+# reasoning models spend the whole token budget thinking and return
+# empty text (measured: mistral/nvidia/openrouter "empty text output"),
+# so healthy models never entered the curated list. Declared metadata
+# already carries capabilities; the probe only proves HTTP-200 chat.
+CAPABILITY_PROMPT = "Reply with exactly: OK"
 
 def reported_capabilities(text: str) -> List[str]:
     try:
@@ -703,7 +721,7 @@ class ModelProber:
         native_text_only = cfg["style"] in ("gemini", "ollama") or provider == "openai"
         path = "/messages" if anthropic else "/chat/completions"
         def chat_body(content):
-            return {"model": model, "max_tokens": 128 if self._mode == MODE_AVAILABLE else 384,
+            return {"model": model, "max_tokens": 256 if self._mode == MODE_AVAILABLE else 384,
                     "messages": [{"role": "user", "content": content}]}
 
         async with self._sem, self._locks.setdefault(provider, asyncio.Lock()):
