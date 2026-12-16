@@ -49,9 +49,9 @@ async def check_admin(identity):
 
 
 OWNER = "admin@ailinux.me"
-ISSUER = "https://api.ailinux.me"
+ISSUER = "https://api.ailinux.me/triforce-oauth"
 PATH = "/v1/mcp/triforce"
-RESOURCE = ISSUER + PATH
+RESOURCE = "https://api.ailinux.me" + PATH
 DIRECTORY = Path.home() / ".local/state/triforce-dev-oauth"
 ACCESS_TTL = 900
 REFRESH_TTL = 90 * 86400

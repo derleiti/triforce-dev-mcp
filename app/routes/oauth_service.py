@@ -88,8 +88,9 @@ def allowed(uri):
 
 
 @router.get("/.well-known/oauth-authorization-server")
+@router.get("/.well-known/oauth-authorization-server/triforce-oauth")
 async def oauth_metadata(request: Request):
-    base = auth.ISSUER
+    base = auth.ISSUER if request.url.path.endswith("/triforce-oauth") else "https://api.ailinux.me"
     return {
         "issuer": base,
         "authorization_response_iss_parameter_supported": True,
@@ -107,6 +108,7 @@ async def oauth_metadata(request: Request):
 
 @router.get("/.well-known/oauth-protected-resource")
 @router.get("/.well-known/oauth-protected-resource/v1/mcp/triforce")
+@router.get("/triforce-oauth/.well-known/oauth-protected-resource/v1/mcp/triforce")
 async def resource_metadata():
     return {
         "resource": auth.RESOURCE,
@@ -243,7 +245,7 @@ def origin(request, expected):
 
 @router.post("/authorize/{provider}")
 async def login(provider: str, request: Request):
-    origin(request, "https://ailinux.me" if provider == "wordpress" else auth.ISSUER)
+    origin(request, "https://ailinux.me" if provider == "wordpress" else "https://api.ailinux.me")
     form = await request.form()
     pending = auth.consume(request.cookies.get(COOKIE, ""), "pending")
     nonce = pending.pop("nonce")
@@ -284,7 +286,7 @@ async def login(provider: str, request: Request):
 
 @router.post("/consent")
 async def consent(request: Request):
-    origin(request, auth.ISSUER)
+    origin(request, "https://api.ailinux.me")
     form = await request.form()
     data = auth.consume(request.cookies.get(COOKIE, ""), "consent")
     if form.get("csrf") != data.pop("csrf") or not allowed(data["redirect_uri"]):

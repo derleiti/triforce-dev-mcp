@@ -22,8 +22,6 @@ from app.utils.triforce_logging import multi_logger
 def mcp_app(monkeypatch):
     monkeypatch.setattr(mcp, "_mcp_sessions", {})
     monkeypatch.setattr(mcp_auth, "MCP_ALLOW_UNAUTHENTICATED_LOCAL", False)
-    monkeypatch.setattr(mcp_auth, "MCP_AUTH_USER", "test-user")
-    monkeypatch.setattr(mcp_auth, "MCP_AUTH_PASS", "test-password")
     monkeypatch.setenv("MCP_OAUTH_USER", "test-user")
     monkeypatch.setenv("MCP_OAUTH_PASS", "test-password")
     monkeypatch.setattr(multi_logger, "log_mcp", AsyncMock())
