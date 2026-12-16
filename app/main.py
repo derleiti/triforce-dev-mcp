@@ -164,9 +164,10 @@ async def lifespan(app: FastAPI):
     redis_connection = redis.from_url(settings.redis_url, encoding="utf-8", decode_responses=True)
     await FastAPILimiter.init(redis_connection)
 
-    # Start periodic model registry refresh (every hour)
-    from .services.model_registry import registry
-    registry.start_periodic_refresh(interval_seconds=3600.0)
+    # Start periodic model registry refresh (default every 10 minutes,
+    # rotating probe slice; hourly/daily probe budgets unchanged)
+    from .services.model_registry import registry, refresh_interval_seconds
+    registry.start_periodic_refresh(interval_seconds=refresh_interval_seconds())
 
     # Initialize TriStar services
     try:

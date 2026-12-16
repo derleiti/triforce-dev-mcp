@@ -132,6 +132,37 @@ CAPABILITY_TO_ROLE = {
 }
 
 
+def refresh_interval_seconds() -> float:
+    """Model-list refresh cadence (default 10 minutes).
+
+    The cycle only re-probes a rotating slice (oldest evidence first);
+    the per-cycle probe cap scales with the interval so the hourly and
+    daily budgets stay exactly as before.
+    """
+    try:
+        return float(max(60, min(86400, int(
+            os.getenv("CAPABILITY_REFRESH_INTERVAL_SECONDS", "600")))))
+    except ValueError:
+        return 600.0
+
+
+def cycle_probe_limit(interval_seconds: float) -> int:
+    """Probes per cycle, capped so probes/hour never exceed the old 96.
+
+    10-minute cycles probe 16 models each (96/hour, same as the old
+    hourly cycle); daily caps (48/provider, 512 total) still apply in
+    the store, so free quota use does not grow.
+    """
+    raw = os.getenv("CAPABILITY_PROBE_LIMIT", "")
+    if raw:
+        try:
+            return max(0, min(512, int(raw)))
+        except ValueError:
+            pass
+    per_hour = 96
+    return max(1, int(per_hour * max(60.0, interval_seconds) / 3600.0))
+
+
 @dataclass(slots=True)
 class ModelInfo:
     id: str
@@ -342,16 +373,13 @@ class ModelRegistry:
             try:
                 from .model_capabilities import get_store, refresh_capabilities, probe_mode
                 models = await self.refresh_models_now()
-                try:
-                    probe_limit = max(0, min(512, int(os.getenv("CAPABILITY_PROBE_LIMIT", "96"))))
-                except ValueError:
-                    probe_limit = 96
+                probe_limit = cycle_probe_limit(self._refresh_interval)
                 stats = await refresh_capabilities(
                     models, get_store(), mode=probe_mode(),
                     probe_limit=probe_limit, refresh_metadata=True)
                 async with self._lock:
                     self._project_cache()
-                logger.info("Model registry hourly cycle: %s", stats)
+                logger.info("Model registry refresh cycle: %s", stats)
             except Exception as exc:
                 logger.exception("Failed to refresh model registry: %s", exc)
             await asyncio.sleep(self._refresh_interval)
