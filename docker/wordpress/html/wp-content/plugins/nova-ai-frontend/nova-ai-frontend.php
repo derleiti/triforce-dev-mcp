@@ -414,9 +414,16 @@ function nova_proxy_models(WP_REST_Request $r): WP_REST_Response {
     // TriForce is the one source of truth for tier access and free metadata.
     $settings = get_option('nova_ai_settings', []);
     $endpoint = rtrim($settings['api_endpoint'] ?? 'https://api.ailinux.me', '/');
+    // Curated models require login or a scoped app key (no guest catalog).
+    // The website key stays server-side: wp-config constant, environment,
+    // or the nova_ai_settings option. It is never sent to the browser.
+    $website_key = defined('NOVA_AI_WEBSITE_APP_KEY') ? (string) NOVA_AI_WEBSITE_APP_KEY
+        : (getenv('AILINUX_WEBSITE_APP_KEY') ?: (string) ($settings['website_app_key'] ?? ''));
+    $headers = ['Accept' => 'application/json'];
+    if ($website_key !== '') $headers['X-AILinux-App-Key'] = $website_key;
     $resp = wp_remote_get($endpoint . '/v1/client/models', [
         'timeout' => 15,
-        'headers' => ['Accept' => 'application/json'],
+        'headers' => $headers,
     ]);
     if (is_wp_error($resp) || wp_remote_retrieve_response_code($resp) !== 200) {
         return new WP_REST_Response(['models' => [], 'count' => 0, 'error' => 'model_catalog_unavailable'], 502);

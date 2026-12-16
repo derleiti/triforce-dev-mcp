@@ -119,3 +119,59 @@ async def test_copa_ocr_probe_has_priority(monkeypatch, tmp_path):
     assert stats["probed"] == 1
     assert probed == ["mistral/mistral-ocr-latest"]
     assert mc.OCR in store.get("mistral/mistral-ocr-latest").verified_at
+
+
+def test_website_app_key_scoped_and_separate_budget(monkeypatch):
+    monkeypatch.setenv("AI_ADVENTURE_APP_KEY_SHA256",
+                       hashlib.sha256(b"adventure-secret").hexdigest())
+    monkeypatch.setenv("AILINUX_WEBSITE_APP_KEY_SHA256",
+                       hashlib.sha256(b"website-secret").hexdigest())
+    monkeypatch.delenv("AI_ADVENTURE_APP_KEY", raising=False)
+    monkeypatch.delenv("AILINUX_WEBSITE_APP_KEY", raising=False)
+    assert c.resolve_app_key("website-secret") == "ailinux-website"
+    assert c.resolve_app_key("adventure-secret") == "ai-adventure"
+    assert c.resolve_app_key("wrong") is None
+    user_id, tier, is_app = c.resolve_caller(None, None, "website-secret")
+    assert (user_id, is_app) == ("app:ailinux-website", True)
+    # Website key must not unlock CopaOCR entitlement.
+    assert not c.user_has_copa_entitlement(user_id)
+    # Budgets are per app: exhausting website does not block adventure.
+    monkeypatch.setenv("AILINUX_WEBSITE_DAILY_TOKEN_LIMIT", "10")
+    c._app_usage.clear()
+    c.track_app_tokens(10, "ailinux-website")
+    with pytest.raises(HTTPException) as exc:
+        c.check_app_budget("ailinux-website")
+    assert exc.value.status_code == 429
+    c.check_app_budget("ai-adventure")  # separate budget, no raise
+    c._app_usage.clear()
+
+
+@pytest.mark.asyncio
+async def test_models_endpoint_website_key(monkeypatch):
+    monkeypatch.setenv("MISTRAL_API_KEY", "synthetic")
+    monkeypatch.setenv("AILINUX_WEBSITE_APP_KEY_SHA256",
+                       hashlib.sha256(b"website-secret").hexdigest())
+    monkeypatch.delenv("AILINUX_WEBSITE_APP_KEY", raising=False)
+    rows = [row("mistral/mistral-medium-latest", "mistral"),
+            row("mistral/mistral-ocr-latest", "mistral", caps=("ocr",), verified=("ocr",))]
+    monkeypatch.setattr(c.registry, "list_models", AsyncMock(return_value=rows))
+    monkeypatch.setattr(mc, "get_store", lambda: type("S", (), {"get": lambda self, m: None})())
+    resp = await c.get_client_models(authorization=None, x_user_id=None,
+                                     x_app_key="website-secret")
+    assert resp.app_id == "ailinux-website"
+    assert resp.tier_name == "AILinux Website"
+    assert resp.models == ["mistral/mistral-medium-latest"]  # no OCR entitlement
+    with pytest.raises(HTTPException) as exc:
+        await c.get_client_models(authorization=None, x_user_id=None, x_app_key=None)
+    assert exc.value.status_code == 401
+
+
+def test_wordpress_proxy_sends_website_key_server_side():
+    php = open("docker/wordpress/html/wp-content/plugins/nova-ai-frontend/"
+               "nova-ai-frontend.php").read()
+    assert "X-AILinux-App-Key" in php
+    assert "NOVA_AI_WEBSITE_APP_KEY" in php
+    js = open("docker/wordpress/html/wp-content/plugins/nova-ai-frontend/"
+              "assets/nova-ai.js").read()
+    assert "models unavailable" in js
+    assert "website-secret" not in php and "website-secret" not in js
