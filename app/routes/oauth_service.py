@@ -1,9 +1,11 @@
 """Browser-mediated authorization for the dedicated Dev MCP resource."""
 
 import json
+import logging
 import os
 import re
 import secrets
+from collections import defaultdict
 from html import escape
 from pathlib import Path
 from urllib.parse import urlencode
@@ -15,6 +17,7 @@ from starlette.concurrency import run_in_threadpool
 
 from ..services import dev_oauth as auth
 
+logger = logging.getLogger("ailinux.oauth")
 router = APIRouter(tags=["OAuth 2.0"])
 COOKIE = "__Host-triforce-login"
 HEADERS = {
@@ -146,23 +149,48 @@ def bind(response, token):
     return response
 
 
+def _reject_authorize(reason: str):
+    """Log rejection category without parameter values or secrets."""
+    logger.warning("authorize_rejected reason=%s", reason)
+    raise HTTPException(400, "Invalid authorization request")
+
+
 @router.get("/authorize")
 async def authorize(request: Request):
     q = request.query_params
+    # Count occurrences. Identical resource/scope duplicates are tolerated;
+    # any other duplicate (identical or differing) is rejected. Differing
+    # resource/scope values are also rejected.
+    counts = defaultdict(list)
+    for key, value in q.multi_items():
+        counts[key].append(value)
+    for key, values in counts.items():
+        if len(values) > 1:
+            if key in ("resource", "scope"):
+                if len(set(values)) > 1:
+                    _reject_authorize("duplicate_param")
+                # else: identical, treat as single
+            else:
+                _reject_authorize("duplicate_param")
+
     uri = q.get("redirect_uri", "")
     challenge = q.get("code_challenge", "")
-    if (
-        len(q) != len(q.multi_items())
-        or not allowed(uri)
-        or q.get("client_id") != "tf-" + auth.digest(uri)
-        or q.get("response_type") != "code"
-        or q.get("scope", "mcp") != "mcp"
-        or not 1 <= len(q.get("state", "")) <= 1024
-        or q.get("resource", auth.RESOURCE) != auth.RESOURCE
-        or q.get("code_challenge_method") != "S256"
-        or not re.fullmatch("[a-zA-Z0-9_-]{43}", challenge)
-    ):
-        raise HTTPException(400, "Invalid authorization request")
+    if not allowed(uri):
+        _reject_authorize("redirect_not_allowed")
+    if q.get("client_id") != "tf-" + auth.digest(uri):
+        _reject_authorize("client_id_mismatch")
+    if q.get("response_type") != "code":
+        _reject_authorize("bad_response_type")
+    if q.get("scope", "mcp") != "mcp":
+        _reject_authorize("bad_scope")
+    if not 1 <= len(q.get("state", "")) <= 1024:
+        _reject_authorize("bad_state")
+    if q.get("resource", auth.RESOURCE) != auth.RESOURCE:
+        _reject_authorize("bad_resource")
+    if q.get("code_challenge_method") != "S256":
+        _reject_authorize("bad_pkce")
+    if not re.fullmatch("[a-zA-Z0-9_-]{43}", challenge):
+        _reject_authorize("bad_pkce")
     nonce = secrets.token_urlsafe(32)
     data = dict(
         client_id=q["client_id"],

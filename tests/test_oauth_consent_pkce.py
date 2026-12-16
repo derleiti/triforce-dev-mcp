@@ -4,7 +4,7 @@ import asyncio
 import re
 import time
 from types import SimpleNamespace
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlsplit, urlencode
 
 import jwt
 import pytest
@@ -373,3 +373,81 @@ def test_wordpress_uid_string_from_transient(monkeypatch):
         with pytest.raises(HTTPException) as exc:
             asyncio.run(auth.wordpress("check", {"ticket": "x"}))
         assert exc.value.status_code == 503
+
+
+def test_identical_resource_duplicate_accepted(client):
+    q = params(client)
+    # Identical resource appears twice (Muse embeds it + client appends it)
+    pairs = list(q.items()) + [("resource", auth.RESOURCE)]
+    url = "/authorize?" + urlencode(pairs)
+    response = client.get(url)
+    assert response.status_code == 200
+    assert "Anmelden" in response.text
+
+
+def test_identical_scope_duplicate_accepted(client):
+    q = params(client)
+    q["scope"] = "mcp"
+    pairs = list(q.items()) + [("scope", "mcp")]
+    url = "/authorize?" + urlencode(pairs)
+    response = client.get(url)
+    assert response.status_code == 200
+
+
+def test_differing_resource_duplicate_rejected(client):
+    q = params(client)
+    pairs = list(q.items()) + [("resource", "https://evil.example")]
+    url = "/authorize?" + urlencode(pairs)
+    response = client.get(url)
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Invalid authorization request"
+
+
+def test_differing_scope_duplicate_rejected(client):
+    q = params(client)
+    q["scope"] = "mcp"
+    pairs = list(q.items()) + [("scope", "other")]
+    url = "/authorize?" + urlencode(pairs)
+    response = client.get(url)
+    assert response.status_code == 400
+
+
+def test_identical_state_duplicate_rejected(client):
+    q = params(client)
+    pairs = list(q.items()) + [("state", q["state"])]
+    url = "/authorize?" + urlencode(pairs)
+    response = client.get(url)
+    assert response.status_code == 400
+
+
+def test_existing_negatives_still_400(client):
+    base = params(client)
+    # redirect that fails allowed() (own domain)
+    bad = dict(base)
+    bad["redirect_uri"] = "https://api.ailinux.me/cb"
+    bad["client_id"] = "tf-" + auth.digest(bad["redirect_uri"])
+    assert client.get("/authorize", params=bad).status_code == 400
+    # unknown client_id
+    bad = dict(base)
+    bad["client_id"] = "tf-unknown"
+    assert client.get("/authorize", params=bad).status_code == 400
+    # plain PKCE
+    bad = dict(base)
+    bad["code_challenge_method"] = "plain"
+    assert client.get("/authorize", params=bad).status_code == 400
+    # missing PKCE method
+    bad = dict(base)
+    del bad["code_challenge_method"]
+    assert client.get("/authorize", params=bad).status_code == 400
+    # bad scope
+    bad = dict(base)
+    bad["scope"] = "mcp offline_access"
+    assert client.get("/authorize", params=bad).status_code == 400
+    # wrong resource
+    bad = dict(base)
+    bad["resource"] = "https://other.example"
+    assert client.get("/authorize", params=bad).status_code == 400
+    # missing state
+    bad = dict(base)
+    del bad["state"]
+    assert client.get("/authorize", params=bad).status_code == 400
