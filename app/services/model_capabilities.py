@@ -306,6 +306,12 @@ class CapabilityStore:
             # re-verified before it drops out of the list.
             return age >= 12 * 3600
         raw = rec.runtime_availability if rec.runtime_at >= rec.probed_at else rec.availability
+        detail = (rec.availability_detail or "").lower()
+        # Permanent request-shape failures (HTTP 400), cold-start timeouts
+        # and reasoning-only empty answers do not heal in 30 minutes;
+        # re-probing them every cycle burns the budget free models need.
+        if raw == AVAIL_ERROR and detail.startswith(("http 400", "timeout", "readtimeout", "empty text", "reasoning only")):
+            return age >= 6 * 3600
         return age >= self.RETRY_BACKOFF_SECONDS.get(raw, 1800)
 
     def provider_in_cooldown(self, provider: str) -> bool:
@@ -494,6 +500,14 @@ def classify_http_status(status: int, body: str = "") -> tuple[str, str]:
         return AVAIL_UNAUTHORISED, f"HTTP {status}"
     if status == 404:
         return AVAIL_MISSING, "HTTP 404 - model not offered by provider"
+    if status == 410:
+        # Ollama cloud retires models with 410 Gone; that is a missing
+        # model (24h backoff), not a transient error (30min re-probe).
+        return AVAIL_MISSING, "HTTP 410 - model retired by provider"
+    if 400 <= status < 500 and any(marker in text for marker in (
+            "model not found", "not offered", "does not exist",
+            "unknown model", "no such model", "model_not_found")):
+        return AVAIL_MISSING, f"HTTP {status} - model not offered by provider"
     if status == 402:
         return AVAIL_QUOTA, "HTTP 402 payment required"
     if status == 429:
@@ -505,7 +519,11 @@ def classify_http_status(status: int, body: str = "") -> tuple[str, str]:
     if 400 <= status < 500 and any(marker in text for marker in QUOTA_MARKERS):
         # Anthropic answers an exhausted balance with 400, not 402/429.
         return AVAIL_QUOTA, f"HTTP {status} - credit balance or quota exhausted"
-    return AVAIL_ERROR, f"HTTP {status}"
+    snippet = re.sub(r"\s+", " ", (body or "")).strip()[:160]
+    # Keep a short provider message so permanent 400s (wrong endpoint,
+    # gated model, unsupported parameter) are diagnosable from the store
+    # instead of an opaque "HTTP 400". Bodies never contain our key.
+    return AVAIL_ERROR, f"HTTP {status}" + (f" - {snippet}" if snippet else "")
 
 
 # ── Stage 2: empirical probing ───────────────────────────────────────────────
@@ -527,6 +545,24 @@ PROBE_ENDPOINTS: Dict[str, Dict[str, Any]] = {
     "together": {"base": "https://api.together.xyz/v1", "env": "TOGETHER_API_KEY", "style": "openai"},
     "fireworks": {"base": "https://api.fireworks.ai/inference/v1", "env": "FIREWORKS_API_KEY", "style": "openai"},
 }
+
+def probeable_capabilities(caps) -> bool:
+    """True when a chat/embedding/OCR probe can prove this model.
+
+    Audio/TTS, moderation and vision-only entries (Whisper, Orpheus,
+    Voxtral-TTS, ResNet, Llama-Guard) answered chat probes with HTTP 400
+    or timeouts and burned budget; they need dedicated endpoints.
+    Reasoning/code/tool hints imply a chat model even without an
+    explicit chat capability from the heuristic.
+    """
+    caps = set(caps or [])
+    if caps & {EMBEDDING, OCR} and CHAT not in caps:
+        return True
+    if CHAT not in caps and caps & {AUDIO_IN, AUDIO_OUT, SPEECH_TO_TEXT,
+                                    TEXT_TO_SPEECH, MODERATION, VISION,
+                                    IMAGE_GEN, VIDEO_GEN, "audio"}:
+        return False
+    return bool(caps & {CHAT, CODE, REASONING, TOOLS, "function_calling"})
 
 def probe_config(provider: str, model_id: str) -> dict | None:
     base = PROBE_ENDPOINTS.get(provider)
@@ -611,6 +647,42 @@ def _message(data):
                 "tool_calls": [{"function": {"name": b.get("name"), "arguments": b.get("input")}} for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"]}
     return {}
 
+def _message_text(msg) -> str:
+    """Answer text from str content or OpenAI-style content parts."""
+    if not isinstance(msg, dict):
+        return ""
+    content = msg.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(str(part.get("text", "")) for part in content
+                       if isinstance(part, dict)
+                       and part.get("type") in ("text", "output_text"))
+    return ""
+
+def _reasoning_text(msg) -> str:
+    if not isinstance(msg, dict):
+        return ""
+    for key in ("reasoning_content", "reasoning"):
+        value = msg.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return ""
+
+# Reasoning families spend the whole probe budget thinking before any
+# answer text appears (measured empty-text failures on Mistral GLM,
+# Groq/NVIDIA/OpenRouter gpt-oss/nemotron). Give them headroom; the
+# minimal prompt keeps actual usage near zero for healthy models.
+REASONING_NAME_TOKENS = ("reasoning", "thinking", "gpt-oss", "glm", "qwq",
+                         "deepseek-r", "nemotron", "minimax", "inkling")
+
+def probe_max_tokens(model_id: str, hints, mode: str) -> int:
+    base = 256 if mode == MODE_AVAILABLE else 384
+    name = model_id.lower()
+    if REASONING in hints or any(token in name for token in REASONING_NAME_TOKENS):
+        return 1024
+    return base
+
 def _valid_embedding(data):
     try:
         values = data["data"][0]["embedding"]
@@ -679,7 +751,7 @@ class ModelProber:
                     if not isinstance(code, int):
                         code = 502
                     state, detail = classify_http_status(code, str(err))
-                    if code in (401, 402, 429) or state in (AVAIL_QUOTA, AVAIL_UNAUTHORISED):
+                    if code in (401, 402) or state == AVAIL_QUOTA:
                         self._blocked[provider] = state
                         if self._store is not None:
                             self._store.defer_provider(provider, HEALTH_TTL_SECONDS.get(state, 300))
@@ -696,7 +768,11 @@ class ModelProber:
                         if item.get("type") == "message" for p in item.get("content", [])
                         if p.get("type") in ("text", "output_text"))}}]}
                 return data, AVAIL_OK, ""
-            if r.status_code in (401, 402, 429) or state in (AVAIL_QUOTA, AVAIL_UNAUTHORISED):
+            # Only account-wide failures defer the whole provider. A 403
+            # is per-model gating (Cloudflare) and a 429 rate limit is
+            # per-model on free pools (OpenRouter); deferring the provider
+            # for those blocked every healthy model behind one bad one.
+            if r.status_code in (401, 402) or state == AVAIL_QUOTA:
                 self._blocked[provider] = state
                 if self._store is not None:
                     delay = HEALTH_TTL_SECONDS.get(state, 300)
@@ -706,7 +782,9 @@ class ModelProber:
                         pass
                     self._store.defer_provider(provider, delay)
             return None, state, detail
-        except (httpx.TimeoutException, httpx.RequestError, ValueError, TypeError, AttributeError) as exc:
+        except httpx.TimeoutException:
+            return None, AVAIL_ERROR, "timeout"
+        except (httpx.RequestError, ValueError, TypeError, AttributeError) as exc:
             return None, AVAIL_ERROR, type(exc).__name__
 
     async def probe(self, model_id: str, provider: str) -> ProbeResult:
@@ -721,7 +799,8 @@ class ModelProber:
         native_text_only = cfg["style"] in ("gemini", "ollama") or provider == "openai"
         path = "/messages" if anthropic else "/chat/completions"
         def chat_body(content):
-            return {"model": model, "max_tokens": 256 if self._mode == MODE_AVAILABLE else 384,
+            return {"model": model,
+                    "max_tokens": probe_max_tokens(model_id, hints, self._mode),
                     "messages": [{"role": "user", "content": content}]}
 
         async with self._sem, self._locks.setdefault(provider, asyncio.Lock()):
@@ -753,18 +832,22 @@ class ModelProber:
                         result.availability, result.detail = AVAIL_ERROR, "invalid embedding output"
                     return result
 
-                if not hints & {CHAT, VISION, CODE, REASONING, TOOLS, "function_calling"}:
+                if not probeable_capabilities(hints):
                     result.detail = "dedicated modality endpoint not implemented"
                     return result
                 data, state, detail = await self._request(client, provider, cfg, model, path, chat_body(CAPABILITY_PROMPT))
                 result.attempted = state != AVAIL_UNKNOWN
                 result.availability, result.detail = state, detail
                 msg = _message(data)
-                text = msg.get("content") if isinstance(msg, dict) else None
+                text = _message_text(msg)
                 if state != AVAIL_OK:
                     return result
-                if not isinstance(text, str) or not text.strip():
-                    result.availability, result.detail = AVAIL_ERROR, "empty text output"
+                if not text.strip():
+                    # Reasoning-only output proves inference ran but no
+                    # answer arrived; keep it distinct from a dead model.
+                    detail = ("reasoning only, no answer text"
+                              if _reasoning_text(msg) else "empty text output")
+                    result.availability, result.detail = AVAIL_ERROR, detail
                     return result
                 result.capabilities.add(CHAT)
                 result.reported = reported_capabilities(text)
@@ -783,7 +866,7 @@ class ModelProber:
                               if anthropic else [{"type": "image_url", "image_url": {"url": uri}}])
                     blocks.append({"type": "text", "text": "What color is the square? Reply only RED, GREEN, BLUE or YELLOW."})
                     data, state, _ = await self._request(client, provider, cfg, model, path, chat_body(blocks))
-                    answer = str(_message(data).get("content") or "").strip().upper().strip(".")
+                    answer = _message_text(_message(data)).strip().upper().strip(".")
                     if state == AVAIL_OK and answer == expected:
                         result.capabilities.add(VISION)
                 if candidates & {TOOLS, "function_calling"} and provider not in self._blocked:
@@ -942,7 +1025,7 @@ async def refresh_capabilities(
         if mode == MODE_FREE and provider == "ollama":
             stats["skipped_probe"] += 1
             continue
-        supported_probe = bool(set(record.capabilities) & {CHAT, VISION, CODE, REASONING, TOOLS, "function_calling", EMBEDDING, OCR})
+        supported_probe = probeable_capabilities(record.capabilities)
         if mode == MODE_AVAILABLE and provider == "openrouter" and not mid.endswith(":free"):
             # No paid OpenRouter overage: only zero-priced variants are probed
             # or served through the curated list.
