@@ -379,6 +379,9 @@ def is_internal_full_request(request) -> bool:
     """
     if request is None:
         return False
+    from .mcp_auth import _is_public_guest_mcp_path
+    if _is_public_guest_mcp_path(getattr(getattr(request, "url", None), "path", "")):
+        return False
     if _is_authenticated_full(request):
         return True
     try:
@@ -485,9 +488,6 @@ def _is_authenticated_request(request) -> bool:
 #   * identities listed in ADMIN_EMAIL / ADMIN_USER_IDS /
 #     TRIFORCE_OWNER_ALLOWLIST (comma-separated, read at call time so the
 #     owner can allowlist a service identity without a code change),
-#   * the server-side MCP owner credential itself (Basic auth or an OAuth
-#     token issued to MCP_OAUTH_USER); full-scope OAuth tokens and internal
-#     callers already qualify via internal_full before this check.
 # A self-registered member (human_member, any tier incl. pro) qualifies via
 # none of these and stays on the global/workspace surface.
 _OWNER_ALLOWLIST_ENVS = ("ADMIN_EMAIL", "ADMIN_USER_IDS", "TRIFORCE_OWNER_ALLOWLIST")
@@ -514,14 +514,6 @@ def is_trusted_integration_request(request) -> bool:
         return True
     user = str(getattr(state, "mcp_auth_user", "") or "").strip().lower()
     if user and user in _owner_allowlist():
-        return True
-    method = str(getattr(state, "mcp_auth_method", "") or "").strip().lower()
-    owner_credential_user = (os.environ.get("MCP_OAUTH_USER") or "").strip().lower()
-    if (
-        owner_credential_user
-        and method in {"basic", "bearer", "query"}
-        and secrets.compare_digest(user, owner_credential_user)
-    ):
         return True
     return False
 

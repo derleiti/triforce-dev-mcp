@@ -95,7 +95,7 @@ async def test_bearer_authentication_without_write_scopes_is_not_full_access(mon
 
 
 @pytest.mark.asyncio
-async def test_existing_admin_bearer_still_gets_full_access(monkeypatch):
+async def test_existing_admin_bearer_does_not_elevate_workspace(monkeypatch):
     monkeypatch.setattr(mcp_auth, 'MCP_AUTH_USER', 'user')
     monkeypatch.setattr(mcp_auth, 'MCP_AUTH_PASS', 'pass')
     monkeypatch.setattr(mcp_auth, 'is_valid_token', lambda token: token == 'admin-token')
@@ -103,7 +103,7 @@ async def test_existing_admin_bearer_still_gets_full_access(monkeypatch):
     request = _build_request('/v1/mcp', '172.18.0.5', {'Authorization': 'Bearer admin-token'})
     assert await mcp_auth.require_mcp_auth(request) == 'oauth_client'
     assert request.state.mcp_auth_method == 'bearer'
-    assert request.state.mcp_auth_full_access is True
+    assert request.state.mcp_auth_full_access is False
 
 
 @pytest.mark.asyncio
@@ -180,7 +180,7 @@ def test_auth_middleware_defers_mcp_bearer_to_dual_auth_dependency(monkeypatch):
     assert response.json() == {
         "user": "admin@example.test",
         "method": "jwt",
-        "full": True,
+        "full": False,
     }
 
 

@@ -39,11 +39,16 @@ def transport(app):
     return ASGITransport(app=app, client=("203.0.113.20", 12345))
 
 
-def owner_transport(app):
-    # internal_full (owner/dev) profile: loopback source, as on the server
-    # itself or through the authenticated dev MCP.  Plain basic auth from
-    # an external address is authenticated but NOT full access.
-    return ASGITransport(app=app, client=("127.0.0.1", 12345))
+@pytest.fixture
+def dev_headers(tmp_path, monkeypatch):
+    from app.services import dev_oauth as auth
+    monkeypatch.setattr(auth, "DIRECTORY", tmp_path / "private")
+    with auth.transaction() as db:
+        token = auth.save(db, "access", {
+            "identity": {"provider": "google", "email": auth.OWNER},
+            "client_id": "test-client",
+        }, 60, "test-family")
+    return {"Authorization": "Bearer " + token}
 
 
 def rpc(method, params=None, req_id=1):
@@ -202,15 +207,15 @@ async def test_guest_protocol_methods_via_messages_endpoint(mcp_app):
 # Owner: legacy direct-method flow and tools/call both keep working
 # ---------------------------------------------------------------------------
 
-async def test_owner_direct_tool_method_still_executes(mcp_app, monkeypatch):
+async def test_owner_direct_tool_method_still_executes(mcp_app, monkeypatch, dev_headers):
     handler = AsyncMock(return_value={"ok": True, "post_id": 42})
     monkeypatch.setitem(mcp.MCP_HANDLERS, "posts_create", handler)
     async with AsyncClient(
-        transport=owner_transport(mcp_app), base_url="https://test.invalid",
-        auth=("test-user", "test-password"),
+        transport=transport(mcp_app), base_url="https://test.invalid",
+        headers=dev_headers,
     ) as client:
         direct = await client.post(
-            "/v1/mcp", json=rpc("posts_create", {"title": "hello", "status": "draft"})
+            "/v1/mcp/triforce", json=rpc("posts_create", {"title": "hello", "status": "draft"})
         )
         assert direct.status_code == 200, direct.text
         result = direct.json()["result"]
@@ -220,7 +225,7 @@ async def test_owner_direct_tool_method_still_executes(mcp_app, monkeypatch):
 
         handler.reset_mock()
         canonical = await client.post(
-            "/v1/mcp",
+            "/v1/mcp/triforce",
             json=rpc("tools/call", {
                 "name": "posts_create",
                 "arguments": {"title": "hello", "status": "draft"},
@@ -231,16 +236,16 @@ async def test_owner_direct_tool_method_still_executes(mcp_app, monkeypatch):
         handler.assert_awaited_once_with({"title": "hello", "status": "draft"})
 
 
-async def test_owner_protocol_methods_still_work(mcp_app):
+async def test_owner_protocol_methods_still_work(mcp_app, dev_headers):
     async with AsyncClient(
-        transport=owner_transport(mcp_app), base_url="https://test.invalid",
-        auth=("test-user", "test-password"),
+        transport=transport(mcp_app), base_url="https://test.invalid",
+        headers=dev_headers,
     ) as client:
-        init = await client.post("/v1/mcp", json=rpc("initialize", {"protocolVersion": "2024-11-05"}))
+        init = await client.post("/v1/mcp/triforce", json=rpc("initialize", {"protocolVersion": "2024-11-05"}))
         assert init.json()["result"]["protocolVersion"] == "2024-11-05"
-        ping = await client.post("/v1/mcp", json=rpc("ping"))
+        ping = await client.post("/v1/mcp/triforce", json=rpc("ping"))
         assert ping.json()["result"] == {}
-        listing = await client.post("/v1/mcp", json=rpc("tools/list"))
+        listing = await client.post("/v1/mcp/triforce", json=rpc("tools/list"))
         names = {tool["name"] for tool in listing.json()["result"]["tools"]}
         assert "shell" in names
 
@@ -267,12 +272,14 @@ async def test_malformed_method_and_params_are_rejected(mcp_app, monkeypatch):
 
 
 async def test_authenticated_nonfull_direct_tool_method_is_forbidden(mcp_app, monkeypatch):
-    """Authentication alone is not authorization (external basic auth)."""
+    """An authenticated workspace client cannot execute owner tools."""
+    monkeypatch.setattr(mcp_auth, "is_valid_token", lambda token: token == "workspace")
+    monkeypatch.setattr(mcp_auth, "get_token_metadata", lambda token: {"user":"member"})
     handler = AsyncMock(return_value={"ok": True})
     monkeypatch.setitem(mcp.MCP_HANDLERS, "posts_create", handler)
     async with AsyncClient(
         transport=transport(mcp_app), base_url="https://test.invalid",
-        auth=("test-user", "test-password"),
+        headers={"Authorization":"Bearer workspace"},
     ) as client:
         reply = await client.post("/v1/mcp", json=rpc("posts_create", {"title": "t"}))
     assert_tool_forbidden(reply)
@@ -283,67 +290,9 @@ async def test_authenticated_nonfull_direct_tool_method_is_forbidden(mcp_app, mo
 # Chain check: legacy remote endpoint and direct agent endpoints
 # ---------------------------------------------------------------------------
 
-async def test_legacy_remote_tools_call_requires_tool_authorization(mcp_app, monkeypatch):
-    handler = AsyncMock(return_value={"ok": True})
-    monkeypatch.setitem(mcp_remote.TOOL_HANDLERS, "cli-agents_call", handler)
-    payload = rpc("tools/call", {"name": "cli-agents_call", "arguments": {"message": "hi"}})
+@pytest.mark.parametrize("path", ["/_legacy_mcp_disabled", "/mcp/claude", "/mcp/codex", "/mcp/gemini"])
+async def test_removed_routes_reject_even_dev_tokens(mcp_app, dev_headers, path):
     async with AsyncClient(transport=transport(mcp_app), base_url="https://test.invalid") as client:
-        # No credentials: the legacy path is not a public-guest path.
-        guest = await client.post("/_legacy_mcp_disabled", json=payload)
-        assert guest.status_code == 401
-    async with AsyncClient(
-        transport=transport(mcp_app), base_url="https://test.invalid",
-        auth=("test-user", "test-password"),
-    ) as client:
-        # Authenticated but not full access: still forbidden, not executed.
-        reply = await client.post("/_legacy_mcp_disabled", json=payload)
-        assert_tool_forbidden(reply)
-        listing = await client.post("/_legacy_mcp_disabled", json=rpc("tools/list"))
-        names = {tool["name"] for tool in listing.json()["result"]["tools"]}
-        assert "chat" in names
-        assert "cli-agents_call" not in names and "create_post" not in names
-    handler.assert_not_awaited()
-
-    async with AsyncClient(
-        transport=owner_transport(mcp_app), base_url="https://test.invalid",
-        auth=("test-user", "test-password"),
-    ) as client:
-        owner = await client.post("/_legacy_mcp_disabled", json=payload)
-        assert owner.status_code == 200, owner.text
-        assert owner.json()["result"]["isError"] is False
-    handler.assert_awaited_once_with({"message": "hi"})
-
-
-async def test_direct_agent_call_requires_tool_authorization(mcp_app, monkeypatch):
-    from app.services.tristar.agent_controller import agent_controller
-
-    monkeypatch.setattr(
-        agent_controller, "get_agent", AsyncMock(return_value={"name": "claude"})
-    )
-    call_agent = AsyncMock(return_value={"ok": True})
-    monkeypatch.setattr(agent_controller, "call_agent", call_agent)
-
-    async with AsyncClient(
-        transport=transport(mcp_app), base_url="https://test.invalid",
-        auth=("test-user", "test-password"),
-    ) as client:
-        for payload in (
-            rpc("agent/call", {"message": "hi"}),
-            rpc("tools/call", {"name": "agent/call", "arguments": {"message": "hi"}}),
-            rpc("agent/start"),
-        ):
-            reply = await client.post("/mcp/claude", json=payload)
-            assert reply.status_code == 403, reply.text
-            assert reply.json()["error"]["data"]["code"] == "MCP_TOOL_FORBIDDEN"
-        # Read-only agent discovery stays available to authenticated callers.
-        init = await client.post("/mcp/claude", json=rpc("initialize"))
-        assert init.status_code == 200, init.text
-    call_agent.assert_not_awaited()
-
-    async with AsyncClient(
-        transport=owner_transport(mcp_app), base_url="https://test.invalid",
-        auth=("test-user", "test-password"),
-    ) as client:
-        owner = await client.post("/mcp/claude", json=rpc("agent/call", {"message": "hi"}))
-        assert owner.status_code == 200, owner.text
-    call_agent.assert_awaited_once()
+        for method in ("agent/call", "tools/call", "initialize"):
+            reply = await client.post(path, headers=dev_headers, json=rpc(method))
+            assert reply.status_code == 404

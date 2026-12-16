@@ -175,7 +175,7 @@ def test_owner_allowlist_and_owner_credential(monkeypatch):
 
     owner_user = "-".join(["dummy", "owner", "user"])
     monkeypatch.setenv("MCP_OAUTH_USER", owner_user)
-    assert is_tool_allowed("mail_inbox", _request("basic", owner_user), {}) is True
+    assert is_tool_allowed("mail_inbox", _request("basic", owner_user), {}) is False
     assert is_tool_allowed("mail_inbox", _request("basic", "someone-else"), {}) is False
 
 

@@ -19,10 +19,6 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from .mcp_auth import (
     is_valid_token,
-    _validate_credentials,
-    _extract_basic_auth,
-    MCP_AUTH_USER,
-    MCP_AUTH_PASS,
     _is_public_guest_mcp_path,
 )
 
@@ -101,6 +97,7 @@ INTERNAL_SECRET_PATHS = {
 # `/v1/mcp` uses `require_mcp_auth`, which intentionally accepts either a
 # normal MCP credential or a valid AICoder account JWT.
 ROUTE_JWT_AUTH_PATHS = {
+    "/v1/mcp/triforce",  # Dev validates a separate, resource-bound token.
     "/v1/project-memory/sync",
     "/v1/mcp",
     "/v1/mcp/",
@@ -144,6 +141,11 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next: Callable):
         path = request.url.path
+        if path.rstrip("/") in {
+            "/v1/mcp/service", "/mcp/claude", "/mcp/codex", "/mcp/gemini",
+            "/auth/auto", "/auth/create-token", "/auth/tokens",
+        }:
+            return JSONResponse({"detail": "Retired. Connect to /v1/mcp/triforce with OAuth."}, 410)
 
         # Route-owned JWT endpoints validate the account Bearer token in their
         # FastAPI dependency. Do not run that JWT through MCP token validation.
@@ -221,11 +223,6 @@ class AuthMiddleware(BaseHTTPMiddleware):
             logger.debug(f"AUTH_OK | IP: {client_ip} | X-Fwd-Port: {forwarded_port} | Method: public_guest_passthrough")
             return await call_next(request)
 
-        # Check if auth is configured
-        if not MCP_AUTH_USER or not MCP_AUTH_PASS:
-            logger.error(f"AUTH_ERROR | IP: {client_ip} | Reason: auth_not_configured")
-            return self._unauthorized_response(request, "Server authentication not configured")
-
         # Method 0a: X-MCP-Token header (avoids clients overwriting Authorization)
         if x_mcp_token:
             if is_valid_token(x_mcp_token):
@@ -254,18 +251,6 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 logger.warning(f"AUTH_FAIL | IP: {client_ip} | Reason: invalid_bearer")
                 return self._unauthorized_response(request, "Invalid bearer token")
 
-        # Method 2: Basic Auth
-        if auth_header.lower().startswith("basic "):
-            username, password = _extract_basic_auth(request)
-            if _validate_credentials(username, password):
-                logger.debug(f"AUTH_OK | IP: {client_ip} | X-Fwd-Port: {forwarded_port} | Method: basic | User: {username}")
-                return await call_next(request)
-            else:
-                logger.warning(f"AUTH_FAIL | IP: {client_ip} | Reason: invalid_basic")
-                return self._unauthorized_response(request, "Invalid credentials")
-
-        # No auth provided
-        logger.warning(f"AUTH_FAIL | IP: {client_ip} | X-Fwd-Port: {forwarded_port} | Reason: no_credentials | Path: {path}")
         return self._unauthorized_response(request, "Authentication required")
 
     def _unauthorized_response(self, request: Request, detail: str) -> JSONResponse:

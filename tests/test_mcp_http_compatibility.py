@@ -108,31 +108,9 @@ async def test_legacy_sse_post_and_messages_alias(mcp_app, path):
 async def test_protected_endpoints_reject_public_requests(mcp_app, path):
     async with AsyncClient(transport=transport(mcp_app), base_url="https://test.invalid") as client:
         reply = await client.post(path, json=rpc("initialize"))
-        assert reply.status_code == 401
-
-
-@pytest.mark.parametrize("provider", ["claude", "codex", "gemini"])
-async def test_direct_agent_legacy_init_keeps_wire_contract(mcp_app, monkeypatch, provider):
-    from app.services.tristar.agent_controller import agent_controller
-
-    monkeypatch.setattr(agent_controller, "get_agent", AsyncMock(return_value={"name": provider}))
-    async with AsyncClient(
-        transport=transport(mcp_app), base_url="https://test.invalid",
-        auth=("test-user", "test-password"),
-    ) as client:
-        reply = await client.post("/mcp/" + provider, json=rpc("initialize", {
-            "protocolVersion": "2024-11-05",
-        }))
-        assert reply.status_code == 200
-        result = reply.json()["result"]
-        assert result["protocolVersion"] == "2024-11-05"
-        assert result["serverInfo"]["version"] == VERSION
-        assert result["capabilities"] == {"tools": {"listChanged": False}}
-        listing = await client.post("/mcp/" + provider, json=rpc("tools/list"))
-        assert listing.status_code == 200
-        assert {"agent/status", "agent/call"} <= {
-            row["name"] for row in listing.json()["result"]["tools"]
-        }
+        assert reply.status_code == 404
+        authenticated = await client.post(path, auth=("old","password"), json=rpc("initialize"))
+        assert authenticated.status_code == 404
 
 
 async def test_helper_metadata_get_and_head(mcp_app, monkeypatch):
@@ -177,23 +155,8 @@ async def test_aicoder_jwt_discovery_respects_authority(mcp_app, monkeypatch, ro
             assert listing.status_code == 200
             names = {tool["name"] for tool in listing.json()["result"]["tools"]}
             assert {"chat", "models", "aihelper_pair"} <= names
-            assert ("shell" in names) is expected_full
+            assert "shell" not in names  # Admin JWT is not a Dev grant.
         finally:
             assert (await client.delete("/v1/mcp", headers={"Mcp-Session-Id": session})).status_code == 200
         invalid = await client.post("/v1/mcp", headers={"Authorization": "Bearer invalid"}, json=rpc("tools/list"))
         assert invalid.status_code == 401
-
-
-async def test_authenticated_service_bridge_preserves_session_lifecycle(mcp_app):
-    async with AsyncClient(transport=transport(mcp_app), base_url="https://test.invalid",
-                           auth=("test-user", "test-password")) as client:
-        reply = await client.post("/v1/mcp/service", json=rpc("initialize", {"protocolVersion": "2025-11-25"}))
-        assert reply.status_code == 200
-        assert reply.json()["result"]["serverInfo"]["version"] == VERSION
-        session = reply.headers["Mcp-Session-Id"]
-        try:
-            listing = await client.post("/v1/mcp/service", headers={"Mcp-Session-Id": session}, json=rpc("tools/list"))
-            assert listing.status_code == 200
-            assert listing.json()["result"]["tools"]
-        finally:
-            assert (await client.delete("/v1/mcp/service", headers={"Mcp-Session-Id": session})).status_code == 200

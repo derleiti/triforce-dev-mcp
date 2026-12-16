@@ -15,9 +15,7 @@ def _engine(request):
     user = getattr(state, 'mcp_auth_user', None)
     method = getattr(state, 'mcp_auth_method', None)
     full_access = getattr(state, 'mcp_auth_full_access', False) is True
-    direct_operator = method in {'basic', 'jwt'}
-    scoped_oauth_operator = method in {'bearer', 'query'} and full_access
-    if not (direct_operator or scoped_oauth_operator) or not user or user != engine.settings.mcp_oauth_user:
+    if not (method == "dev_oauth" and full_access and user):
         raise PermissionError('episodic history requires authenticated operator credentials')
     if not engine.settings.memory_project_id:
         raise ValueError('TRIFORCE_MEMORY_PROJECT_ID must be configured for MCP history')

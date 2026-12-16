@@ -102,16 +102,8 @@ router = APIRouter(dependencies=[Depends(require_mcp_auth)])
 public_router = APIRouter()
 
 
-def _service_mcp_auth_challenge(request: Request):
-    if str(request.url.path or "").rstrip("/") != "/v1/mcp/service":
-        return None
-    if request.headers.get("Authorization", "").strip() or request.headers.get("X-MCP-Token", "").strip():
-        return None
-    return JSONResponse(
-        status_code=401,
-        content={"detail": "Authentication required"},
-        headers={"WWW-Authenticate": 'Bearer realm="AILinux MCP"'},
-    )
+def _dev_transport(request: Request) -> bool:
+    return request.scope["path"] == "/v1/mcp/triforce"
 
 
 def _mcp_instructions_for_request(request: Request) -> str:
@@ -634,16 +626,8 @@ def _filter_tools_for_client(tools: List[Dict[str, Any]], request: Optional[Requ
 
 @public_router.get("/.well-known/oauth-authorization-server")
 async def oauth_authorization_server_metadata(request: Request) -> JSONResponse:
-    """Public OAuth metadata for MCP client discovery."""
-    base = str(request.base_url).rstrip("/")
-    return JSONResponse({
-        "issuer": base,
-        "authorization_endpoint": f"{base}/authorize",
-        "token_endpoint": f"{base}/token",
-        "response_types_supported": ["code"],
-        "grant_types_supported": ["authorization_code", "refresh_token"],
-        "code_challenge_methods_supported": ["S256"],
-    })
+    from .oauth_service import oauth_metadata
+    return JSONResponse(await oauth_metadata(request))
 
 
 public_oauth_authorization_server_metadata = oauth_authorization_server_metadata
@@ -888,7 +872,7 @@ async def public_mcp_metadata(request: Request) -> Dict[str, Any]:
         "version": VERSION,
         "transport": "streamable-http",
         "endpoint": f"{base}/v1/mcp",
-        "authorization_server": f"{base}/v1/.well-known/oauth-authorization-server",
+        "dev_endpoint": "https://api.ailinux.me/v1/mcp/triforce",
         "protocol_versions": ["2024-11-05", "2025-03-26"],
     }
 
@@ -4575,7 +4559,8 @@ def _store_session_request_state(session: Dict[str, TypingAny], request: Request
 def _restore_session_request_state(session: Dict[str, TypingAny], request: Request) -> None:
     request.state.mcp_auth_user = session.get("auth_user")
     request.state.mcp_auth_method = session.get("auth_method")
-    request.state.mcp_auth_full_access = bool(session.get("auth_full_access", False))
+    # Only workspace sessions are resumable. Dev authorization is per request.
+    request.state.mcp_auth_full_access = False
     request.state.mcp_authority_role = session.get("authority_role")
     request.state.mcp_authority_level = session.get("authority_level")
     request.state.mcp_authority_source = session.get("authority_source")
@@ -4697,13 +4682,17 @@ def _cleanup_old_sessions():
 
 @router.get("/mcp", tags=["MCP"], summary="MCP health check or SSE endpoint")
 @router.get("/mcp/", tags=["MCP"], summary="MCP health check or SSE endpoint")
-@public_router.get("/mcp/service", tags=["MCP"], summary="Authenticated MCP service bridge endpoint")
-@public_router.get("/mcp/service/", tags=["MCP"], summary="Authenticated MCP service bridge endpoint")
+@public_router.get("/mcp/triforce", tags=["MCP"], summary="TriForce Dev MCP")
 async def mcp_health_or_sse(request: Request):
     """MCP transport for machines, setup page for ordinary browser GET requests."""
-    challenge = _service_mcp_auth_challenge(request)
-    if challenge is not None:
-        return challenge
+    if _dev_transport(request):
+        from .oauth_service import landing
+        from ..services.dev_oauth import authenticate
+        accept = request.headers.get("accept", "")
+        if "text/html" in accept and "text/event-stream" not in accept:
+            return landing()
+        await authenticate(request)
+        return Response(status_code=405, headers={"Allow": "POST"})
     await require_mcp_auth(request)
 
     accept_header = request.headers.get("Accept", "")
@@ -5272,8 +5261,7 @@ async def _read_mcp_json_body(request: Request, log: logging.Logger, session_id:
 
 @router.post("/mcp", tags=["MCP"], summary="Unified MCP endpoint (Streamable HTTP + Legacy)")
 @router.post("/mcp/", tags=["MCP"], summary="Unified MCP endpoint (Streamable HTTP + Legacy)")
-@public_router.post("/mcp/service", tags=["MCP"], summary="Authenticated MCP service bridge endpoint")
-@public_router.post("/mcp/service/", tags=["MCP"], summary="Authenticated MCP service bridge endpoint")
+@public_router.post("/mcp/triforce", tags=["MCP"], summary="TriForce Dev MCP")
 async def mcp_unified_endpoint(request: Request):
     """
     Unified MCP Endpoint - Maximum Compatibility
@@ -5300,10 +5288,11 @@ async def mcp_unified_endpoint(request: Request):
     """
     import logging
 
-    challenge = _service_mcp_auth_challenge(request)
-    if challenge is not None:
-        return challenge
-    await require_mcp_auth(request)
+    if _dev_transport(request):
+        from ..services.dev_oauth import authenticate
+        await authenticate(request)
+    else:
+        await require_mcp_auth(request)
 
     _log = logging.getLogger("ailinux.mcp.unified")
     client_ip = request.client.host if request.client else "unknown"
@@ -5311,7 +5300,8 @@ async def mcp_unified_endpoint(request: Request):
     # Get headers
     accept_header = request.headers.get("Accept", "application/json")
     explicit_session_id = request.headers.get("Mcp-Session-Id") or request.headers.get("mcp-session-id")
-    session_id = _logical_transport_session_id(request, explicit_session_id)
+    # Dev is stateless. Never persist or restore its authority via a workspace session.
+    session_id = None if _dev_transport(request) else _logical_transport_session_id(request, explicit_session_id)
 
     wants_streaming = "text/event-stream" in accept_header
 
@@ -5359,6 +5349,8 @@ async def mcp_unified_endpoint(request: Request):
         isinstance(body, list) and any(isinstance(item, dict) and item.get("method") == "initialize" for item in body)
     )
     response_headers: Dict[str, str] = {}
+    if _dev_transport(request):
+        is_initialize = False
     if is_initialize and not session_id:
         session_id = str(uuid.uuid4()).replace("-", "")
     if is_initialize:
@@ -5499,8 +5491,7 @@ async def mcp_streamable_get(request: Request):
 
 @router.delete("/mcp", tags=["MCP"], summary="Terminate MCP session")
 @router.delete("/mcp/", tags=["MCP"], summary="Terminate MCP session")
-@public_router.delete("/mcp/service", tags=["MCP"], summary="Terminate authenticated MCP service session")
-@public_router.delete("/mcp/service/", tags=["MCP"], summary="Terminate authenticated MCP service session")
+@public_router.delete("/mcp/triforce", tags=["MCP"], summary="TriForce Dev MCP")
 async def mcp_delete_session(request: Request):
     """
     Terminate an MCP session.
@@ -5509,9 +5500,10 @@ async def mcp_delete_session(request: Request):
     - Client sends DELETE with Mcp-Session-Id header
     - Server removes session
     """
-    challenge = _service_mcp_auth_challenge(request)
-    if challenge is not None:
-        return challenge
+    if _dev_transport(request):
+        from ..services.dev_oauth import authenticate
+        await authenticate(request)
+        return Response(status_code=405, headers={"Allow": "POST"})
     await require_mcp_auth(request)
 
     session_id = request.headers.get("Mcp-Session-Id") or request.headers.get("mcp-session-id")

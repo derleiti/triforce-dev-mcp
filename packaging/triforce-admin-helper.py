@@ -177,12 +177,13 @@ def config_init() -> None:
         stripped = line.lstrip()
         if stripped and not stripped.startswith("#") and "=" in stripped:
             key = stripped.split("=", 1)[0].strip()
+            if key in {"MCP_OAUTH_USER", "MCP_OAUTH_PASS"}:
+                continue
             if key in SECRET_ENV_KEYS:
                 sanitized.append(f"{key}=")
                 continue
         sanitized.append(line)
     generated = {
-        "MCP_OAUTH_PASS": secrets.token_urlsafe(32),
         "JWT_SECRET": secrets.token_urlsafe(48),
         "TRIFORCE_ADMIN_SECRET": secrets.token_urlsafe(32),
         "DOCKER_WORDPRESS_DB_PASSWORD": secrets.token_urlsafe(32),
