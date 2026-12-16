@@ -251,3 +251,137 @@ async def test_hourly_loop_realigns_after_slow_work(monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         await registry._heartbeat_loop()
     assert ticks == [(72051, True), (75600, False), (79200, True)]
+
+
+@pytest.mark.parametrize("mid,cap", [
+    ("openrouter/scaledown/toolcall:free", "tools_only"),
+    ("openrouter/scaledown/toolcall-fast:free", "tools_only"),
+    ("cloudflare/@cf/cloudflare/clef-2", "decision"),
+    ("cloudflare/@cf/cloudflare/clairic", "field_extraction"),
+    ("cloudflare/@cf/meta/llama-guard-3-8b", "moderation"),
+    ("gemini/gemini-3.8-flash-tts", "audio"),
+    ("gemini/gemini-3-pro-image-preview", "image_gen"),
+])
+def test_contract_overrides_stale_chat(setup, mid, cap):
+    import time
+    from app.services.model_registry import ModelRegistry
+    store = setup[0]
+    entry = ModelInfo(mid, mid.split("/")[0], capabilities=["chat"], free_status="catalog_free")
+    store.put(mc.CapabilityRecord(mid, entry.provider, verified_at={"chat": time.time()}))
+    registry = ModelRegistry()
+    registry._discovery_cache = [entry]
+    registry._project_cache()
+    row = registry._cache[0]
+    assert row.capabilities == [cap] and not row.verified_capabilities
+    assert not mc.probeable_capabilities(row.capabilities)
+    assert not fc.approved(entry)
+
+
+@pytest.mark.parametrize("code,error,reason", [
+    (400, "unsupported parameter private", "unsupported_parameter"),
+    (400, "billing settings", "request_rejected"),
+    (401, "", "authentication_failed"),
+    (402, "", "payment_required"),
+    (403, "API_KEY_SERVICE_BLOCKED", "service_blocked"),
+    (403, "gated", "permission_denied"),
+    (404, "", "route_or_model_missing"),
+    (410, "", "retired"),
+    (422, "field required", "invalid_schema"),
+    (429, "billing page", "rate_limited"),
+    (429, "insufficient_quota", "quota_exhausted"),
+    (503, "", "provider_error"),
+])
+def test_safe_reasons(code, error, reason):
+    state, detail = mc.classify_http_status(code, error + " SECRET")
+    assert "SECRET" not in detail
+    check = fc.check_result(fc.CONFIG, None, state, detail, False)
+    assert check["reason"] == reason and check["http_status"] == code
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("choice,reason", [
+    ({"message": {"content": "OK"}, "finish_reason": "length"}, "output_limit"),
+    ({"message": {"reasoning_content": "SECRET"}}, "reasoning_only"),
+    ({"message": {"content": ""}}, "empty_output"),
+    ({"message": {"refusal": "SECRET"}}, "blocked_output"),
+    ({"message": {"content": "OK"}, "error": {"code": 429}}, "embedded_error"),
+    ({"message": {"content": "wrong"}}, "invalid_heartbeat"),
+])
+async def test_bad_heartbeat_reasons(setup, monkeypatch, choice, reason):
+    store, entry, _, _ = setup
+    responses = [{"choices": [{"message": {"content": CONFIG_OK[1]}}]}, {"choices": [choice]}]
+
+    async def post(*args, **kwargs):
+        return httpx.Response(200, json=responses.pop(0))
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    await fc.refresh_public([entry], store, "available", 8)
+    check = mc.CapabilityStore(store.path).get(entry.id).public_check
+    assert check["stage"] == "heartbeat" and check["reason"] == reason
+    assert check["http_status"] == 200 and not fc.active(entry, store)
+    assert "SECRET" not in store.path.read_text()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name,compact", [
+    ("nvidia/nemotron-3-ultra-550b-a55b", True),
+    ("nvidia/nemotron-3.5-lightning-30b-a3b", True),
+    ("stepfun-ai/step-5-preview", False),
+])
+async def test_nim_probe_parameters(setup, monkeypatch, name, compact):
+    store = setup[0]
+    entry = ModelInfo("nvidia/" + name, "nvidia", capabilities=["chat"], free_endpoint=True)
+    monkeypatch.setenv("CAPABILITY_AVAILABLE_PROVIDERS", "nvidia")
+    monkeypatch.setenv("NVIDIA_PUBLIC_FREE_ENABLED", "true")
+    monkeypatch.setenv("NVIDIA_PUBLIC_FREE_MODEL_IDS", entry.id)
+    monkeypatch.setattr(mc, "probe_config", lambda *a: dict(style="openai", key="test", base="https://example.invalid", env=""))
+    calls = []
+
+    async def post(self, url, json, **kwargs):
+        calls.append(json)
+        return httpx.Response(200, json={"choices": [{"message": {"content": CONFIG_OK[1] if len(calls) == 1 else "OK"}}]})
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    await fc.refresh_public([entry], store, "available", 8)
+    assert len(calls) == 2 and fc.active(entry, store)
+    for i, body in enumerate(calls):
+        assert body.get("chat_template_kwargs") == ({"enable_thinking": False} if compact else None)
+        assert ("response_format" in body) == (compact and i == 0)
+
+
+def test_read_only_operator_report(setup):
+    store = setup[0]
+    for i, detail in enumerate(("HTTP 402 SECRET", "HTTP 429 SECRET", "empty text output SECRET")):
+        store.put(mc.CapabilityRecord(str(i), "test", probed_at=1, availability_detail=detail))
+    rows = list(fc.operator_report(store))
+    assert [r["reason"] for r in rows] == ["payment_required", "limit_unspecified", "empty_output"]
+    assert "SECRET" not in str(rows) and not store.path.exists()
+
+
+@pytest.mark.asyncio
+async def test_stale_private_record_cannot_trigger_chat(setup):
+    store = setup[0]
+    mid = "openrouter/scaledown/toolcall:free"
+    entry = ModelInfo(mid, "openrouter", capabilities=["chat"], free_status="catalog_free")
+    store.put(mc.CapabilityRecord(mid, "openrouter", capabilities=["chat"], source="probed"))
+    stats = await mc.refresh_capabilities([entry], store, mode="available", force=True, refresh_metadata=False)
+    assert stats["skipped_probe"] == 1 and not setup[3]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply,reason", [
+    ({"promptFeedback": {"blockReason": "SAFETY"}}, "blocked_output"),
+    ({"candidates": [{"finishReason": "MAX_TOKENS"}]}, "output_limit"),
+    ({"candidates": [{"content": {"parts": [{"thought": True, "text": "OK"}]}}]}, "reasoning_only"),
+    ({"error": {"code": 200}}, "embedded_error"),
+    ({"error": {"code": 429}}, "rate_limited"),
+    ([], "invalid_response"),
+])
+async def test_native_response_errors(setup, reply, reason):
+    cfg = dict(style="gemini", base="https://example.invalid", key="test", env="")
+    client = SimpleNamespace(post=AsyncMock(return_value=httpx.Response(200, json=reply)))
+    body = {"messages": [{"content": fc.HEARTBEAT}], "max_tokens": 8}
+    data, state, detail = await mc.ModelProber(store=setup[0], mode="available")._request(
+        client, "gemini", cfg, "test", "/chat/completions", body)
+    check = fc.check_result(fc.HEARTBEAT, data, state, detail, False)
+    assert check["reason"] == reason and check["http_status"] == 200

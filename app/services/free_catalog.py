@@ -110,6 +110,9 @@ def is_confirmed_free_gemini(model: str) -> bool:
 
 
 def approved(entry):
+    from .model_registry import dedicated_contract
+    if dedicated_contract(entry.id):
+        return False
     mid, provider = entry.id, entry.provider
     if not mid.startswith(provider + "/") or len(mid) > 250 or entry.free_status == "paid":
         return False
@@ -132,6 +135,41 @@ def active(entry, store):
     rec = store.get(entry.id)
     return bool(rec and getattr(rec, "configured_at", 0) and rec.heartbeat_ok
                 and current_profile(rec) and rec.heartbeat_at >= rec.configured_at and approved(entry))
+
+
+def check_result(prompt, data, state, detail, valid):
+    """Only store controlled labels. Never retain prompts, completions or errors."""
+    stage = "profile" if prompt == CONFIG else "heartbeat"
+    code = 200 if state == mc.AVAIL_OK else None
+    if state != mc.AVAIL_OK:
+        head, _, label = detail.partition(" - ")
+        if head.startswith("HTTP ") and head[5:].isdigit():
+            code = int(head[5:])
+            reason = label.replace(" ", "_")
+        elif detail in ("timeout", "transport_error", "invalid response"):
+            reason = detail.replace(" ", "_")
+        else:
+            reason = "unknown_error"
+    else:
+        choices = data.get("choices") if isinstance(data, dict) else None
+        choice = choices[0] if isinstance(choices, list) and choices else {}
+        finish = str(choice.get("finish_reason") if isinstance(choice, dict) else "").lower()
+        msg = mc._message(data)
+        if finish in ("length", "max_tokens"):
+            reason = "output_limit"
+        elif finish in ("content_filter", "safety", "blocklist", "prohibited_content") or msg.get("refusal"):
+            reason = "blocked_output"
+        elif finish == "error" or (isinstance(choice, dict) and choice.get("error")):
+            reason = "embedded_error"
+        elif msg.get("tool_calls"):
+            reason = "unexpected_tools"
+        elif not msg:
+            reason = "invalid_response"
+        elif not mc._message_text(msg).strip():
+            reason = "reasoning_only" if mc._reasoning_text(msg) else "empty_output"
+        else:
+            reason = "ok" if valid else "invalid_" + stage
+    return dict(stage=stage, http_status=code, reason=reason, checked_at=time.time())
 
 
 async def refresh_public(models, store, mode, limit, *, candidates=True):
@@ -191,6 +229,13 @@ async def refresh_public(models, store, mode, limit, *, candidates=True):
                         tokens = 128 if tokens >= 1024 and not mc.ollama_chat_options(model) else 8
                     body = {"model": model, "messages": [{"role": "user", "content": prompt}],
                             "max_tokens": tokens}
+                    if provider == "nvidia" and model in {
+                        "nvidia/nemotron-3.5-lightning-30b-a3b",
+                        "nvidia/nemotron-3-ultra-550b-a55b",
+                    }:
+                        body["chat_template_kwargs"] = {"enable_thinking": False}
+                        if prompt == CONFIG:
+                            body["response_format"] = {"type": "json_object"}
                     data, state, detail = await prober._request(
                         client, provider, cfg, model, "/chat/completions", body)
                     if state == mc.AVAIL_UNKNOWN or detail == "provider cooldown":
@@ -201,6 +246,8 @@ async def refresh_public(models, store, mode, limit, *, candidates=True):
                     profile = parse_profile(answer) if prompt == CONFIG else None
                     ok = state == mc.AVAIL_OK and (
                         profile is not None if prompt == CONFIG else answer.upper() == "OK")
+                    rec.public_check = check_result(prompt, data, state, detail, ok)
+                    ok = rec.public_check["reason"] == "ok" and ok
                     if ok and prompt == CONFIG:
                         rec.public_profile = profile
                         rec.configured_at = time.time()
@@ -213,8 +260,7 @@ async def refresh_public(models, store, mode, limit, *, candidates=True):
                     rec.probed_at = rec.heartbeat_at
                     rec.availability = state if state != mc.AVAIL_OK or ok else mc.AVAIL_ERROR
                     rec.availability_detail = "" if ok else (
-                        ("configuration" if prompt == CONFIG else "heartbeat") +
-                        ": " + (detail.split(" - ")[0][:40] if state != mc.AVAIL_OK else "invalid output"))
+                        rec.public_check["stage"] + ": " + rec.public_check["reason"])
                     if ok:
                         rec.verified_at["chat"] = rec.probed_at
                         rec.capabilities = sorted(set(entry.capabilities) | {"chat"})
@@ -233,3 +279,42 @@ async def refresh_public(models, store, mode, limit, *, candidates=True):
         max(rec.heartbeat_at, rec.configured_at) for rec, _ in q))
     await asyncio.gather(*(run(q) for q in ordered))
     return dict(counts)
+
+
+def operator_report(store):
+    """Read-only snapshot. No discovery, no provider calls, no stored body excerpts."""
+    from .model_registry import dedicated_contract
+    for rec in sorted(store.all(), key=lambda r: r.model_id):
+        contract = dedicated_contract(rec.model_id)
+        row = dict(id=rec.model_id, provider=rec.provider,
+                   verified=rec.verified_capabilities(),
+                   last_heartbeat=rec.heartbeat_at, heartbeat_ok=rec.heartbeat_ok)
+        if contract:
+            row.update(stage="contract", reason="dedicated_endpoint", capability=contract[0],
+                       verified=[v for v in row["verified"] if v == contract[0]], heartbeat_ok=False)
+        elif rec.public_check:
+            row.update(rec.public_check)
+        else:
+            detail = (rec.availability_detail or "").lower()
+            reason = "unprobed" if not rec.probed_at else "unknown"
+            if rec.probed_at:
+                if detail.startswith("http ") and detail[5:8].isdigit():
+                    code = int(detail[5:8])
+                    row["http_status"] = code
+                    reason = mc.classify_http_status(code, detail)[1].partition(" - ")[2].replace(" ", "_")
+                    if code == 429:
+                        reason = "limit_unspecified"
+                elif detail.startswith(("readtimeout", "timeout")):
+                    reason = "timeout"
+                elif detail.startswith("empty"):
+                    reason = "empty_output"
+                elif detail.startswith("reasoning only"):
+                    reason = "reasoning_only"
+                elif rec.availability == mc.AVAIL_OK:
+                    reason = "previous_ok"
+            row.update(stage="historical", checked_at=rec.probed_at, reason=reason)
+        yield row
+
+
+if __name__ == "__main__":
+    print(json.dumps(list(operator_report(mc.get_store())), indent=2))

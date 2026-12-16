@@ -193,6 +193,7 @@ class CapabilityRecord:
     reported_capabilities: List[str] = field(default_factory=list)
     reported_at: float = 0.0
     # Public admission is independent of private runtime and metadata TTLs.
+    public_check: Dict[str, Any] = field(default_factory=dict)
     public_profile: Dict[str, Any] = field(default_factory=dict)
     configured_at: float = 0.0
     heartbeat_at: float = 0.0
@@ -484,9 +485,9 @@ def capabilities_from_huggingface(pipeline_tag: str) -> List[str]:
 # Substrings that mark an exhausted balance rather than a passing rate limit.
 QUOTA_MARKERS = (
     "insufficient_quota", "credit_balance_exhausted", "no credits remaining",
-    "credit balance is too low", "credit balance", "billing",
-    "exceeded your current quota", "payment required", "quota_exceeded",
-    "out of credits", "plans & billing",
+    "credit balance is too low", "credit balance too low",
+    "exceeded your current quota", "quota_exceeded",
+    "out of credits",
 )
 
 
@@ -501,34 +502,36 @@ def classify_http_status(status: int, body: str = "") -> tuple[str, str]:
     text = (body or "").lower()
     if status == 200:
         return AVAIL_OK, ""
-    if status in (401, 403):
-        return AVAIL_UNAUTHORISED, f"HTTP {status}"
-    if status == 404:
-        return AVAIL_MISSING, "HTTP 404 - model not offered by provider"
+    # Never persist arbitrary response text. A 404 may refer to a route.
+    if status == 401:
+        return AVAIL_UNAUTHORISED, "HTTP 401 - authentication_failed"
+    if status == 403:
+        reason = "service_blocked" if "api_key_service_blocked" in text else "permission_denied"
+        return AVAIL_UNAUTHORISED, "HTTP 403 - " + reason
+    if status == 402:
+        return AVAIL_QUOTA, "HTTP 402 - payment_required"
     if status == 410:
-        # Ollama cloud retires models with 410 Gone; that is a missing
-        # model (24h backoff), not a transient error (30min re-probe).
-        return AVAIL_MISSING, "HTTP 410 - model retired by provider"
-    if 400 <= status < 500 and any(marker in text for marker in (
+        return AVAIL_MISSING, "HTTP 410 - retired"
+    if status == 404:
+        return AVAIL_MISSING, "HTTP 404 - route_or_model_missing"
+    if status >= 500:
+        return AVAIL_ERROR, f"HTTP {status} - provider_error"
+    if 400 <= status < 500 and any(marker in text for marker in QUOTA_MARKERS):
+        return AVAIL_QUOTA, f"HTTP {status} - quota_exhausted"
+    if status == 429:
+        return AVAIL_RATE_LIMITED, "HTTP 429 - rate_limited"
+    if status in (400, 422) and any(marker in text for marker in (
             "model not found", "not offered", "does not exist",
             "unknown model", "no such model", "model_not_found")):
-        return AVAIL_MISSING, f"HTTP {status} - model not offered by provider"
-    if status == 402:
-        return AVAIL_QUOTA, "HTTP 402 payment required"
-    if status == 429:
-        if any(marker in text for marker in QUOTA_MARKERS):
-            return AVAIL_QUOTA, "HTTP 429 - credit balance or quota exhausted"
-        return AVAIL_RATE_LIMITED, "HTTP 429 - rate limited, retry later"
-    if status >= 500:
-        return AVAIL_ERROR, f"HTTP {status} - provider side error"
-    if 400 <= status < 500 and any(marker in text for marker in QUOTA_MARKERS):
-        # Anthropic answers an exhausted balance with 400, not 402/429.
-        return AVAIL_QUOTA, f"HTTP {status} - credit balance or quota exhausted"
-    snippet = re.sub(r"\s+", " ", (body or "")).strip()[:160]
-    # Keep a short provider message so permanent 400s (wrong endpoint,
-    # gated model, unsupported parameter) are diagnosable from the store
-    # instead of an opaque "HTTP 400". Bodies never contain our key.
-    return AVAIL_ERROR, f"HTTP {status}" + (f" - {snippet}" if snippet else "")
+        return AVAIL_MISSING, f"HTTP {status} - model_missing"
+    reason = "request_rejected" if 400 <= status < 500 else "unexpected_status"
+    if "unsupported parameter" in text or "unsupported_parameter" in text:
+        reason = "unsupported parameter"
+    elif "tools" in text and "require" in text:
+        reason = "tools_required"
+    elif "required" in text or "validation error" in text:
+        reason = "invalid_schema"
+    return AVAIL_ERROR, f"HTTP {status} - {reason}"
 
 
 # ── Stage 2: empirical probing ───────────────────────────────────────────────
@@ -673,7 +676,7 @@ def _message_text(msg) -> str:
 def _reasoning_text(msg) -> str:
     if not isinstance(msg, dict):
         return ""
-    for key in ("reasoning_content", "reasoning"):
+    for key in ("reasoning_content", "reasoning", "thinking"):
         value = msg.get(key)
         if isinstance(value, str) and value.strip():
             return value
@@ -753,26 +756,35 @@ class ModelProber:
                                   timeout=self._timeout)
             state, detail = classify_http_status(r.status_code, r.text)
             if state == AVAIL_OK:
-                data = r.json()
+                try:
+                    data = r.json()
+                except ValueError:
+                    return None, AVAIL_ERROR, "HTTP 200 - invalid_response"
                 if not isinstance(data, dict):
-                    return None, AVAIL_ERROR, "invalid response"
+                    return None, AVAIL_ERROR, "HTTP 200 - invalid_response"
                 if data.get("error"):
                     err = data["error"]
                     code = err.get("code") if isinstance(err, dict) else None
-                    if not isinstance(code, int):
-                        code = 502
+                    if type(code) is not int or not 400 <= code <= 599:
+                        return None, AVAIL_ERROR, "HTTP 200 - embedded_error"
                     state, detail = classify_http_status(code, str(err))
                     if code in (401, 402):
                         self._blocked[provider] = state
                         if self._store is not None:
                             self._store.defer_provider(provider, HEALTH_TTL_SECONDS.get(state, 300))
-                    return None, state, detail
+                    return None, state, "HTTP 200 - " + detail.partition(" - ")[2]
                 if style == "gemini":
-                    parts = ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts", [])
-                    data = {"choices": [{"message": {"content": "".join(
-                        str(p.get("text", "")) for p in parts if not p.get("thought"))}}]}
+                    candidate = (data.get("candidates") or [{}])[0]
+                    parts = (candidate.get("content") or {}).get("parts", [])
+                    finish = candidate.get("finishReason")
+                    if (data.get("promptFeedback") or {}).get("blockReason"):
+                        finish = "SAFETY"
+                    data = {"choices": [{"finish_reason": finish, "message": {
+                        "content": "".join(str(p.get("text", "")) for p in parts if not p.get("thought")),
+                        "reasoning": any(p.get("thought") for p in parts) and "present"}}]}
                 elif style == "ollama":
-                    data = {"choices": [{"message": data.get("message", {})}]}
+                    data = {"choices": [{"finish_reason": data.get("done_reason"),
+                                         "message": data.get("message", {})}]}
                 elif provider == "openai" and path == "/responses":
                     data = {"choices": [{"message": {"content": "".join(
                         str(p.get("text", "")) for item in data.get("output", [])
@@ -795,8 +807,10 @@ class ModelProber:
             return None, state, detail
         except httpx.TimeoutException:
             return None, AVAIL_ERROR, "timeout"
-        except (httpx.RequestError, ValueError, TypeError, AttributeError) as exc:
-            return None, AVAIL_ERROR, type(exc).__name__
+        except httpx.RequestError:
+            return None, AVAIL_ERROR, "transport_error"
+        except (ValueError, TypeError, AttributeError, IndexError, KeyError):
+            return None, AVAIL_ERROR, "invalid response"
 
     async def probe(self, model_id: str, provider: str) -> ProbeResult:
         result = ProbeResult()
@@ -998,6 +1012,16 @@ async def refresh_capabilities(
         record = existing or CapabilityRecord(model_id=mid, provider=provider)
         record.provider = provider or record.provider
         record.checked_at = now
+
+        from .model_registry import dedicated_contract
+        contract = dedicated_contract(mid)
+        if contract:
+            record.capabilities = [contract[0]]
+            record.source = "declared"
+            record.verified_at.pop(CHAT, None)
+            store.put(record)
+            stats["skipped_probe"] += 1
+            continue
 
         # Stage 1: declared
         bare = _strip_provider(mid, provider)

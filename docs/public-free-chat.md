@@ -92,3 +92,23 @@ Provider documentation reviewed on 2026-12-16
 * https://openrouter.ai/docs/api/reference/limits
 * https://docs.ollama.com/capabilities/thinking
 * https://developers.cloudflare.com/workers-ai/platform/pricing/
+
+## Diagnose a missing model
+
+Run `python -m app.services.free_catalog` under the service environment for a
+read-only JSON report. It reads the local store and makes no inference requests.
+Historical rows can include old IDs. Compare them with current discovery before
+changing routing. Only the public projection establishes current eligibility.
+
+* `public_check` records the last attempted profile or heartbeat, timestamp,
+  HTTP status when known, and a controlled reason. Deferred checks preserve it.
+* `rate_limited` does not prove a depleted daily quota. Look for an explicit
+  `quota_exhausted`, or investigate `payment_required` separately. The legacy
+  scheduling state groups HTTP 402 with quota errors for backoff only.
+* Check key restrictions for `service_blocked`, model grants for
+  `permission_denied`, and the route and model ID together for HTTP 404.
+* `output_limit`, `reasoning_only`, `blocked_output`, `empty_output` and
+  `invalid_profile` are distinct even on HTTP 200. No completion is logged.
+* Dedicated extraction, decision, moderation, speech, image and tools-only
+  models are excluded from generic chat probes even with old chat evidence.
+  A dedicated label is metadata only. It never grants execution.

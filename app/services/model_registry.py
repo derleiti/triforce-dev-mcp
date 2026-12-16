@@ -262,6 +262,28 @@ def detect_capabilities(model_name: str, supported_methods: List[str] = None) ->
     return list(set(capabilities)), roles, api_method
 
 
+# These endpoints require dedicated input contracts even though their
+# provider catalog lists text output or generateContent.
+_SPECIAL = {
+    "openrouter/scaledown/toolcall-fast:free": ("tools_only", "tool_user"),
+    "openrouter/scaledown/toolcall:free": ("tools_only", "tool_user"),
+    "cloudflare/@cf/meta/llama-guard-3-8b": ("moderation", "content_moderator"),
+    **{"cloudflare/@cf/cloudflare/" + name: ("field_extraction", "extractor")
+       for name in ("clairic", "clairic-flash")},
+    **{"cloudflare/@cf/cloudflare/" + name: ("decision", "decision")
+       for name in ("clef", "clef-2", "clef-flash", "clef-omni")},
+}
+
+
+def dedicated_contract(mid):
+    if mid.startswith("gemini/gemini-"):
+        if re.search(r"-tts(?:-|$)", mid):
+            return "audio", "audio_processor"
+        if re.search(r"-image(?:-|$)", mid):
+            return "image_gen", "image_generator"
+    return _SPECIAL.get(mid)
+
+
 class ModelRegistry:
     def __init__(self) -> None:
         self._settings = get_settings()
@@ -531,6 +553,15 @@ class ModelRegistry:
                                    verified_capabilities=[], reported_capabilities=[])
                      for m in rows}
         self._apply_capability_store(projected)
+        for entry in projected.values():
+            contract = dedicated_contract(entry.id)
+            if contract:
+                cap, role = contract
+                entry.capabilities, entry.roles = [cap], [role]
+                entry.verified_capabilities = [c for c in entry.verified_capabilities if c == cap]
+                entry.reported_capabilities = []
+                if not entry.verified_capabilities:
+                    entry.capability_source = "declared"
         self._cache = sorted(projected.values(), key=self._sort_key)
 
     @staticmethod
@@ -903,6 +934,9 @@ class ModelRegistry:
                     if "vision_analyst" not in roles:
                         roles.append("vision_analyst")
 
+            contract = dedicated_contract(f"gemini/{name}")
+            if contract:
+                capabilities, roles = [contract[0]], [contract[1]]
             models.append(ModelInfo(
                 id=f"gemini/{name}",
                 provider="gemini",
@@ -1509,6 +1543,9 @@ class ModelRegistry:
                 capabilities.append("audio")
                 roles.append("audio_processor")
 
+            contract = dedicated_contract(f"openrouter/{model_id}")
+            if contract:
+                capabilities, roles = [contract[0]], [contract[1]]
             models.append(ModelInfo(
                 id=f"openrouter/{model_id}",
                 provider="openrouter",
@@ -1696,6 +1733,9 @@ class ModelRegistry:
                 # Unknown/specialized Workers AI tasks are not chat-compatible.
                 continue
 
+            contract = dedicated_contract(f"cloudflare/{model_id}")
+            if contract:
+                capabilities, roles = [contract[0]], [contract[1]]
             models.append(ModelInfo(
                 id=f"cloudflare/{model_id}",
                 provider="cloudflare",
