@@ -197,8 +197,6 @@ class FlarumDeleteMcpContractTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(get_tool_handler(name))
         self.assertIsNone(mcp._legacy_direct_tool_handler(name))
         self.assertNotIn(name, {spec["name"] for spec in get_canonical_all_tools()})
-        with self.assertRaisesRegex(ValueError, "Unknown tool"):
-            await mcp.handle_execute_mcp_tool({"tool_name": name, "params": {"post_id": 42}})
         for request in (None, request_for(path="/v1/mcp"), request_for("public_guest"), request_for("jwt")):
             listed = await mcp.handle_tools_list({"inventory": "all"}, request)
             self.assertNotIn(name, {spec["name"] for spec in listed["tools"]})
@@ -213,6 +211,27 @@ class FlarumDeleteMcpContractTest(unittest.IsolatedAsyncioTestCase):
         self.assertIs(tools[name]["annotations"]["destructiveHint"], True)
         self.assertIs(tools[name]["annotations"]["idempotentHint"], False)
         self.assertIn(name, json.dumps(listed["inventories"]))
+
+    async def test_aliases_and_dynamic_wrapper_cannot_reach_generic_dispatch(self):
+        from app.routes import mcp
+
+        name = flarum.FLARUM_DELETE_POST_TOOL
+        with patch.object(mcp, "call_v4_tool", new=AsyncMock()) as v4, patch.object(
+            mcp, "handle_flarum_delete_post", new=AsyncMock()
+        ) as delete:
+            for alias in (name, "flarum.delete.post", "triforce_flarum_delete_post"):
+                arguments = {"tool_name": alias, "params": {"post_id": "synthetic-sensitive-input"}}
+                with self.assertRaisesRegex(ValueError, "dedicated tools/call"):
+                    await mcp.handle_execute_mcp_tool(arguments)
+                call = {"name": "execute_mcp_tool", "arguments": arguments}
+                self.assertEqual(mcp._mcp_protocol_log_params("tools/call", call), {"name": "execute_mcp_tool"})
+                self.assertTrue((await mcp.handle_tools_call(call, request_for()))["isError"])
+                if alias != name:
+                    call = {"name": alias, "arguments": arguments["params"]}
+                    self.assertEqual(mcp._mcp_protocol_log_params("tools/call", call), {"name": name})
+                    self.assertTrue((await mcp.handle_tools_call(call, request_for()))["isError"])
+            v4.assert_not_awaited()
+            delete.assert_not_awaited()
 
     async def test_streamable_protocol_does_not_log_unvalidated_arguments(self):
         from app.routes import mcp

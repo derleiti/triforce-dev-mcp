@@ -93,7 +93,7 @@ from ..services.memory_index import MEMORY_INDEX_HANDLERS
 from ..services.mcp_debugger import mcp_debugger
 from ..services.llm_compat import LLM_COMPAT_HANDLERS
 from ..utils.mcp_auth import require_mcp_auth
-from ..utils.tool_normalizer import is_readonly_tool
+from ..utils.tool_normalizer import is_readonly_tool, normalize_tool_name
 from ..utils.mcp_security import (
     client_ip,
     filter_tools_for_external,
@@ -305,10 +305,28 @@ def _workspace_setup_contract_source() -> str:
     return "\n".join(parts)
 
 
+def _flarum_moderation_tool_name(name: Any) -> str:
+    if not isinstance(name, str):
+        return ""
+    return normalize_tool_name(name.lower()).replace("-", "_").removeprefix("triforce_")
+
+
+def _requests_nested_flarum_delete(name: Any, arguments: Any) -> bool:
+    return (
+        _flarum_moderation_tool_name(name) == "execute_mcp_tool"
+        and isinstance(arguments, dict)
+        and _flarum_moderation_tool_name(arguments.get("tool_name")) == FLARUM_DELETE_POST_TOOL
+    )
+
+
 def _mcp_protocol_log_params(method: str, params: Dict[str, Any]) -> Dict[str, Any]:
     # The dedicated Flarum moderation audit records validated IDs, never raw arguments.
-    if method == "tools/call" and params.get("name") == FLARUM_DELETE_POST_TOOL:
-        return {"name": FLARUM_DELETE_POST_TOOL}
+    if method == "tools/call":
+        name = params.get("name")
+        if _flarum_moderation_tool_name(name) == FLARUM_DELETE_POST_TOOL:
+            return {"name": FLARUM_DELETE_POST_TOOL}
+        if _requests_nested_flarum_delete(name, params.get("arguments")):
+            return {"name": "execute_mcp_tool"}
     return params
 
 
@@ -2979,6 +2997,8 @@ async def handle_execute_mcp_tool(params: Dict[str, Any]) -> Dict[str, Any]:
     """
     tool_name = params.get("tool_name")
     tool_params = params.get("params", {})
+    if _flarum_moderation_tool_name(tool_name) == FLARUM_DELETE_POST_TOOL:
+        raise ValueError("Flarum post deletion requires its dedicated tools/call method")
 
     # Resolve v4 short names to internal names
     tool_name = resolve_alias_reverse(tool_name) if tool_name else tool_name
@@ -3026,6 +3046,15 @@ async def handle_tools_call(params: Dict[str, Any], request: Optional[Request] =
         # Only the canonical request-aware entry point can perform this action.
         result = await handle_flarum_delete_post(arguments, request=request)
         return _build_tool_result(result, is_error=result.get("success") is not True)
+
+    if (
+        _flarum_moderation_tool_name(tool_name) == FLARUM_DELETE_POST_TOOL
+        or _requests_nested_flarum_delete(tool_name, arguments)
+    ):
+        return _build_tool_result(
+            {"error": "Flarum post deletion requires its dedicated tools/call method"},
+            is_error=True,
+        )
 
     if request is not None and tool_name:
         from app.services.mcp_workspace_bridge import call_workspace_tool, should_route_tool_locally
@@ -5091,11 +5120,12 @@ async def mcp_messages_handler(request: Request, session_id: Optional[str] = Non
         latency_ms = (_time.time() - start_time) * 1000
 
         # Log successful call
-        await multi_logger.log_mcp(method, _mcp_protocol_log_params(method, params), result, latency_ms)
+        log_params = _mcp_protocol_log_params(method, params)
+        await multi_logger.log_mcp(method, log_params, result, latency_ms)
         
         # Dedicated tool logging for tools/call. Flarum deletion has a separate
         # outcome audit and must not send unvalidated arguments to this log.
-        if method == "tools/call" and params.get("name") != FLARUM_DELETE_POST_TOOL:
+        if method == "tools/call" and log_params is params:
             tool_name = params.get("name", "unknown")
             tool_args = params.get("arguments", {})
             # Detect caller from request headers
