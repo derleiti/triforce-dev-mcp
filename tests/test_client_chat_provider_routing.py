@@ -783,6 +783,13 @@ async def test_client_chat_preserves_native_tool_history_fields(monkeypatch):
         "get_user_and_tier_from_headers",
         lambda *args: ("u", client_chat.UserTier.ENTERPRISE),
     )
+    monkeypatch.setattr(
+        client_chat,
+        "curated_model_ids",
+        lambda models, capability="chat": [
+            "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
+        ],
+    )
     monkeypatch.setattr(client_chat, "call_registered_model", fake_call_registered_model)
 
     tool_call = {
