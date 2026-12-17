@@ -2,6 +2,7 @@ from __future__ import annotations
 from .widget_handlers import handle_weather, handle_crypto_prices, handle_stock_indices, handle_market_overview, handle_google_deep_search, handle_current_time, handle_list_timezones
 
 import base64
+from copy import deepcopy
 import hashlib
 import inspect
 import logging
@@ -64,7 +65,13 @@ from ..mcp.handlers_group_chat import GROUP_CHAT_HANDLERS
 from ..mcp.handlers_telegram_agent import TELEGRAM_AGENT_HANDLERS
 from ..mcp.handlers_swarm import SWARM_HANDLERS
 from ..services.n8n_mcp import N8N_TOOLS, N8N_HANDLERS
-from ..mcp.flarum_tools import FLARUM_TOOL_HANDLERS
+from ..mcp.flarum_tools import (
+    FLARUM_DELETE_POST_SCHEMA,
+    FLARUM_DELETE_POST_TOOL,
+    FLARUM_TOOL_HANDLERS,
+    flarum_delete_post_actor,
+    handle_flarum_delete_post,
+)
 from ..mcp.tool_registry_v3 import (
     get_all_tools as registry_v3_get_all_tools,
     get_tool_count as registry_v3_tool_count,
@@ -296,6 +303,13 @@ def _workspace_setup_contract_source() -> str:
         (root / "pyodide-worker.js").read_text(encoding="utf-8"),
     ]
     return "\n".join(parts)
+
+
+def _mcp_protocol_log_params(method: str, params: Dict[str, Any]) -> Dict[str, Any]:
+    # The dedicated Flarum moderation audit records validated IDs, never raw arguments.
+    if method == "tools/call" and params.get("name") == FLARUM_DELETE_POST_TOOL:
+        return {"name": FLARUM_DELETE_POST_TOOL}
+    return params
 
 
 def _build_tool_result(result: Any, *, is_error: bool = False) -> Dict[str, Any]:
@@ -2266,6 +2280,10 @@ async def handle_tools_list(params: Dict[str, Any], request: Optional[Request] =
             get_canonical_all_tools, filter_tools_for_profile, get_inventory_catalog,
         )
         canonical_tools = get_canonical_all_tools()
+        if flarum_delete_post_actor(request) is not None:
+            # Keep this destructive Dev-only tool out of the global/public
+            # registry, including the corresponding nested inventory summaries.
+            canonical_tools.append(deepcopy(FLARUM_DELETE_POST_SCHEMA))
         tools = filter_tools_for_profile(canonical_tools, inventory)
 
         for tool in tools:
@@ -3003,6 +3021,11 @@ async def handle_tools_call(params: Dict[str, Any], request: Optional[Request] =
     requested_tool_name = params.get("name")
     tool_name = requested_tool_name
     arguments = params.get("arguments", {})
+
+    if tool_name == FLARUM_DELETE_POST_TOOL:
+        # Only the canonical request-aware entry point can perform this action.
+        result = await handle_flarum_delete_post(arguments, request=request)
+        return _build_tool_result(result, is_error=result.get("success") is not True)
 
     if request is not None and tool_name:
         from app.services.mcp_workspace_bridge import call_workspace_tool, should_route_tool_locally
@@ -5068,10 +5091,11 @@ async def mcp_messages_handler(request: Request, session_id: Optional[str] = Non
         latency_ms = (_time.time() - start_time) * 1000
 
         # Log successful call
-        await multi_logger.log_mcp(method, params, result, latency_ms)
+        await multi_logger.log_mcp(method, _mcp_protocol_log_params(method, params), result, latency_ms)
         
-        # v2.82: Dedicated tool call logging for tools/call method
-        if method == "tools/call":
+        # Dedicated tool logging for tools/call. Flarum deletion has a separate
+        # outcome audit and must not send unvalidated arguments to this log.
+        if method == "tools/call" and params.get("name") != FLARUM_DELETE_POST_TOOL:
             tool_name = params.get("name", "unknown")
             tool_args = params.get("arguments", {})
             # Detect caller from request headers
@@ -5222,7 +5246,7 @@ async def _process_mcp_request(
     try:
         result = await _call_mcp_method_handler(method, params, request)
         latency_ms = (_time.time() - start_time) * 1000
-        await multi_logger.log_mcp(method, params, result, latency_ms)
+        await multi_logger.log_mcp(method, _mcp_protocol_log_params(method, params), result, latency_ms)
         if method == "tools/call" and isinstance(params, dict):
             tool_name = str(params.get("name") or "")
             tool_args = params.get("arguments", {})
