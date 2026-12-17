@@ -10,6 +10,7 @@ from dataclasses import dataclass, field, replace
 from typing import Dict, Iterable, List, Optional
 
 import httpx
+from .extra_providers import BASES, KEYS, ZAI_FREE
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from ..config import get_settings
@@ -429,6 +430,7 @@ class ModelRegistry:
                 self._discover_mistral(),
                 self._discover_groq(),
                 self._discover_cerebras(),
+                *(self._discover_extra(p) for p in BASES),
                 self._discover_nvidia(),
                 self._discover_kimi(),
                 self._discover_cohere(),
@@ -1131,6 +1133,49 @@ class ModelRegistry:
             ModelInfo(id="groq/whisper-large-v3", provider="groq", capabilities=["audio"], roles=["audio_processor"]),
             ModelInfo(id="groq/whisper-large-v3-turbo", provider="groq", capabilities=["audio"], roles=["audio_processor"]),
         ]
+
+    async def _discover_extra(self, provider: str) -> List[ModelInfo]:
+        key = os.getenv(KEYS[provider], "").strip()
+        if not key:
+            self._set_provider_status(provider, "not_configured")
+            return []
+        if self._provider_in_backoff(provider):
+            return self._cached_provider(provider)
+        try:
+            async with httpx.AsyncClient(timeout=12) as client:
+                response = await client.get(BASES[provider] + "/models",
+                                            headers={"Authorization": f"Bearer {key}"})
+                if response.status_code in (401, 403):
+                    self._set_provider_status(provider, "invalid_credentials", retry_seconds=600)
+                    return []
+                response.raise_for_status()
+                payload = response.json()
+                rows = payload.get("data") if isinstance(payload, dict) else payload
+                if not isinstance(rows, list):
+                    raise ValueError("invalid catalog")
+        except (httpx.HTTPError, ValueError) as exc:
+            self._set_provider_status(provider, "unavailable", error=type(exc).__name__, retry_seconds=300)
+            return self._cached_provider(provider)
+        result = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            metadata = row.get("metadata") or {}
+            if provider == "deepinfra" and (not isinstance(metadata, dict)
+                                           or "chat" not in (metadata.get("tags") or [])):
+                continue
+            if provider == "novita" and "chat/completions" not in (row.get("endpoints") or []):
+                continue
+            name = row.get("id")
+            if not isinstance(name, str) or not name.strip():
+                continue
+            free = provider == "zai" and name in ZAI_FREE
+            caps = ["chat", "vision"] if free and name == "glm-4.6v-flash" else ["chat"]
+            result.append(ModelInfo(id=f"{provider}/{name}", provider=provider,
+                                    capabilities=caps, roles=["assistant"], api_method="chat/completions",
+                                    free_status="catalog_free" if free else "unknown"))
+        self._set_provider_status(provider, "healthy" if result else "empty")
+        return result
 
     async def _discover_cerebras(self) -> List[ModelInfo]:
         """Discover models from Cerebras API (OpenAI-compatible, 20x faster than GPU)."""

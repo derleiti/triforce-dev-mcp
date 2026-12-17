@@ -24,6 +24,7 @@ from ..services.user_tiers import (
     LOCAL_OLLAMA_MODELS
 )
 from ..services.model_registry import OPENROUTER_FREE_ROUTER, registry
+from ..services.extra_providers import KEYS as EXTRA_KEYS
 from ..services.provider_chat import chat_completion, normalize_tools, stream_completion
 from ..services.model_availability import availability_service
 from ..services.nvidia_public_access import is_public_free_nvidia_model
@@ -160,12 +161,14 @@ class ModelsResponse(BaseModel):
 
 
 SUPPORTED_CHAT_PROVIDERS = {
+    *EXTRA_KEYS,
     "ollama", "openai", "anthropic", "gemini", "mistral", "groq",
     "cerebras", "nvidia", "cohere", "openrouter", "together", "fireworks",
     "cloudflare", "huggingface", "github", "kimi",
 }
 
 PROVIDER_KEY_ENVS = {
+    **{p: (key,) for p, key in EXTRA_KEYS.items()},
     "openai": ("OPENAI_API_KEY", "OPENROUTER_API_KEY"),
     "anthropic": ("ANTHROPIC_API_KEY",),
     "gemini": (
@@ -556,6 +559,9 @@ def route_cloud_model(model: str) -> tuple[str, str]:
     - mistral/<model> geht NICHT zu OpenRouter
     - unbekannte vendor/model IDs bleiben OpenRouter-kompatibel
     """
+    prefix, _, name = model.partition("/")
+    if prefix in EXTRA_KEYS and name:
+        return prefix, name
     if model.startswith("openrouter/"):
         return "openrouter", model[len("openrouter/"):]
 

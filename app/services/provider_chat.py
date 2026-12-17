@@ -10,6 +10,7 @@ import httpx
 from fastapi import HTTPException
 
 from ..config import get_settings
+from .extra_providers import CHAT_CONFIGS
 from .model_registry import ModelInfo
 
 
@@ -592,6 +593,7 @@ async def _compatible(
 ) -> dict[str, Any]:
     settings = get_settings()
     configs = {
+        **CHAT_CONFIGS,
         "mistral": (
             "https://api.mistral.ai/v1", "mistral_api_key", ("MISTRAL_API_KEY",),
             max(180.0, float(os.getenv("MISTRAL_CHAT_TIMEOUT", "180"))),
@@ -727,7 +729,7 @@ async def chat_completion(
         return await _cohere(model, messages, schemas, tool_choice, temperature, max_tokens)
     if provider in {
         "mistral", "groq", "cerebras", "nvidia", "openrouter", "together",
-        "fireworks", "huggingface", "github", "kimi",
+        *CHAT_CONFIGS, "fireworks", "huggingface", "github", "kimi",
     }:
         return await _compatible(
             provider, model, messages, schemas, tool_choice, temperature, max_tokens,
@@ -909,6 +911,7 @@ async def stream_completion(
         return
 
     configs = {
+        **CHAT_CONFIGS,
         "mistral": ("https://api.mistral.ai/v1", "mistral_api_key", ("MISTRAL_API_KEY",), max(180.0, float(os.getenv("MISTRAL_CHAT_TIMEOUT", "180")))),
         "groq": (str(getattr(settings, "groq_base_url", "https://api.groq.com/openai/v1")), "groq_api_key", ("GROQ_API_KEY",), 30.0),
         "cerebras": (str(getattr(settings, "cerebras_base_url", "https://api.cerebras.ai/v1")), "cerebras_api_key", ("CEREBRAS_API_KEY",), 30.0),

@@ -31,6 +31,7 @@ from dataclasses import dataclass, field, asdict
 from pathlib import Path
 
 from app.paths import TRISTAR_DIR
+from .extra_providers import BASES, KEYS
 from typing import Any, Dict, Iterable, List, Optional, Set
 
 import httpx
@@ -39,6 +40,7 @@ logger = logging.getLogger("ailinux.model_capabilities")
 
 STORE_PATH = Path(os.getenv("CAPABILITY_STORE_PATH", str(TRISTAR_DIR / "model_capabilities.json")))
 STORE_VERSION = 1
+PROBE_CYCLE_TIMEOUT = 300.0
 
 # ── Capability vocabulary ────────────────────────────────────────────────────
 CHAT = "chat"
@@ -121,7 +123,7 @@ def available_probe_providers() -> Set[str]:
     # "available" is the operator's explicit opt-in to bounded account probes.
     # Without a narrower list it covers every provider with a probe endpoint;
     # probe_config() still drops providers without credentials.
-    return configured or set(PROBE_ENDPOINTS)
+    return configured or (set(PROBE_ENDPOINTS) - set(BASES) - {"cohere"})
 
 def probe_daily_limit(provider: str, mode: str) -> int:
     if mode == MODE_FREE:
@@ -323,6 +325,15 @@ class CapabilityStore:
         self._dirty = True
         self.save()
 
+    def remaining_probes(self, provider: str, limit: int, total_limit: int = 0) -> int:
+        day = time.strftime("%Y-%m-%d", time.gmtime())
+        today = {k: int(v.get("used", 0)) for k, v in self._probe_budget.items()
+                 if v.get("day") == day}
+        left = limit - today.get(provider, 0)
+        if total_limit:
+            left = min(left, total_limit - sum(today.values()))
+        return max(0, left)
+
     def reserve_probe(self, provider: str, limit: int, *, total_limit: int = 0) -> bool:
         """Reserve before sending; failed requests also consume the budget."""
         if self.provider_in_cooldown(provider):
@@ -485,6 +496,20 @@ QUOTA_MARKERS = (
 )
 
 
+def account_failure(code, state, body):
+    if code in (401, 402):
+        return True
+    if state != AVAIL_QUOTA:
+        return False
+    # A model-specific limit must not disable unrelated siblings.
+    text = body.lower()
+    if any(s in text for s in ("credit balance", "insufficient_quota", "out of credits",
+                                "no credits remaining", "account quota", "billing")):
+        return True
+    return not any(s in text for s in ("per model", "per-model", "model quota",
+                                       "quota for model", "model_quota"))
+
+
 def classify_http_status(status: int, body: str = "") -> tuple[str, str]:
     """Map an HTTP status (and error body) onto an availability state.
 
@@ -530,6 +555,8 @@ def classify_http_status(status: int, body: str = "") -> tuple[str, str]:
 # Endpoints verified against the discovery code already in this repo.
 # "style" selects the request shape: openai-compatible or anthropic messages.
 PROBE_ENDPOINTS: Dict[str, Dict[str, Any]] = {
+    **{p: {"base": url, "env": KEYS[p], "style": "openai"} for p, url in BASES.items()},
+    "cohere": {"base": "https://api.cohere.ai/compatibility/v1", "env": "COHERE_API_KEY", "style": "openai"},
     "openai":    {"base": "https://api.openai.com/v1",        "env": "OPENAI_API_KEY",    "style": "openai"},
     "groq":      {"base": "https://api.groq.com/openai/v1",   "env": "GROQ_API_KEY",      "style": "openai"},
     "cerebras":  {"base": "https://api.cerebras.ai/v1",       "env": "CEREBRAS_API_KEY",  "style": "openai"},
@@ -587,7 +614,7 @@ def probe_config(provider: str, model_id: str) -> dict | None:
         if not candidates:
             return None
         cfg.update(base=candidates[0].base_url, style="ollama")
-    else:
+    elif provider not in BASES and provider != "cohere":
         cfg["base"] = os.getenv(provider.upper() + "_BASE_URL") or cfg["base"]
     return cfg if not env or cfg["key"] else None
 
@@ -751,7 +778,7 @@ class ModelProber:
                     if not isinstance(code, int):
                         code = 502
                     state, detail = classify_http_status(code, str(err))
-                    if code in (401, 402) or state == AVAIL_QUOTA:
+                    if account_failure(code, state, str(err)):
                         self._blocked[provider] = state
                         if self._store is not None:
                             self._store.defer_provider(provider, HEALTH_TTL_SECONDS.get(state, 300))
@@ -772,7 +799,7 @@ class ModelProber:
             # is per-model gating (Cloudflare) and a 429 rate limit is
             # per-model on free pools (OpenRouter); deferring the provider
             # for those blocked every healthy model behind one bad one.
-            if r.status_code in (401, 402) or state == AVAIL_QUOTA:
+            if account_failure(r.status_code, state, r.text):
                 self._blocked[provider] = state
                 if self._store is not None:
                     delay = HEALTH_TTL_SECONDS.get(state, 300)
@@ -803,7 +830,7 @@ class ModelProber:
                     "max_tokens": probe_max_tokens(model_id, hints, self._mode),
                     "messages": [{"role": "user", "content": content}]}
 
-        async with self._sem, self._locks.setdefault(provider, asyncio.Lock()):
+        async with self._locks.setdefault(provider, asyncio.Lock()), self._sem:
             if provider in self._blocked or (self._store is not None and
                     self._store.provider_in_cooldown(provider)):
                 result.detail = "provider cooldown"
@@ -973,6 +1000,7 @@ async def refresh_capabilities(
     stats = {"declared": 0, "probed": 0, "heuristic": 0, "skipped_probe": 0,
              "mode": mode, "errors": 0}
 
+    stats.update(budget_skipped={}, cooldown_skipped={}, timed_out=0, scheduled=0)
     to_probe: List[tuple] = []
     hints: Dict[str, Set[str]] = {}
     # Exact, operator-confirmed, budgeted cloud probes only. Never infer
@@ -1035,7 +1063,11 @@ async def refresh_capabilities(
             provider_is_probeable(provider, mode) or
             (mode in (MODE_FREE, MODE_AVAILABLE) and confirmed_free_probe(m))
         ):
-            if not store.provider_in_cooldown(provider) and (force or store.needs_probe(mid)):
+            if store.provider_in_cooldown(provider):
+                counts = stats["cooldown_skipped"]
+                counts[provider] = counts.get(provider, 0) + 1
+                stats["skipped_probe"] += 1
+            elif force or store.needs_probe(mid):
                 to_probe.append((mid, provider))
                 hints[mid] = set(record.capabilities)
                 if record.reported_at and 0 <= now - record.reported_at < 24 * 3600:
@@ -1066,6 +1098,27 @@ async def refresh_capabilities(
         max(store.get(item[0]).probed_at, store.get(item[0]).runtime_at),
         item[1], item[0],
     ))
+    # Filter before round-robin. The request path still reserves each HTTP call.
+    total = probe_total_daily_limit(mode)
+    slots = {}
+    ready = []
+    for mid, provider in to_probe:
+        if provider not in slots:
+            slots[provider] = store.remaining_probes(provider, probe_daily_limit(provider, mode), total)
+        if slots[provider] > 0:
+            slots[provider] -= 1
+            ready.append((mid, provider))
+        else:
+            counts = stats["budget_skipped"]
+            counts[provider] = counts.get(provider, 0) + 1
+            stats["skipped_probe"] += 1
+    to_probe = ready
+    if total:
+        remaining = store.remaining_probes("", total, total)
+        if not remaining:
+            to_probe = []
+        else:
+            probe_limit = min(probe_limit or total, remaining)
     if probe_limit and len(to_probe) > probe_limit:
         # Round-robin across providers instead of letting the largest catalog
         # monopolize all scheduled slots.
@@ -1088,13 +1141,22 @@ async def refresh_capabilities(
         prober = ModelProber(store=store, mode=mode)
         prober._hints = hints
         logger.info("Probing %d models (mode=%s)", len(to_probe), mode)
-        results = await asyncio.gather(
-            *(prober.probe(mid, prov) for mid, prov in to_probe),
-            return_exceptions=True,
-        )
+        stats["scheduled"] = len(to_probe)
+        tasks = [asyncio.create_task(prober.probe(mid, prov)) for mid, prov in to_probe]
+        try:
+            _, pending = await asyncio.wait(tasks, timeout=PROBE_CYCLE_TIMEOUT)
+            stats["timed_out"] = len(pending)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            results = await asyncio.gather(*tasks, return_exceptions=True)
         for (mid, prov), res in zip(to_probe, results):
             rec = store.get(mid) or CapabilityRecord(model_id=mid, provider=prov)
             if rec.runtime_at > probe_started:
+                continue
+            if isinstance(res, asyncio.CancelledError):
+                stats["skipped_probe"] += 1
                 continue
             if isinstance(res, Exception):
                 rec.availability = AVAIL_ERROR
@@ -1102,6 +1164,9 @@ async def refresh_capabilities(
                 stats["errors"] += 1
             else:
                 if not res.attempted:
+                    if res.detail in ("daily probe budget exhausted", "provider cooldown"):
+                        counts = stats["budget_skipped" if res.detail.startswith("daily") else "cooldown_skipped"]
+                        counts[prov] = counts.get(prov, 0) + 1
                     stats["skipped_probe"] += 1
                     continue
                 rec.availability = res.availability

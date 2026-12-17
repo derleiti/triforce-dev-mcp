@@ -764,7 +764,13 @@ async def test_ollama_preserves_finish_reason(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_client_chat_preserves_native_tool_history_fields(monkeypatch):
+    from unittest.mock import AsyncMock
+
     seen = {}
+    entry = SimpleNamespace(id="openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
+                            provider="openrouter", availability="ok", verified_capabilities=["chat"])
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fake")
+    monkeypatch.setattr(client_chat.registry, "list_models", AsyncMock(return_value=[entry]))
 
     async def fake_call_registered_model(model, messages, **kwargs):
         seen["model"] = model
