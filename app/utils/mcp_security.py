@@ -440,26 +440,21 @@ def is_ai_coder_request(request) -> bool:
 def filter_tools_for_external(
     tools: List[Dict[str, Any]], request=None,
 ) -> List[Dict[str, Any]]:
-    """Expose one complete non-admin catalogue to external MCP clients.
+    """Keep anonymous discovery on its strict public server allowlist."""
+    from ..mcp.guest_policy import guest_tool_schema, is_public_guest
 
-    Discovery is intentionally broader than execution authority: ChatGPT/WebMCP
-    clients must be able to learn the same canonical non-admin vocabulary even
-    before account auth or a Helper share is attached.  ``is_tool_allowed`` and
-    the workspace share-manifest remain the authoritative execution gates.
-    TriForce engine/admin tools are the only canonical tools hidden here.
-    """
-    state = getattr(request, "state", None) if request is not None else None
-    auth_method = str(getattr(state, "mcp_auth_method", "") or "")
-    public_guest = auth_method == "public_guest"
+    public_guest = is_public_guest(request)
     result: List[Dict[str, Any]] = []
     for tool in tools:
-        name = str(tool.get("name") or "")
         scope = str(tool.get("x_scope") or "global")
         if scope == "triforce_admin":
             continue
-        # Shared-memory writes remain undiscoverable to anonymous guests. This is
-        # a persistence/poisoning boundary, not merely an execution permission.
-        if public_guest and name in PUBLIC_GUEST_DENIED_TOOLS:
+        if public_guest:
+            if scope == "triforce_auth" or tool.get("x_access") == "admin":
+                continue
+            advertised = guest_tool_schema(tool)
+            if advertised is not None:
+                result.append(advertised)
             continue
         cloned = dict(tool)
         if scope == "triforce_auth":
@@ -552,6 +547,9 @@ def is_tool_allowed(tool_name: str, request, arguments: Optional[Dict[str, Any]]
         state = getattr(request, "state", None) if request is not None else None
         if str(getattr(state, "mcp_worker_mode", "") or "") in {"ticket", "market"}:
             return False
+    from ..mcp.guest_policy import GUEST_TOOLS, canonical_guest_tool, is_public_guest
+    if is_public_guest(request):
+        return canonical_guest_tool(name) in GUEST_TOOLS
     internal_full = is_internal_full_request(request)
     if internal_full:
         return True

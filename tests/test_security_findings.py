@@ -495,7 +495,7 @@ class TestMcpRuntimeSecurity:
         payload = await route_mcp.handle_tools_list({}, request=guest)
         names = {tool["name"] for tool in payload["tools"]}
 
-        assert "memory_search" in names
+        assert "memory_search" not in names
         assert "memory_store" not in names
         assert "tristar_memory_store" not in names
 
@@ -514,7 +514,7 @@ class TestMcpRuntimeSecurity:
             {"name": "memory_search", "x_scope": "global"},
         ]
 
-        assert [t["name"] for t in filter_tools_for_external(tools, guest)] == ["memory_search"]
+        assert filter_tools_for_external(tools, guest) == []
         assert {t["name"] for t in filter_tools_for_external(tools, authenticated)} == {
             "memory_store", "tristar_memory_store", "memory_search"
         }
@@ -537,7 +537,7 @@ class TestMcpRuntimeSecurity:
         assert is_tool_allowed("mail_inbox", guest, {}) is False
         assert is_tool_allowed("n8n_mcp_call", guest, {}) is False
         assert is_tool_allowed("group_chat_create", guest, {}) is False
-        assert is_tool_allowed("status", guest, {}) is True
+        assert is_tool_allowed("status", guest, {}) is False
         assert is_tool_allowed("memory_store", guest, {"content": "poison"}) is False
         assert is_tool_allowed("tristar_memory_store", guest, {"content": "poison"}) is False
         assert is_tool_allowed("shell", guest, {}) is False

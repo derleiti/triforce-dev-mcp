@@ -163,6 +163,8 @@ async def lifespan(app: FastAPI):
     # Connect to Redis and initialize the rate limiter
     redis_connection = redis.from_url(settings.redis_url, encoding="utf-8", decode_responses=True)
     await FastAPILimiter.init(redis_connection)
+    # Independent of FastAPILimiter compatibility/fallback behavior.
+    app.state.mcp_guest_quota_redis = redis_connection
 
     # Start periodic model registry refresh (default every 10 minutes,
     # rotating probe slice; hourly/daily probe budgets unchanged)
@@ -367,6 +369,7 @@ async def lifespan(app: FastAPI):
             pass
 
     await FastAPILimiter.close()
+    await redis_connection.aclose()
 
 def create_app() -> FastAPI:
     # import logging (centralized)
