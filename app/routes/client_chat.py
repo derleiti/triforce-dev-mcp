@@ -674,6 +674,7 @@ async def call_ollama(
     tools: Optional[List[dict[str, Any]]] = None,
     tool_choice: Any = "auto",
     allow_model_fallback: bool = True,
+    trust_env: bool = True,
 ) -> dict:
     """Call Ollama with node failover; model fallback is opt-out for legacy callers."""
 
@@ -700,7 +701,8 @@ async def call_ollama(
     saw_timeout = False
     endpoints = ollama_candidates(model_name)
 
-    async with httpx.AsyncClient(timeout=300.0) as client:
+    client_options = {} if trust_env else {"trust_env": False}
+    async with httpx.AsyncClient(timeout=300.0, **client_options) as client:
         for endpoint in endpoints:
             try:
                 request_payload = payload

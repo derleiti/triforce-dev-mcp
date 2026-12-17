@@ -133,12 +133,19 @@ def test_codebase_safe_path_denies_secret_names():
 
 
 @pytest.mark.asyncio
-async def test_guest_discovery_keeps_file_read_for_paired_workspace():
-    """file_read stays in the guest catalogue; only server-side execution
-    is denied, so a paired workspace lease keeps working."""
+async def test_guest_discovery_keeps_file_read_only_with_workspace_grant(monkeypatch):
     from app.routes import mcp as route_mcp
+    from app.services import mcp_workspace_bridge as bridge
 
     guest = _request("public_guest", "")
-    payload = await route_mcp.handle_tools_list({}, request=guest)
-    names = {tool["name"] for tool in payload["tools"]}
-    assert "file_read" in names
+    guest.state.mcp_session_id = "guest-read-grant-test"
+    guest.state.mcp_workspace_subject = ""
+    binding = {}
+    monkeypatch.setattr(bridge, "get_workspace_lease", lambda session_id: binding or None)
+    unpaired = await route_mcp.handle_tools_list({}, request=guest)
+    assert "file_read" not in {tool["name"] for tool in unpaired["tools"]}
+    binding.update(mode="read_only", capabilities=["file_read"])
+    paired = await route_mcp.handle_tools_list({}, request=guest)
+    tools = {tool["name"]: tool for tool in paired["tools"]}
+    assert tools["file_read"]["x_execution"] == "local_workspace"
+    assert "file_ops" not in tools

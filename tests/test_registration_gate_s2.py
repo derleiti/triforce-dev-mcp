@@ -179,10 +179,11 @@ def test_owner_allowlist_and_owner_credential(monkeypatch):
     assert is_tool_allowed("mail_inbox", _request("basic", "someone-else"), {}) is False
 
 
-def test_public_guest_unchanged():
+def test_public_guest_keeps_only_allowed_server_capabilities():
     guest = _request("public_guest", "public_guest")
     assert is_tool_allowed("chat", guest, {}) is True
-    assert is_tool_allowed("status", guest, {}) is True
+    assert is_tool_allowed("search", guest, {}) is True
+    assert is_tool_allowed("status", guest, {}) is False
     assert is_tool_allowed("mail_inbox", guest, {}) is False
     assert is_tool_allowed("memory_store", guest, {}) is False
     assert is_tool_allowed("shell", guest, {}) is False

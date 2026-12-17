@@ -72,6 +72,10 @@ from ..mcp.flarum_tools import (
     flarum_delete_post_actor,
     handle_flarum_delete_post,
 )
+from ..mcp.guest_policy import (
+    GuestPolicyError, canonical_guest_tool, guest_ollama_model, is_public_guest,
+    prepare_guest_arguments, reserve_guest_budget,
+)
 from ..mcp.tool_registry_v3 import (
     get_all_tools as registry_v3_get_all_tools,
     get_tool_count as registry_v3_tool_count,
@@ -643,6 +647,8 @@ def _filter_tools_for_client(tools: List[Dict[str, Any]], request: Optional[Requ
     """Apply normal MCP authorization plus the claimed web-worker capability profile."""
     if request is None:
         return tools
+    if is_public_guest(request):
+        return filter_tools_for_external(tools, request=request)
     try:
         from app.mcp.web_worker import filter_restricted_worker_tools, worker_mode_for_request
         if worker_mode_for_request(request) in {"ticket", "market"}:
@@ -2284,7 +2290,7 @@ async def handle_tools_list(params: Dict[str, Any], request: Optional[Request] =
     # Check if client wants legacy (v3) tools
     use_legacy = inventory in {"legacy", "v3"} or params.get("legacy", False) or params.get("v3", False)
     
-    if use_legacy:
+    if use_legacy and not is_public_guest(request):
         # Return all 134 tools from v3 for backwards compatibility
         tools = registry_v3_get_all_tools()
         for tool in tools:
@@ -2321,8 +2327,13 @@ async def handle_tools_list(params: Dict[str, Any], request: Optional[Request] =
         )
         # Compact semantic index for clients that implement progressive disclosure.
         # These are discovery labels only; RBAC and per-tool policy remain authoritative.
-        from ..services.mcp_workspace_bridge import is_public_guest
-        result["inventories"] = get_inventory_catalog(canonical_tools, public=is_public_guest(request))
+        if is_public_guest(request):
+            permitted = get_inventory_catalog(result["tools"], public=True)
+            result["inventories"] = {
+                name: group for name, group in permitted.items() if group["count"]
+            }
+        else:
+            result["inventories"] = get_inventory_catalog(canonical_tools)
         result["selected_inventory"] = inventory
         return result
     except Exception as e:
@@ -3036,6 +3047,56 @@ async def handle_execute_mcp_tool(params: Dict[str, Any]) -> Dict[str, Any]:
     return await handler(tool_params)
 
 
+async def _call_guest_server_tool(name: str, arguments: Any, request: Request) -> Dict[str, Any]:
+    """Never enter the generic/owner execution map for anonymous server work."""
+    try:
+        arguments = prepare_guest_arguments(name, arguments)
+        if name == "models":
+            model = guest_ollama_model()
+            models = [{"id": model, "provider": "ollama", "capabilities": ["chat"]}] if model else []
+            return _build_tool_result({"models": models, "total": len(models)})
+
+        app = request.scope.get("app")
+        backend = getattr(getattr(app, "state", None), "mcp_guest_quota_redis", None)
+        await reserve_guest_budget(backend, name)
+
+        if name == "chat":
+            # The generic chat path can execute commands and launch web search.
+            from .client_chat import call_ollama
+            data = await asyncio.wait_for(call_ollama(
+                model=arguments["model"],
+                messages=[{"role": "user", "content": arguments["message"]}],
+                max_tokens=arguments["max_tokens"],
+                tools=None, tool_choice="none", allow_model_fallback=False, trust_env=False,
+            ), timeout=25)
+            response = data["choices"][0]["message"]["content"]
+            if not isinstance(response, str) or not response:
+                raise ValueError("Guest chat returned no text")
+            return _build_tool_result({
+                "model": arguments["model"], "provider": "ollama",
+                "output": response, "response": response,
+            })
+        if name == "search":
+            from ..services.search_mcp import handle_search
+            data = await asyncio.wait_for(handle_search(arguments), timeout=15)
+            return _build_tool_result(data)
+        if name == "crawl":
+            # Use the existing public network validation and one-page limit.
+            result = await handle_crawl_url(arguments, request=request)
+            return _build_tool_result(result)
+    except GuestPolicyError as exc:
+        error: Dict[str, Any] = {"ok": False, "code": exc.code, "error": str(exc)}
+        if exc.retry_after is not None:
+            error["retry_after"] = exc.retry_after
+        return _build_tool_result(error, is_error=True)
+    except Exception:
+        return _build_tool_result({
+            "ok": False, "code": "MCP_GUEST_UPSTREAM_UNAVAILABLE",
+            "error": "Guest service could not complete this request.",
+        }, is_error=True)
+    return _build_tool_result({"ok": False, "code": "MCP_TOOL_FORBIDDEN"}, is_error=True)
+
+
 async def handle_tools_call(params: Dict[str, Any], request: Optional[Request] = None) -> Dict[str, Any]:
     """MCP tools/call method - executes a tool."""
     requested_tool_name = params.get("name")
@@ -3077,6 +3138,8 @@ async def handle_tools_call(params: Dict[str, Any], request: Optional[Request] =
     blocked = _maybe_block_write_tool(tool_name, arguments, request, requested_tool_name)
     if blocked is not None:
         return blocked
+    if is_public_guest(request):
+        return await _call_guest_server_tool(canonical_guest_tool(tool_name), arguments, request)
 
     # Map tool names to internal handlers
     tool_map = {
@@ -5153,6 +5216,8 @@ async def mcp_messages_handler(request: Request, session_id: Optional[str] = Non
         # Queue response for SSE if session exists
         if session:
             await session["queue"].put(response)
+            if method == "tools/call" and _workspace_call_changes_tool_inventory(tool_name, tool_args, result):
+                await _queue_tools_list_changed(session_id)
 
         return JSONResponse(content=response)
 

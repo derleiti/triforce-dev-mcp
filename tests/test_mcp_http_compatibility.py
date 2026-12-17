@@ -20,6 +20,7 @@ from app.utils.triforce_logging import multi_logger
 def mcp_app(monkeypatch):
     monkeypatch.setattr(mcp, "_mcp_sessions", {})
     monkeypatch.setattr(mcp_auth, "MCP_ALLOW_UNAUTHENTICATED_LOCAL", False)
+    monkeypatch.delenv("MCP_GUEST_OLLAMA_MODEL", raising=False)
     monkeypatch.setenv("MCP_OAUTH_USER", "test-user")
     monkeypatch.setenv("MCP_OAUTH_PASS", "test-password")
     monkeypatch.setattr(multi_logger, "log_mcp", AsyncMock())
@@ -41,13 +42,15 @@ def rpc(method, params=None):
 
 def assert_guest_catalog(response):
     assert response.status_code == 200
-    tools = response.json()["result"]["tools"]
-    names = {tool["name"] for tool in tools}
-    assert {"chat", "models", "aihelper_pair", "file_read"} <= names
-    assert {"shell", "remote_exec", "service_control"}.isdisjoint(names)
-    assert len(names) == len(tools)
-    by_name = {tool["name"]: tool for tool in tools}
-    assert by_name["file_read"]["x_requires_workspace"] is True
+    payload = response.json()["result"]
+    by_name = {tool["name"]: tool for tool in payload["tools"]}
+    assert set(by_name) == {"models", "search", "crawl", "aihelper_pair", "workspace_status", "workspace_pair"}
+    assert len(by_name) == len(payload["tools"])
+    assert by_name["workspace_status"]["x_execution"] == "local_workspace"
+    assert by_name["search"]["x_execution"] == "triforce_server"
+    assert all(group["count"] > 0 for group in payload["inventories"].values())
+    indexed = {item["name"] for group in payload["inventories"].values() for item in group["tools"]}
+    assert indexed <= by_name.keys()
 
 
 @pytest.mark.parametrize("version", HANDSHAKE_PROTOCOL_VERSIONS)

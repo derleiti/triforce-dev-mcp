@@ -29,49 +29,17 @@ def test_core_profile_contains_workspace_bootstrap_without_overlay():
 
 
 @pytest.mark.asyncio
-async def test_public_guest_defaults_local_capabilities_off_until_share_exists():
+async def test_public_guest_defaults_local_capabilities_off_until_share_exists(monkeypatch):
+    monkeypatch.delenv("MCP_GUEST_OLLAMA_MODEL", raising=False)
     result = await handle_tools_list({}, request=FakeRequest('public_guest', False))
     by_name = {tool['name']: tool for tool in result['tools']}
     names = set(by_name)
 
-    # Global AI discovery plus AILinux Helper pairing/control bootstrap remains available.
-    assert {'chat', 'search', 'models', 'memory_search', 'aihelper_pair'} <= names
-    assert {'agent_start', 'memory_clear', 'service_control', 'group_chat_create'}.isdisjoint(names)
-
-    # Static connectors discover the complete local contract before pairing.
-    # Every locked local tool is schema-visible but remains execution-gated.
-    for name in {'git', 'file_ops', 'code_edit', 'code_search', 'code_tree',
-                 'workspace_info', 'file_read', 'file_tree', 'file_edit',
-                 'directory_create', 'workspace_clear'}:
-        assert name in names
-        assert by_name[name]['x_execution'] == 'local_workspace'
-        assert by_name[name]['x_requires_workspace'] is True
-    # shell is TriForce admin scope and remains absent from public discovery.
-    assert 'shell' not in names
-
-    # Static connectors discover canonical Helper vision/input schemas before pairing,
-    # but execution remains locked until a share lease exists.
-    for name in {'aihelper_observe', 'aihelper_screenshot', 'aihelper_input'}:
-        assert name in names
-        assert by_name[name]['x_execution'] == 'local_workspace'
-        assert by_name[name]['x_requires_workspace'] is True
-
-    # Shared-service administration is intentionally absent from Local MCP.
-    assert any(name.startswith('mail_') for name in names)
-    by_name = {tool['name']: tool for tool in result['tools']}
-    assert all(tool.get('x_requires_auth') is True for name, tool in by_name.items() if name.startswith('mail_'))
-    assert any(name.startswith('wp_') for name in names)
-    assert all(tool.get('x_requires_auth') is True for name, tool in by_name.items() if name.startswith('wp_'))
-    assert any(name.startswith('flarum_') for name in names)
-    assert all(tool.get('x_requires_auth') is True for name, tool in by_name.items() if name.startswith('flarum_'))
-
-    # Bootstrap tools remain canonical local contracts; server tools do not
-    # silently become host-local execution.
-    from app.mcp.tool_registry_unified import get_canonical_all_tools
-    canonical = {tool['name']: tool for tool in get_canonical_all_tools()}
-    assert by_name['aihelper_pair']['inputSchema'] == canonical['aihelper_pair']['inputSchema']
-    assert by_name['aihelper_pair']['x_execution'] == 'local_workspace'
-    assert by_name['models']['x_execution'] == 'triforce_server'
+    assert names == {"search", "models", "crawl", "aihelper_pair", "workspace_status", "workspace_pair"}
+    assert by_name["aihelper_pair"]["x_execution"] == "local_workspace"
+    assert by_name["models"]["x_execution"] == "triforce_server"
+    inventory_names = {item["name"] for group in result["inventories"].values() for item in group["tools"]}
+    assert inventory_names <= names
 
 
 @pytest.mark.asyncio
@@ -467,15 +435,7 @@ async def test_paired_read_only_discovery_intersects_capabilities_and_grants(mon
     assert {'aihelper_pair', 'file_read', 'file_tree', 'aihelper_observe'} <= names
     assert by_name['file_read']['x_execution'] == 'local_workspace'
     assert by_name['aihelper_observe']['x_execution'] == 'local_workspace'
-    # Announced capability alone cannot bypass the read-only workspace grant.
-    # The schema remains visible for cached clients, but is marked locked.
-    assert 'file_edit' in names
-    assert by_name['file_edit']['x_requires_workspace'] is True
-    assert 'aihelper_clipboard_read' in names
-    assert by_name['aihelper_clipboard_read']['x_requires_workspace'] is True
-    assert 'shell' not in names
-    assert 'aihelper_screenshot' in names
-    assert by_name['aihelper_screenshot']['x_requires_workspace'] is True
+    assert {"file_edit", "aihelper_clipboard_read", "shell", "aihelper_screenshot"}.isdisjoint(names)
 
 
 @pytest.mark.asyncio
@@ -495,9 +455,7 @@ async def test_native_only_discovery_needs_no_workspace_grant(monkeypatch):
 
     assert {'aihelper_compute_execute', 'aihelper_observe', 'aihelper_clipboard_read'} <= names
     assert by_name['aihelper_compute_execute']['x_execution'] == 'local_workspace'
-    for name in {'workspace_info', 'file_read', 'file_edit'}:
-        assert name in names
-        assert by_name[name]['x_requires_workspace'] is True
+    assert {"workspace_info", "file_read", "file_edit"}.isdisjoint(names)
 
 
 @pytest.mark.asyncio
@@ -515,9 +473,7 @@ async def test_write_workspace_discovery_exposes_only_announced_write_tools(monk
     by_name = {tool['name']: tool for tool in result['tools']}
     names = set(by_name)
     assert {'file_read', 'file_edit'} <= names
-    for name in {'directory_create', 'workspace_clear', 'aihelper_clipboard_write'}:
-        assert name in names
-        assert by_name[name]['x_requires_workspace'] is True
+    assert {"directory_create", "workspace_clear", "aihelper_clipboard_write"}.isdisjoint(names)
 
 
 @pytest.mark.asyncio
@@ -597,7 +553,8 @@ def test_helper_download_routes_support_head_for_health_checks():
     assert {"GET", "HEAD"} <= methods_by_path["/mcp/helper/{platform}"]
     assert {"GET", "HEAD"} <= methods_by_path["/mcp/workspace/android.apk"]
 
-def test_public_tools_list_semantic_inventory_never_reexpands_to_full_catalog():
+@pytest.mark.parametrize("profile", ["debug", "forum", "triforce_admin"])
+def test_public_tools_list_semantic_inventory_never_reexpands_to_full_catalog(profile):
     import asyncio
     from types import SimpleNamespace
     from app.routes.mcp import handle_tools_list
@@ -607,14 +564,14 @@ def test_public_tools_list_semantic_inventory_never_reexpands_to_full_catalog():
         client=SimpleNamespace(host="127.0.0.1"),
         headers={}, cookies={}, query_params={},
     )
-    payload = asyncio.run(handle_tools_list({"inventory": "debug"}, request=request))
+    payload = asyncio.run(handle_tools_list({"inventory": profile}, request=request))
     names = {tool["name"] for tool in payload["tools"]}
-    assert names == {"status"}
-    assert payload["selected_inventory"] == "debug"
-    # Generic read-only status stays global; debug/log/analytics remain TriForce administration.
+    assert names == set()
+    assert payload["selected_inventory"] == profile
+    assert payload["inventories"] == {}
 
 
-def test_public_semantic_inventory_hints_match_effective_read_policy():
+def test_public_semantic_inventory_hints_match_effective_read_policy(monkeypatch):
     import asyncio
     from types import SimpleNamespace
     from app.routes.mcp import handle_tools_list
@@ -624,6 +581,11 @@ def test_public_semantic_inventory_hints_match_effective_read_policy():
         client=SimpleNamespace(host="127.0.0.1"),
         headers={}, cookies={}, query_params={},
     )
+    from app.services import mcp_workspace_bridge as bridge
+    request.state.mcp_session_id = "guest-vision-granted"
+    monkeypatch.setattr(bridge, "get_workspace_lease", lambda _: {
+        "mode": "read_only", "capabilities": ["computer_observe", "computer_screenshot"],
+    })
     payload = asyncio.run(handle_tools_list({"inventory": "vision"}, request=request))
     by_name = {tool["name"]: tool for tool in payload["tools"]}
     assert by_name["aihelper_observe"]["annotations"]["readOnlyHint"] is True
@@ -662,53 +624,60 @@ def test_authenticated_bridge_discovers_workspace_schemas_before_pairing_without
 
 
 @pytest.mark.asyncio
-async def test_paired_device_schema_stays_discoverable_when_runtime_capability_temporarily_drops(monkeypatch):
+async def test_paired_device_schema_withdrawn_when_runtime_capability_drops(monkeypatch):
     from app.services import mcp_workspace_bridge as bridge
 
+    from app.services.share_manifest import build_share_manifest
+
+    capabilities = ["app_ops", "computer_input"]
     binding = {
-        'mode': 'write',
-        'capabilities': ['app_ops', 'computer_input'],
-        'connection': None,
+        "mode": "read_only",
+        "capabilities": capabilities,
+        "connection": SimpleNamespace(share_manifest=build_share_manifest({
+            "mode": "read_only",
+            "capabilities": capabilities,
+            "resources": {"native": {"device": {"control": True}, "display": {"control": True}}},
+        })),
     }
-    monkeypatch.setattr(bridge, 'get_workspace_lease', lambda session_id: binding)
+    monkeypatch.setattr(bridge, "get_workspace_lease", lambda session_id: binding)
 
     result = await handle_tools_list({}, request=FakeRequest('public_guest', False, 'paired-device'))
     by_name = {tool['name']: tool for tool in result['tools']}
 
-    # Runtime-sensitive schemas must remain stable even when Android temporarily
-    # drops screen capture/accessibility capabilities. Execution still enforces
-    # the live capability/grant later in call_public_local_tool().
-    for name in {
-        'aihelper_app_ops', 'aihelper_input', 'aihelper_observe', 'aihelper_screenshot',
-        'aihelper_vision_start', 'aihelper_vision_status', 'aihelper_vision_observe', 'aihelper_vision_stop',
-    }:
-        assert name in by_name
-        assert by_name[name]['x_execution'] == 'local_workspace'
-        if name not in {'aihelper_app_ops', 'aihelper_input'}:
-            assert by_name[name]['x_requires_workspace'] is True
+    assert {"aihelper_app_ops", "aihelper_input"} <= by_name.keys()
+    assert {
+        "aihelper_observe", "aihelper_screenshot", "aihelper_vision_start",
+        "aihelper_vision_status", "aihelper_vision_observe", "aihelper_vision_stop",
+    }.isdisjoint(by_name)
+
+    # The granted resource remains valid, but dropped runtime capabilities
+    # immediately withdraw their corresponding schemas, independently.
+    binding["capabilities"] = ["computer_input"]
+    result = await handle_tools_list({}, request=FakeRequest('public_guest', False, 'paired-device'))
+    assert "aihelper_input" in {tool["name"] for tool in result["tools"]}
+    assert "aihelper_app_ops" not in {tool["name"] for tool in result["tools"]}
+
+    binding["capabilities"] = ["app_ops"]
+    result = await handle_tools_list({}, request=FakeRequest('public_guest', False, 'paired-device'))
+    assert "aihelper_app_ops" in {tool["name"] for tool in result["tools"]}
+    assert "aihelper_input" not in {tool["name"] for tool in result["tools"]}
+
+
 
 
 
 
 @pytest.mark.asyncio
-async def test_public_local_mcp_advertises_legacy_pair_and_device_aliases_before_pairing():
+async def test_public_local_mcp_advertises_legacy_pair_but_not_device_aliases_before_pairing():
     result = await handle_tools_list({}, request=FakeRequest('public_guest', False, 'legacy-local-discovery'))
     by_name = {tool['name']: tool for tool in result['tools']}
 
-    for name in {
-        'workspace_status', 'workspace_pair', 'computer_observe', 'computer_screenshot',
-        'vision_start', 'vision_status', 'vision_observe', 'vision_stop', 'app_ops', 'computer_input',
-    }:
-        assert name in by_name
-        assert by_name[name]['x_execution'] == 'local_workspace'
+    for name in {"workspace_status", "workspace_pair"}:
+        assert by_name[name]["x_execution"] == "local_workspace"
+        assert by_name[name]["x_compat_alias_for"] == "aihelper_pair"
+    assert {"computer_observe", "computer_screenshot", "vision_start", "vision_status",
+            "vision_observe", "vision_stop", "app_ops", "computer_input"}.isdisjoint(by_name)
 
-    assert by_name['workspace_pair']['x_compat_alias_for'] == 'aihelper_pair'
-    assert by_name['computer_observe']['x_compat_alias_for'] == 'aihelper_observe'
-    assert by_name['computer_input']['x_compat_alias_for'] == 'aihelper_input'
-    assert by_name['app_ops']['x_compat_alias_for'] == 'aihelper_app_ops'
-    assert by_name['computer_observe']['x_requires_workspace'] is True
-    assert by_name['computer_input']['x_requires_workspace'] is True
-    assert by_name['app_ops']['x_requires_workspace'] is True
 
 def test_shared_reflection_protocol_reaches_mcp_and_tristar_model_init():
     from app.mcp.agent_instructions import build_mcp_instructions
@@ -762,8 +731,8 @@ async def test_full_access_client_discovers_execution_and_federation_tools():
 
 
 @pytest.mark.asyncio
-async def test_guest_discovery_exposes_complete_non_admin_catalog_without_granting_admin_tools():
-    """Discovery is complete; call-time RBAC remains authoritative."""
+async def test_guest_discovery_denies_admin_and_shared_persistence_tools():
+    """Only effective anonymous capabilities are discovered."""
     result = await handle_tools_list({}, request=FakeRequest('public_guest', False))
     names = {tool['name'] for tool in result['tools']}
     assert {'shell', 'binary_exec', 'task_runner', 'remote_exec', 'remote_admin'}.isdisjoint(names)
@@ -817,27 +786,17 @@ async def test_public_discovery_has_complete_effects_and_consistent_hints():
                 assert hints[key] == canonical[key], name
 
     catalog = [row for group in result["inventories"].values() for row in group["tools"]]
-    assert any(row["name"] == "file_ops" for row in catalog)
+    assert catalog
+    assert {row["name"] for row in catalog} <= tools.keys()
     for row in catalog:
-        if row["name"] in tools:
-            assert tools[row["name"]]["x_usage_hint"] in row["tooltip"], row["name"]
+        assert tools[row["name"]]["x_usage_hint"] in row["tooltip"], row["name"]
 
     def effects(name):
         hints = tools[name]["annotations"]
         return hints["readOnlyHint"], hints["openWorldHint"], hints["destructiveHint"]
 
-    assert effects("file_tree") == effects("code_grep") == effects("workspace_info") == (False, False, True)
     assert effects("search") == (True, True, False)
-    assert effects("mail_read") == (False, False, False)
     assert effects("workspace_status") == effects("workspace_pair") == (False, False, True)
-    assert effects("notify_send") == (False, True, False)
-    assert effects("aihelper_compute_execute") == (False, True, True)
-    assert effects("file_ops") == effects("workspace_clear") == (False, False, True)
-    assert effects("git") == effects("mail_send") == (False, True, True)
-    assert effects("aihelper_input") == (False, True, True)
-    assert tools["workspace_clear"]["annotations"]["idempotentHint"] is True
-    assert tools["file_tree"]["x_requires_workspace"] is True
-    assert tools["mail_send"]["x_requires_auth"] is True
 
 
 def test_public_effects_are_conservative_and_do_not_mutate_shared_metadata():

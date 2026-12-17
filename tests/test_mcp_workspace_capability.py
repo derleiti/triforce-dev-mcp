@@ -1368,13 +1368,11 @@ async def test_quest_app_only_profile_does_not_authorize_display_input():
     assert len(conn.calls) == 1
 
 
-def test_live_vision_tools_are_canonical_and_discoverable_when_unpaired():
+def test_live_vision_tools_remain_in_canonical_workspace_contract():
     from app.mcp.workspace_tool_contract import WORKSPACE_TOOL_NAMES
-    from app.services.mcp_workspace_bridge import DISCOVERABLE_LOCKED_LOCAL_TOOLS
 
     for name in ('aihelper_vision_start', 'aihelper_vision_status', 'aihelper_vision_observe', 'aihelper_vision_stop'):
         assert name in WORKSPACE_TOOL_NAMES
-        assert name in DISCOVERABLE_LOCKED_LOCAL_TOOLS
 
 
 def test_live_vision_result_normalizes_cached_jpeg_to_native_image_content():
