@@ -235,10 +235,11 @@ class FlarumDeleteMcpContractTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_streamable_protocol_does_not_log_unvalidated_arguments(self):
         from app.routes import mcp
+        from app.utils.triforce_logging import multi_logger
 
         name = flarum.FLARUM_DELETE_POST_TOOL
         params = {"name": name, "arguments": {"post_id": "synthetic-sensitive-input", "secret": "fake-secret"}}
-        with patch.object(mcp.multi_logger, "log_mcp", new=AsyncMock()) as audit:
+        with patch.object(multi_logger, "log_mcp", new=AsyncMock()) as audit:
             reply = await mcp._process_mcp_request(
                 {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params},
                 request_for(), None,
