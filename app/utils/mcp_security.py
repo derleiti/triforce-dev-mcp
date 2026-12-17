@@ -441,9 +441,11 @@ def filter_tools_for_external(
     tools: List[Dict[str, Any]], request=None,
 ) -> List[Dict[str, Any]]:
     """Keep anonymous discovery on its strict public server allowlist."""
-    from ..mcp.guest_policy import guest_tool_schema, is_public_guest
+    state = getattr(request, "state", None)
+    public_guest = getattr(state, "mcp_auth_method", None) == "public_guest"
+    if public_guest:
+        from app.mcp.guest_policy import guest_tool_schema
 
-    public_guest = is_public_guest(request)
     result: List[Dict[str, Any]] = []
     for tool in tools:
         scope = str(tool.get("x_scope") or "global")
@@ -547,8 +549,10 @@ def is_tool_allowed(tool_name: str, request, arguments: Optional[Dict[str, Any]]
         state = getattr(request, "state", None) if request is not None else None
         if str(getattr(state, "mcp_worker_mode", "") or "") in {"ticket", "market"}:
             return False
-    from ..mcp.guest_policy import GUEST_TOOLS, canonical_guest_tool, is_public_guest
-    if is_public_guest(request):
+    state = getattr(request, "state", None)
+    if getattr(state, "mcp_auth_method", None) == "public_guest":
+        from app.mcp.guest_policy import GUEST_TOOLS, canonical_guest_tool
+
         return canonical_guest_tool(name) in GUEST_TOOLS
     internal_full = is_internal_full_request(request)
     if internal_full:

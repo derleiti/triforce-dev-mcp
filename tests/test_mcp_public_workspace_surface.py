@@ -553,7 +553,8 @@ def test_helper_download_routes_support_head_for_health_checks():
     assert {"GET", "HEAD"} <= methods_by_path["/mcp/helper/{platform}"]
     assert {"GET", "HEAD"} <= methods_by_path["/mcp/workspace/android.apk"]
 
-def test_public_tools_list_semantic_inventory_never_reexpands_to_full_catalog():
+@pytest.mark.parametrize("profile", ["debug", "forum", "triforce_admin"])
+def test_public_tools_list_semantic_inventory_never_reexpands_to_full_catalog(profile):
     import asyncio
     from types import SimpleNamespace
     from app.routes.mcp import handle_tools_list
@@ -563,10 +564,10 @@ def test_public_tools_list_semantic_inventory_never_reexpands_to_full_catalog():
         client=SimpleNamespace(host="127.0.0.1"),
         headers={}, cookies={}, query_params={},
     )
-    payload = asyncio.run(handle_tools_list({"inventory": "debug"}, request=request))
+    payload = asyncio.run(handle_tools_list({"inventory": profile}, request=request))
     names = {tool["name"] for tool in payload["tools"]}
     assert names == set()
-    assert payload["selected_inventory"] == "debug"
+    assert payload["selected_inventory"] == profile
     assert payload["inventories"] == {}
 
 
@@ -626,12 +627,19 @@ def test_authenticated_bridge_discovers_workspace_schemas_before_pairing_without
 async def test_paired_device_schema_withdrawn_when_runtime_capability_drops(monkeypatch):
     from app.services import mcp_workspace_bridge as bridge
 
+    from app.services.share_manifest import build_share_manifest
+
+    capabilities = ["app_ops", "computer_input"]
     binding = {
-        'mode': 'write',
-        'capabilities': ['app_ops', 'computer_input'],
-        'connection': None,
+        "mode": "read_only",
+        "capabilities": capabilities,
+        "connection": SimpleNamespace(share_manifest=build_share_manifest({
+            "mode": "read_only",
+            "capabilities": capabilities,
+            "resources": {"native": {"device": {"control": True}, "display": {"control": True}}},
+        })),
     }
-    monkeypatch.setattr(bridge, 'get_workspace_lease', lambda session_id: binding)
+    monkeypatch.setattr(bridge, "get_workspace_lease", lambda session_id: binding)
 
     result = await handle_tools_list({}, request=FakeRequest('public_guest', False, 'paired-device'))
     by_name = {tool['name']: tool for tool in result['tools']}
@@ -641,6 +649,19 @@ async def test_paired_device_schema_withdrawn_when_runtime_capability_drops(monk
         "aihelper_observe", "aihelper_screenshot", "aihelper_vision_start",
         "aihelper_vision_status", "aihelper_vision_observe", "aihelper_vision_stop",
     }.isdisjoint(by_name)
+
+    # The granted resource remains valid, but dropped runtime capabilities
+    # immediately withdraw their corresponding schemas, independently.
+    binding["capabilities"] = ["computer_input"]
+    result = await handle_tools_list({}, request=FakeRequest('public_guest', False, 'paired-device'))
+    assert "aihelper_input" in {tool["name"] for tool in result["tools"]}
+    assert "aihelper_app_ops" not in {tool["name"] for tool in result["tools"]}
+
+    binding["capabilities"] = ["app_ops"]
+    result = await handle_tools_list({}, request=FakeRequest('public_guest', False, 'paired-device'))
+    assert "aihelper_app_ops" in {tool["name"] for tool in result["tools"]}
+    assert "aihelper_input" not in {tool["name"] for tool in result["tools"]}
+
 
 
 

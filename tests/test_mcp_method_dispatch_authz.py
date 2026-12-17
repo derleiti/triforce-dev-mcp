@@ -22,6 +22,7 @@ from app.utils.triforce_logging import multi_logger
 def mcp_app(monkeypatch):
     monkeypatch.setattr(mcp, "_mcp_sessions", {})
     monkeypatch.setattr(mcp_auth, "MCP_ALLOW_UNAUTHENTICATED_LOCAL", False)
+    monkeypatch.delenv("MCP_GUEST_OLLAMA_MODEL", raising=False)
     monkeypatch.setenv("MCP_OAUTH_USER", "test-user")
     monkeypatch.setenv("MCP_OAUTH_PASS", "test-password")
     monkeypatch.setattr(multi_logger, "log_mcp", AsyncMock())
@@ -156,7 +157,7 @@ async def test_guest_protocol_methods_still_work(mcp_app):
         listing = await client.post("/v1/mcp", json=rpc("tools/list"))
         assert listing.status_code == 200, listing.text
         names = {tool["name"] for tool in listing.json()["result"]["tools"]}
-        assert "chat" in names and "shell" not in names
+        assert names == {"models", "search", "crawl", "aihelper_pair", "workspace_status", "workspace_pair"}
 
         ping = await client.post("/v1/mcp", json=rpc("ping"))
         assert ping.json()["result"] == {}
@@ -178,12 +179,17 @@ async def test_guest_protocol_methods_still_work(mcp_app):
             ack = await client.post("/v1/mcp", json=rpc(note))
             assert ack.json()["result"] == {}
 
-        # An allowed guest tool via the canonical path is unchanged.
+        # The canonical path still accepts an explicitly permitted guest tool.
         call = await client.post(
-            "/v1/mcp", json=rpc("tools/call", {"name": "current_time", "arguments": {}})
+            "/v1/mcp", json=rpc("tools/call", {"name": "models", "arguments": {}})
         )
         assert call.status_code == 200, call.text
         assert call.json()["result"]["isError"] is False
+        assert call.json()["result"]["structuredContent"] == {"models": [], "total": 0}
+        unlisted = await client.post(
+            "/v1/mcp", json=rpc("tools/call", {"name": "current_time", "arguments": {}})
+        )
+        assert_tool_forbidden(unlisted)
 
 
 async def test_guest_protocol_methods_via_messages_endpoint(mcp_app):
