@@ -4990,12 +4990,9 @@ async def mcp_sse_connect(request: Request):
         try:
             # First message: Tell client where to POST messages
             # This is the critical message Cursor expects!
+            # The messages endpoint never carries a credential: clients
+            # authenticate the POST with the Authorization header.
             messages_endpoint = f"/v1/mcp/messages/?session_id={session_id}"
-            access_token = None
-            if os.environ.get("ALLOW_QUERY_TOKEN_AUTH") == "1":
-                access_token = request.query_params.get("access_token")
-            if access_token:
-                messages_endpoint += f"&access_token={access_token}"
             yield f"event: endpoint\ndata: {messages_endpoint}\n\n"
 
             mcp_logger.info(f"SSE_ENDPOINT_SENT | Session: {session_id} | Endpoint: {messages_endpoint}")

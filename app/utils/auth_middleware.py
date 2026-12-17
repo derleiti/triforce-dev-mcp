@@ -10,7 +10,6 @@ Port-based authentication:
 from __future__ import annotations
 
 import logging
-import os
 from typing import Callable
 
 from fastapi import Request
@@ -18,6 +17,8 @@ from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from .mcp_auth import (
+    RESOURCE_METADATA_URL,
+    has_query_credential,
     is_valid_token,
     _is_public_guest_mcp_path,
 )
@@ -128,6 +129,15 @@ def _is_public_path(path: str) -> bool:
         return True
     return any(path.startswith(public) or path == public.rstrip("/") for public in PUBLIC_PATHS)
 
+
+def _is_mcp_path(path: str) -> bool:
+    return (
+        path == "/v1/mcp" or path.startswith("/v1/mcp/")
+        or path == "/mcp" or path.startswith("/mcp/")
+        or path in {"/v1/sse", "/v1/sse/", "/v1/messages", "/v1/messages/"}
+    )
+
+
 # Port that requires authentication (set by Apache for external requests)
 AUTH_REQUIRED_PORT = 9100
 
@@ -202,15 +212,17 @@ class AuthMiddleware(BaseHTTPMiddleware):
         logger.debug(f"AUTH_CHECK | IP: {client_ip} | X-Fwd-Port: {forwarded_port} | Path: {path}")
         
         auth_header = request.headers.get("Authorization", "")
-        x_mcp_token = request.headers.get("X-MCP-Token", "").strip()
-        query_token = ""
-        if os.environ.get("ALLOW_QUERY_TOKEN_AUTH") == "1":
-            query_token = (
-                request.query_params.get("access_token")
-                or request.query_params.get("mcp_token")
-                or request.query_params.get("token")
-                or ""
-            ).strip()
+
+        # Credentials in the URL are rejected, never validated (MCP spec
+        # 2026-07-28: Bearer header only). Scoped to MCP paths; other
+        # routes may legitimately use token-shaped query parameters.
+        if _is_mcp_path(path) and (
+            has_query_credential(request) or request.headers.get("x-mcp-token")
+        ):
+            logger.warning(f"AUTH_FAIL | IP: {client_ip} | Reason: legacy_credential_rejected")
+            return self._unauthorized_response(
+                request, "Credentials must be sent in the Authorization header"
+            )
 
         # Exact MCP transport endpoints are publishable without credentials.
         # If any credential is supplied, keep the existing validation path so an
@@ -218,29 +230,9 @@ class AuthMiddleware(BaseHTTPMiddleware):
         if (
             _is_public_guest_mcp_path(path)
             and not auth_header.strip()
-            and not x_mcp_token
-            and not query_token
         ):
             logger.debug(f"AUTH_OK | IP: {client_ip} | X-Fwd-Port: {forwarded_port} | Method: public_guest_passthrough")
             return await call_next(request)
-
-        # Method 0a: X-MCP-Token header (avoids clients overwriting Authorization)
-        if x_mcp_token:
-            if is_valid_token(x_mcp_token):
-                logger.debug(f"AUTH_OK | IP: {client_ip} | X-Fwd-Port: {forwarded_port} | Method: x-mcp-token")
-                return await call_next(request)
-            else:
-                logger.warning(f"AUTH_FAIL | IP: {client_ip} | Reason: invalid_x_mcp_token")
-                return self._unauthorized_response(request, "Invalid X-MCP-Token")
-
-        # Method 0b: query token fallback for MCP clients that drop custom headers on SSE
-        if query_token:
-            if is_valid_token(query_token):
-                logger.debug(f"AUTH_OK | IP: {client_ip} | X-Fwd-Port: {forwarded_port} | Method: query-token")
-                return await call_next(request)
-            else:
-                logger.warning(f"AUTH_FAIL | IP: {client_ip} | Reason: invalid_query_token")
-                return self._unauthorized_response(request, "Invalid query token")
 
         # Method 1: Bearer Token
         if auth_header.lower().startswith("bearer "):
@@ -255,14 +247,15 @@ class AuthMiddleware(BaseHTTPMiddleware):
         return self._unauthorized_response(request, "Authentication required")
 
     def _unauthorized_response(self, request: Request, detail: str) -> JSONResponse:
-        """Return 401 with proper WWW-Authenticate header."""
-        base_url = str(request.base_url).rstrip("/")
-        auth_server = f"{base_url}/v1" + "/.well-known/oauth-authorization-server"
-
+        """Return 401; MCP paths get an RFC 9728 resource_metadata challenge."""
+        if _is_mcp_path(request.url.path):
+            challenge = (
+                f'Bearer resource_metadata="{RESOURCE_METADATA_URL}", scope="mcp"'
+            )
+        else:
+            challenge = 'Bearer realm="AILinux MCP"'
         return JSONResponse(
             status_code=401,
             content={"detail": detail},
-            headers={
-                "WWW-Authenticate": f'Bearer realm="mcp", authorization_server="{auth_server}"'
-            }
+            headers={"WWW-Authenticate": challenge},
         )
