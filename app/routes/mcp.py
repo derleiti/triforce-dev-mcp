@@ -665,7 +665,7 @@ def _filter_tools_for_client(tools: List[Dict[str, Any]], request: Optional[Requ
 @public_router.get("/.well-known/oauth-authorization-server")
 async def oauth_authorization_server_metadata(request: Request) -> JSONResponse:
     from .oauth_service import oauth_metadata
-    return JSONResponse(await oauth_metadata(request))
+    return JSONResponse(await oauth_metadata())
 
 
 public_oauth_authorization_server_metadata = oauth_authorization_server_metadata
