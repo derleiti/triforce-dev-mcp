@@ -41,7 +41,5 @@ async def test_legacy_scoped_token_never_full_access(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_owner_discovery_scopes_only_mcp():
-    for path in ("/.well-known/oauth-authorization-server",
-                 "/.well-known/oauth-authorization-server/triforce-oauth"):
-        meta = await oauth_metadata(_request(path))
-        assert meta["scopes_supported"] == ["mcp"]
+    meta = await oauth_metadata()
+    assert meta["scopes_supported"] == ["mcp"]

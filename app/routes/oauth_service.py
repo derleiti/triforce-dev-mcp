@@ -92,8 +92,14 @@ def allowed(uri):
 
 @router.get("/.well-known/oauth-authorization-server")
 @router.get("/.well-known/oauth-authorization-server/triforce-oauth")
-async def oauth_metadata(request: Request):
-    base = auth.ISSUER if request.url.path.endswith("/triforce-oauth") else "https://api.ailinux.me"
+async def oauth_metadata():
+    # One issuer for every discovery variant (root, path-inserted and the
+    # /v1 alias): the consent redirect always sends iss=auth.ISSUER
+    # (RFC 9207), so metadata advertising a different issuer would make
+    # strict clients reject the authorization response as a mix-up.
+    # Unprefixed endpoints stay reachable via Apache shims for cached
+    # clients, but are no longer advertised here.
+    base = auth.ISSUER
     return {
         "issuer": base,
         "authorization_response_iss_parameter_supported": True,
@@ -109,7 +115,10 @@ async def oauth_metadata(request: Request):
     }
 
 
-@router.get("/.well-known/oauth-protected-resource")
+# No root protected-resource document: it would name the Dev resource for
+# every resource on this host, so a Workspace MCP client reading it gets a
+# resource that does not match its URL (RFC 9728 section 3.3). Only the
+# path-specific variants below are served.
 @router.get("/.well-known/oauth-protected-resource/v1/mcp/triforce")
 @router.get("/triforce-oauth/.well-known/oauth-protected-resource/v1/mcp/triforce")
 async def resource_metadata():
