@@ -146,6 +146,7 @@ def _fetch_pinned(parts, host, ip):
     raw = socket.create_connection((str(ip), 443), timeout=TIMEOUT)
     try:
         context = ssl.create_default_context()
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
         tls = context.wrap_socket(raw, server_hostname=host)
     except Exception:
         raw.close()

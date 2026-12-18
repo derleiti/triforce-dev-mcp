@@ -65,6 +65,55 @@ def fetch(monkeypatch):
     return state, calls
 
 
+
+def test_fetch_requires_tls12(monkeypatch):
+    """CodeQL py/insecure-protocol: never negotiate below TLS 1.2."""
+    import ssl as ssl_module
+    from types import SimpleNamespace
+    from urllib.parse import urlsplit as split
+
+    seen = {}
+
+    class FakeContext:
+        minimum_version = None
+
+        def wrap_socket(self, raw, server_hostname=None):
+            seen["minimum_version"] = self.minimum_version
+            seen["server_hostname"] = server_hostname
+            return raw
+
+    class FakeConnection:
+        def __init__(self, *a, **k):
+            self.sock = None
+
+        def putrequest(self, *a, **k):
+            pass
+
+        def putheader(self, *a, **k):
+            pass
+
+        def endheaders(self):
+            pass
+
+        def getresponse(self):
+            return SimpleNamespace(status=500, getheader=lambda name: None)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cimd.ssl, "create_default_context", FakeContext)
+    monkeypatch.setattr(
+        cimd.socket, "create_connection", lambda addr, timeout=None: object()
+    )
+    monkeypatch.setattr(cimd.http.client, "HTTPConnection", FakeConnection)
+    with pytest.raises(cimd.CimdError):
+        cimd._fetch_pinned(
+            split(CLIENT_ID), "client.example.com", ipaddress.ip_address("93.184.216.34")
+        )
+    assert seen["minimum_version"] == ssl_module.TLSVersion.TLSv1_2
+    assert seen["server_hostname"] == "client.example.com"
+
+
 def test_valid_document_resolves(fetch):
     client = cimd.resolve_client(CLIENT_ID, "203.0.113.9")
     assert client["client_id"] == CLIENT_ID
