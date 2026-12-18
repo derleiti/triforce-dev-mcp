@@ -200,6 +200,9 @@ async def authorize(request: Request):
         _reject_authorize("bad_pkce")
     if not re.fullmatch("[a-zA-Z0-9_-]{43}", challenge):
         _reject_authorize("bad_pkce")
+    if "resource" not in q:
+        # Step A: still accepted, only counted for the step-B decision.
+        auth.log_missing_resource("authorize", q.get("client_id"))
     nonce = secrets.token_urlsafe(32)
     data = dict(
         client_id=q["client_id"],
@@ -207,6 +210,7 @@ async def authorize(request: Request):
         challenge=challenge,
         state=q["state"],
         nonce=nonce,
+        aud=auth.RESOURCE,
     )
     with auth.transaction() as db:
         cookie = auth.save(db, "pending", data, 300)
