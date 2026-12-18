@@ -16,8 +16,6 @@ function ailinux_triforce_defaults(): array {
         'mcp_endpoint' => $legacy['mcp_endpoint'] ?? ($legacy['api_endpoint'] ?? 'https://api.ailinux.me'),
         'login_url' => $legacy['login_url'] ?? 'https://login.ailinux.me',
         'internal_key' => $legacy['internal_key'] ?? '',
-        'mcp_user' => defined('NOVA_MCP_USER') ? NOVA_MCP_USER : (getenv('MCP_OAUTH_USER') ?: ''),
-        'mcp_pass' => defined('NOVA_MCP_PASS') ? NOVA_MCP_PASS : (getenv('MCP_OAUTH_PASS') ?: ''),
         'webhook_secret' => defined('AILINUX_WEBHOOK_SECRET') ? AILINUX_WEBHOOK_SECRET : (getenv('WEBHOOK_SECRET') ?: ''),
     ];
 }
@@ -25,6 +23,7 @@ function ailinux_triforce_settings(): array {
     $defaults = ailinux_triforce_defaults();
     $stored = get_option(AILINUX_TRIFORCE_OPTION, []);
     if (!is_array($stored)) { $stored = []; }
+    unset($stored['mcp_user'], $stored['mcp_pass']);
     $settings = array_replace($defaults, $stored);
     // Runtime environment is the canonical source for the shared webhook HMAC key.
     // A stale database value must never override config/triforce.env.
@@ -72,8 +71,7 @@ function ailinux_triforce_sanitize_settings($input): array {
     foreach (['api_endpoint','api_endpoint_internal','mcp_endpoint','login_url'] as $key) {
         if (array_key_exists($key, $input)) { $out[$key] = ailinux_triforce_normalize_url($input[$key]); }
     }
-    if (array_key_exists('mcp_user', $input)) { $out['mcp_user'] = sanitize_text_field((string)$input['mcp_user']); }
-    foreach (['internal_key','mcp_pass','webhook_secret'] as $key) {
+    foreach (['internal_key','webhook_secret'] as $key) {
         if (!array_key_exists($key, $input)) { continue; }
         $value = trim((string)$input[$key]);
         if ($value === '' || hash_equals(AILINUX_TRIFORCE_MASK, $value)) { continue; }
@@ -127,8 +125,6 @@ function ailinux_triforce_render_admin_page(): void {
       <tr><th><label for="tf-mcp">MCP Endpoint</label></th><td><input id="tf-mcp" class="regular-text" type="url" name="<?php echo esc_attr(AILINUX_TRIFORCE_OPTION); ?>[mcp_endpoint]" value="<?php echo esc_attr($settings['mcp_endpoint']); ?>"></td></tr>
       <tr><th><label for="tf-login">AILinux Login URL</label></th><td><input id="tf-login" class="regular-text" type="url" name="<?php echo esc_attr(AILINUX_TRIFORCE_OPTION); ?>[login_url]" value="<?php echo esc_attr($settings['login_url']); ?>"></td></tr>
       <tr><th><label for="tf-internal-key">Internal Key</label></th><td><input id="tf-internal-key" class="regular-text" type="password" autocomplete="new-password" name="<?php echo esc_attr(AILINUX_TRIFORCE_OPTION); ?>[internal_key]" value="<?php echo !empty($settings['internal_key']) ? esc_attr(AILINUX_TRIFORCE_MASK) : ''; ?>"><p class="description">Leer/******** behaelt das vorhandene Secret.</p></td></tr>
-      <tr><th><label for="tf-mcp-user">MCP Benutzer</label></th><td><input id="tf-mcp-user" class="regular-text" type="text" name="<?php echo esc_attr(AILINUX_TRIFORCE_OPTION); ?>[mcp_user]" value="<?php echo esc_attr($settings['mcp_user']); ?>"></td></tr>
-      <tr><th><label for="tf-mcp-pass">MCP Passwort</label></th><td><input id="tf-mcp-pass" class="regular-text" type="password" autocomplete="new-password" name="<?php echo esc_attr(AILINUX_TRIFORCE_OPTION); ?>[mcp_pass]" value="<?php echo !empty($settings['mcp_pass']) ? esc_attr(AILINUX_TRIFORCE_MASK) : ''; ?>"></td></tr>
       <tr><th><label for="tf-webhook">Webhook Secret</label></th><td><input id="tf-webhook" class="regular-text" type="password" autocomplete="new-password" name="<?php echo esc_attr(AILINUX_TRIFORCE_OPTION); ?>[webhook_secret]" value="<?php echo !empty($settings['webhook_secret']) ? esc_attr(AILINUX_TRIFORCE_MASK) : ''; ?>"><p class="description">Ohne Secret werden signierte AILinux-User-Webhooks verweigert.</p></td></tr>
       </table><?php submit_button('TriForce Settings speichern'); ?></form><hr>
       <form method="post"><?php wp_nonce_field('ailinux_triforce_test_connection'); ?><input type="hidden" name="ailinux_triforce_test" value="1"><?php submit_button('Verbindung testen','secondary','submit',false); ?></form>

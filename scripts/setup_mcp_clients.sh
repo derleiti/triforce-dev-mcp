@@ -8,24 +8,7 @@ set -euo pipefail
 export PATH="${HOME}/.npm-global/bin:${HOME}/.local/bin:/usr/local/bin:/snap/bin:${PATH}"
 
 NODE="${1:-local}"
-MCP_EXTERNAL="https://api.ailinux.me/v1/mcp"
-MCP_LOCAL="$MCP_EXTERNAL"
-MCP_INTERNAL="$MCP_EXTERNAL"
-TRIFORCE_ENV="/home/zombie/workspace/triforce/config/triforce.env"
-if [[ -f "$TRIFORCE_ENV" ]]; then
-  set -a
-  source "$TRIFORCE_ENV"
-  set +a
-fi
-MCP_USER="${MCP_OAUTH_USER:-}"
-MCP_PASS="${MCP_OAUTH_PASS:-}"
-if [[ -z "$MCP_USER" || -z "$MCP_PASS" ]]; then
-  echo "MCP_OAUTH_USER/PASS missing in $TRIFORCE_ENV" >&2
-  exit 1
-fi
-AUTH_B64=$(printf '%s:%s' "$MCP_USER" "$MCP_PASS" | base64 -w0)
-AUTH_HEADER="Authorization: Basic ${AUTH_B64}"
-
+MCP_EXTERNAL="https://api.ailinux.me/v1/mcp/triforce"
 OK=1
 FAIL=0
 log() { echo "  $1"; }
@@ -38,23 +21,12 @@ echo ""
 
 # --- Test endpoints ---
 echo "[0] Testing MCP endpoints..."
-for url in "$MCP_LOCAL" "$MCP_INTERNAL"; do
-  code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 5 "$url" 2>/dev/null || echo "000")
-  if [[ "$code" == "200" ]]; then
-    ok "${url} → HTTP ${code}"
-  else
-    err "${url} → HTTP ${code}"
-  fi
-done
-# External with auth
-code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 5 -H "${AUTH_HEADER}" "$MCP_EXTERNAL" 2>/dev/null || echo "000")
-if [[ "$code" == "200" || "$code" == "405" ]]; then
-  ok "${MCP_EXTERNAL} → HTTP ${code} (with auth)"
+code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 5 -X POST "$MCP_EXTERNAL" || true)
+if [[ "$code" == "401" ]]; then
+  ok "Dev MCP requires OAuth. Complete sign-in in your client."
 else
-  err "${MCP_EXTERNAL} → HTTP ${code} (with auth)"
+  err "$MCP_EXTERNAL returned HTTP $code instead of 401"
 fi
-echo ""
-
 # --- 1. Antigravity CLI ---
 echo "[1/3] Antigravity CLI..."
 AGY_WRAPPER="/home/zombie/workspace/triforce/triforce/bin/agy-triforce"
@@ -103,7 +75,7 @@ if command -v claude &>/dev/null; then
   claude mcp remove ailinux-local 2>/dev/null || true
   claude mcp remove ailinux-internal 2>/dev/null || true
   claude mcp remove ailinux-external 2>/dev/null || true
-  if echo "$CLAUDE_STATUS" | grep -q "ailinux-triforce-dev-mcp.*Connected"; then
+  if echo "$CLAUDE_STATUS" | grep -F "$MCP_EXTERNAL" | grep -q "ailinux-triforce-dev-mcp.*Connected"; then
     ok "ailinux-triforce-dev-mcp already connected"
   else
     claude mcp remove ailinux-triforce-dev-mcp 2>/dev/null || true

@@ -4,10 +4,12 @@ Endpoints for managing global settings, model configs, and agent configs.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
+import re
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException, Depends, Query
+from fastapi import APIRouter, HTTPException, Depends, Query, Request, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field
 import secrets
@@ -363,6 +365,47 @@ async def get_agent_temperature(agent_id: str) -> Dict[str, Any]:
 # =============================================================================
 # API Keys Endpoints
 # =============================================================================
+
+async def wordpress_vault_admin(request: Request, response: Response) -> str:
+    """Only the WordPress dashboard may redeem this method- and body-bound proof."""
+    from ..services.dev_oauth import wordpress
+
+    proofs = request.headers.getlist("x-triforce-vault-proof")
+    if len(proofs) != 1 or not re.fullmatch(r"[a-f0-9]{64}", proofs[0]):
+        raise HTTPException(403, "WordPress admin proof required")
+    binding = hashlib.sha256(request.method.encode() + b"\n" + await request.body()).hexdigest()
+    result = await wordpress("vault-check", {"proof": proofs[0], "binding": binding})
+    response.headers["Cache-Control"] = "no-store"
+    return f"wordpress:{result['uid']}"
+
+
+# The WordPress dashboard manages provider keys only. Exclude infrastructure,
+# passwords, account settings and service URLs from both reads and writes.
+WP_PROVIDER_KEYS = frozenset({
+    "gemini_api_key", "anthropic_api_key", "mistral_api_key", "huggingface_api_key",
+    "gpt_oss_api_key", "groq_api_key", "cerebras_api_key", "cohere_api_key",
+    "openrouter_api_key", "together_api_key", "fireworks_api_key", "jina_api_key",
+})
+
+
+@router.get("/wordpress-keys")
+async def wordpress_read_keys(user: str = Depends(wordpress_vault_admin)):
+    keys = await settings_controller.get_api_keys(mask_secrets=True)
+    return {"api_keys": {k: "****" if v else "" for k, v in keys.items() if k in WP_PROVIDER_KEYS}}
+
+
+@router.put("/wordpress-keys")
+async def wordpress_update_key(
+    updates: BulkAPIKeyUpdate, user: str = Depends(wordpress_vault_admin)
+):
+    if len(updates.keys) != 1:
+        raise HTTPException(400, "One key per dashboard operation")
+    key, value = next(iter(updates.keys.items()))
+    if key not in WP_PROVIDER_KEYS or not re.fullmatch(r"[a-zA-Z0-9._~+/=-]{1,4096}", value):
+        raise HTTPException(400, "Unsupported provider key")
+    await settings_controller.set_api_keys(updates.keys, modified_by=user)
+    return {"success": True, "updated": 1, **await wordpress_read_keys(user=user)}
+
 
 @router.get("/api-keys")
 async def get_api_keys(user: str = Depends(verify_settings_auth)) -> Dict[str, Any]:
