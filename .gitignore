@@ -278,6 +278,7 @@ android_workspace/**/build/
 !tests/test_tool_result_logging.py
 
 !tests/test_slack_notifications.py
+!tests/test_idle_snapshot_unreadable.py
 docker/wordpress/.cf_token
 docker/wordpress/.cf_token.DISABLED
 

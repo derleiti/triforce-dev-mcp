@@ -201,17 +201,29 @@ def create_snapshot(workspace: str | Path, *, snapshot_root: str | Path = SNAPSH
     target_root.mkdir(parents=True, exist_ok=True)
     target = Path(tempfile.mkdtemp(prefix="idle-", dir=target_root))
     raw = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+    skipped: list[str] = []
     try:
         for item in raw.split(b"\0"):
             if not item:
                 continue
             rel = item.decode("utf-8", errors="surrogateescape")
             src, dst = root / rel, target / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            if src.is_symlink():
-                dst.symlink_to(os.readlink(src))
-            elif src.is_file():
-                shutil.copy2(src, dst)
+            try:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if src.is_symlink():
+                    dst.symlink_to(os.readlink(src))
+                elif src.is_file():
+                    shutil.copy2(src, dst)
+            except OSError:
+                # One unreadable tracked file (e.g. a uid-82 WordPress plugin
+                # file with mode 640) must not fail the whole idle cycle.
+                # Skip it, keep analysing everything else, and say so once.
+                skipped.append(rel)
+        if skipped:
+            logger.warning(
+                "idle snapshot skipped %d unreadable file(s): %s",
+                len(skipped), ", ".join(skipped[:5]),
+            )
         return target
     except Exception:
         shutil.rmtree(target, ignore_errors=True)

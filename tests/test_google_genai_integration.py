@@ -103,3 +103,14 @@ def test_curated_gemini_allowed_only_documented_free_attested(monkeypatch):
     # Pro/preview never admitted even if attested by mistake.
     monkeypatch.setenv("TRIFORCE_GEMINI_FREE_MODEL_IDS", "gemini/gemini-3.1-pro-preview")
     assert client_chat.is_curated_model(_entry("gemini/gemini-3.1-pro-preview")) is False
+
+
+def test_ai_studio_resolver_falls_back_to_single_gemini_key(monkeypatch):
+    # End state after rotation: only GEMINI_API_KEY remains. Media paths
+    # (native image / Imagen / Veo) resolve through resolve_ai_studio_key
+    # and must keep working without GOOGLE_AI_STUDIO_KEY.
+    monkeypatch.delenv("GOOGLE_AI_STUDIO_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_GEMINI_KEY", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "rotated")
+    assert google_genai.resolve_ai_studio_key() == "rotated"
+    assert google_genai.configured_key_names() == ("GEMINI_API_KEY",)
