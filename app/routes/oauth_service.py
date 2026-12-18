@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import secrets
+import time
 from collections import defaultdict
 from html import escape
 from pathlib import Path
@@ -15,7 +16,8 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
-from ..services import dev_oauth as auth
+from ..services import cimd, dev_oauth as auth
+from ..utils.mcp_security import client_ip
 
 logger = logging.getLogger("ailinux.oauth")
 router = APIRouter(tags=["OAuth 2.0"])
@@ -112,6 +114,7 @@ async def oauth_metadata():
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
         "scopes_supported": ["mcp"],
+        "client_id_metadata_document_supported": True,
     }
 
 
@@ -144,6 +147,7 @@ async def register(request: Request):
         return JSONResponse({"error": "invalid_client_metadata"}, 400)
     return {
         "client_id": "tf-" + auth.digest(uri),
+        "client_id_issued_at": int(time.time()),
         "redirect_uris": [uri],
         "token_endpoint_auth_method": "none",
         "grant_types": ["authorization_code", "refresh_token"],
@@ -186,8 +190,6 @@ async def authorize(request: Request):
     challenge = q.get("code_challenge", "")
     if not allowed(uri):
         _reject_authorize("redirect_not_allowed")
-    if q.get("client_id") != "tf-" + auth.digest(uri):
-        _reject_authorize("client_id_mismatch")
     if q.get("response_type") != "code":
         _reject_authorize("bad_response_type")
     if q.get("scope", "mcp") != "mcp":
@@ -200,18 +202,38 @@ async def authorize(request: Request):
         _reject_authorize("bad_pkce")
     if not re.fullmatch("[a-zA-Z0-9_-]{43}", challenge):
         _reject_authorize("bad_pkce")
+    # Cheap parameter checks run before any CIMD fetch, so malformed
+    # requests cannot amplify into outbound document requests.
+    client_id = q.get("client_id", "")
+    client_name = None
+    if client_id == "tf-" + auth.digest(uri):
+        pass  # Dynamic registration (DCR) fallback, unchanged.
+    elif cimd.is_cimd_client_id(client_id):
+        try:
+            client = await run_in_threadpool(
+                cimd.resolve_client, client_id, client_ip(request)
+            )
+        except cimd.CimdError as error:
+            _reject_authorize("cimd_" + error.reason)
+        if uri not in client["redirect_uris"]:
+            _reject_authorize("cimd_redirect_not_listed")
+        client_name = client["client_name"]
+    else:
+        _reject_authorize("client_id_mismatch")
     if "resource" not in q:
         # Step A: still accepted, only counted for the step-B decision.
         auth.log_missing_resource("authorize", q.get("client_id"))
     nonce = secrets.token_urlsafe(32)
     data = dict(
-        client_id=q["client_id"],
+        client_id=client_id,
         redirect_uri=uri,
         challenge=challenge,
         state=q["state"],
         nonce=nonce,
         aud=auth.RESOURCE,
     )
+    if client_name:
+        data["client_name"] = client_name
     with auth.transaction() as db:
         cookie = auth.save(db, "pending", data, 300)
     # Google sign-in is looped through WordPress: the Site Kit
@@ -227,6 +249,7 @@ async def authorize(request: Request):
     return bind(
         page(
             f"""<small>TRIFORCE DEV MCP</small><h1>Anmelden</h1>
+        <p>Client <code>{escape(client_id)}</code></p>
         <p>Rückgabe an <code>{escape(uri)}</code></p>
         {google}"""
         ),
@@ -317,6 +340,7 @@ async def login(provider: str, request: Request):
         )
     return bind(
         page(f"""<small>{escape(identity["email"])}</small><h1>Dev-Zugriff erlauben?</h1>
+        <p>Client{(" " + escape(pending["client_name"])) if pending.get("client_name") else ""} <code>{escape(pending["client_id"])}</code></p>
         <p>Empfänger <code>{escape(pending["redirect_uri"])}</code></p>
         <p>Dieser KI-Anbieter erhält erneuerbaren Vollzugriff auf TriForce, einschließlich Shell, Dateien und Serververwaltung. Nur freigeben, wenn du diese Verbindung selbst gestartet hast.</p>
         <form method="post" action="/consent"><input type="hidden" name="csrf" value="{csrf}">
