@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import logging
 import re
 import secrets
 import sqlite3
@@ -53,12 +54,28 @@ ISSUER = "https://api.ailinux.me/triforce-oauth"
 PATH = "/v1/mcp/triforce"
 RESOURCE = "https://api.ailinux.me" + PATH
 DIRECTORY = Path.home() / ".local/state/triforce-dev-oauth"
+logger = logging.getLogger("ailinux.oauth")
 ACCESS_TTL = 900
 REFRESH_TTL = 90 * 86400
 
 
 def digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
+
+
+def log_missing_resource(endpoint, client_id):
+    """Count clients that omit the RFC 8707 resource parameter.
+
+    Step A of the resource-indicator rollout: missing resource is still
+    accepted, only logged (event, endpoint, client_id; never tokens,
+    codes, secrets or query strings) so step B (mandatory resource) can
+    be decided on real client data.
+    """
+    logger.info(
+        "oauth_resource_missing endpoint=%s client_id=%s",
+        endpoint,
+        client_id or "-",
+    )
 
 
 def pkce(verifier):
@@ -145,6 +162,9 @@ def _exchange(form):
         if (
             data["client_id"] != form.get("client_id")
             or form.get("resource", RESOURCE) != RESOURCE
+            # Grants issued before audience binding carry no aud; they are
+            # treated as Dev-audience once instead of being invalidated.
+            or data.get("aud", RESOURCE) != RESOURCE
         ):
             return None
         if actual == "spent" and kind == "refresh":
@@ -164,7 +184,13 @@ def _exchange(form):
             db.execute("DELETE FROM grants WHERE key=?", (key,))
         else:
             db.execute("UPDATE grants SET kind='spent' WHERE key=?", (key,))
-        identity = {"client_id": data["client_id"], "identity": data["identity"]}
+        if "resource" not in form:
+            log_missing_resource("token", data["client_id"])
+        identity = {
+            "client_id": data["client_id"],
+            "identity": data["identity"],
+            "aud": RESOURCE,
+        }
         return {
             "token_type": "Bearer",
             "scope": "mcp",
@@ -188,11 +214,23 @@ async def authenticate(request):
                 (digest(match[1]),),
             ).fetchone()
         if row:
-            identity = json.loads(row[0])["identity"]
+            grant = json.loads(row[0])
+            # Audience binding (RFC 8707): a token issued for another
+            # resource is rejected here. Legacy grants without aud are
+            # treated as Dev-audience so existing sessions survive.
+            if grant.get("aud", RESOURCE) != RESOURCE:
+                raise HTTPException(
+                    401,
+                    "TriForce OAuth required",
+                    headers={
+                        "WWW-Authenticate": f'Bearer resource_metadata="{ISSUER}/.well-known/oauth-protected-resource{PATH}", scope="mcp"'
+                    },
+                )
+            identity = grant["identity"]
             await check_admin(identity)
             request.state.mcp_auth_user = identity["email"]
             request.state.mcp_auth_method = "dev_oauth"
-            request.state.mcp_auth_client_id = json.loads(row[0])["client_id"]
+            request.state.mcp_auth_client_id = grant["client_id"]
             request.state.mcp_auth_full_access = True
             return identity["email"]
     raise HTTPException(
