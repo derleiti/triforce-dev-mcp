@@ -85,6 +85,7 @@ def finish(client, q, response, choice="allow"):
         client_id=q["client_id"],
         redirect_uri=URI,
         code_verifier=VERIFIER,
+        resource=auth.RESOURCE,
     )
 
 
@@ -154,6 +155,7 @@ def test_full_flow(client, monkeypatch):
         grant_type="refresh_token",
         client_id=form["client_id"],
         refresh_token=tokens["refresh_token"],
+        resource=auth.RESOURCE,
     )
     rotated = client.post("/token", data=refresh).json()
     assert rotated["refresh_token"] != tokens["refresh_token"]
@@ -199,6 +201,7 @@ def test_wordpress_admin_and_removal(client, monkeypatch):
                 grant_type="refresh_token",
                 client_id=q["client_id"],
                 refresh_token=tokens["refresh_token"],
+                resource=auth.RESOURCE,
             ),
         ).status_code
         == 403

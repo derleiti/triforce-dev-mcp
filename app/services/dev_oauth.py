@@ -63,18 +63,19 @@ def digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
 
 
-def log_missing_resource(endpoint, client_id):
-    """Count clients that omit the RFC 8707 resource parameter.
+def log_rejected_resource(endpoint, client_id):
+    """Count clients rejected for omitting the RFC 8707 resource parameter.
 
-    Step A of the resource-indicator rollout: missing resource is still
-    accepted, only logged (event, endpoint, client_id; never tokens,
-    codes, secrets or query strings) so step B (mandatory resource) can
-    be decided on real client data.
+    Step B of the resource-indicator rollout: missing resource is rejected.
+    Only the event, endpoint and client_id are logged (never tokens, codes,
+    secrets, parameter values or query strings); the client_id is sanitized
+    because the authorize path logs it before client validation.
     """
-    logger.info(
-        "oauth_resource_missing endpoint=%s client_id=%s",
+    safe = re.sub(r"[^A-Za-z0-9._~:/?#@!$&'()*+,;=%-]", "-", str(client_id or "-"))
+    logger.warning(
+        "oauth_resource_rejected endpoint=%s client_id=%s",
         endpoint,
-        client_id or "-",
+        safe[:200] or "-",
     )
 
 
@@ -159,9 +160,15 @@ def _exchange(form):
             return None
         actual, family, raw = row
         data = json.loads(raw)
+        if "resource" not in form:
+            # Mandatory since step B. Reject before consuming the code or
+            # marking the refresh token spent, so a client that retries
+            # with the resource parameter can still complete the grant.
+            log_rejected_resource("token", data["client_id"])
+            return None
         if (
             data["client_id"] != form.get("client_id")
-            or form.get("resource", RESOURCE) != RESOURCE
+            or form.get("resource") != RESOURCE
             # Grants issued before audience binding carry no aud; they are
             # treated as Dev-audience once instead of being invalidated.
             or data.get("aud", RESOURCE) != RESOURCE
@@ -184,8 +191,6 @@ def _exchange(form):
             db.execute("DELETE FROM grants WHERE key=?", (key,))
         else:
             db.execute("UPDATE grants SET kind='spent' WHERE key=?", (key,))
-        if "resource" not in form:
-            log_missing_resource("token", data["client_id"])
         identity = {
             "client_id": data["client_id"],
             "identity": data["identity"],

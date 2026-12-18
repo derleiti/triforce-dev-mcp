@@ -196,7 +196,13 @@ async def authorize(request: Request):
         _reject_authorize("bad_scope")
     if not 1 <= len(q.get("state", "")) <= 1024:
         _reject_authorize("bad_state")
-    if q.get("resource", auth.RESOURCE) != auth.RESOURCE:
+    if "resource" not in q:
+        # Mandatory since step B (RFC 8707). Checked with the other cheap
+        # parameters, before any CIMD fetch, and never redirected: the
+        # redirect_uri is not validated yet at this point.
+        auth.log_rejected_resource("authorize", q.get("client_id"))
+        _reject_authorize("missing_resource")
+    if q.get("resource") != auth.RESOURCE:
         _reject_authorize("bad_resource")
     if q.get("code_challenge_method") != "S256":
         _reject_authorize("bad_pkce")
@@ -220,9 +226,6 @@ async def authorize(request: Request):
         client_name = client["client_name"]
     else:
         _reject_authorize("client_id_mismatch")
-    if "resource" not in q:
-        # Step A: still accepted, only counted for the step-B decision.
-        auth.log_missing_resource("authorize", q.get("client_id"))
     nonce = secrets.token_urlsafe(32)
     data = dict(
         client_id=client_id,
