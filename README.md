@@ -22,8 +22,8 @@ TriForce is the control, orchestration and policy plane behind AILinux. It conne
 | Component | Current published/source line | Role |
 |---|---:|---|
 | **TriForce** | **2.86.8** | Control plane, canonical MCP/API, agents, memory, policy and federation |
-| **AICoder** | **1.4.3** | Coding/DevOps worker, Team Runtime and local Project Memory client |
-| **AILinux Helper** | **2.90.34** | Cross-platform workspace/device endpoint and capability executor |
+| **AICoder** | **1.6.0** | Coding/DevOps worker, Team Runtime and local Project Memory client |
+| **AILinux Helper** | **2.91.3** | Cross-platform workspace/device endpoint and capability executor |
 | **AILinux Loom** | **0.3.0a6** | Unified capability/control-center fabric |
 
 Runtime state and each repository's own version metadata remain authoritative if this table ever lags behind a release.
