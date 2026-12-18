@@ -11,7 +11,7 @@ Produktiver TriForce läuft aus `/home/zombie/workspace/triforce`.
 ## MCP-SERVER-HOWTO — IMMER BEACHTEN
 
 1. Immer zuerst `workspace_status` prüfen. `connected=true` bedeutet nur Lease vorhanden. Für lokale Ausführung müssen zusätzlich `transport_state=online` und `executor_online=true` sein.
-2. Die live gemeldeten `capabilities` sind autoritativ. Android `computer_observe`, `computer_input` und `app_ops` existieren nur, wenn Computer Control vom User freigegeben UND der Android AccessibilityService ready ist.
+2. Die live gemeldeten `capabilities` sind autoritativ. Android `computer_observe` und `computer_input` setzen Computer Control UND einen bereiten AccessibilityService voraus. Auf Smartphone/TV gilt das auch für `app_ops`. Der Quest-Preview-Adapter (2.91.0 RC2, PR derleiti/ailinux-helper#17) kann `app_ops` alternativ über eine separate lokale Launcher-Freigabe anbieten. Diese erlaubt nur List/Launch/Focus; sie schaltet keine Display-Eingaben frei. Launch erfordert ein interaktives Headset und einen fokussierten Helper. Nach Prozessneustart ist die Quest-Freigabe standardmäßig aus.
 3. Pair-Code = kurzlebiger Bootstrap. Nach erfolgreichem Pairing muss der Helper das vom Server gelieferte Resume-Credential dauerhaft speichern und bei App-/Netz-/Backend-Neustart damit resumieren. Nicht reflexartig neu pairen.
 4. Bei Android-Steuerung immer: `computer_observe` → semantisches `target_id`/invoke → erneut `computer_observe`. Target-IDs sind scene-lokal und nach UI-Wechsel neu aufzulösen.
 5. Live-Canary ist ausschließlich das alte Android-9-Gerät **ZTE 2050**. Den Pixel 10 NICHT anfassen. Vor Mutation Gerät über Client-Info/Serverlog eindeutig verifizieren.

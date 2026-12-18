@@ -1,16 +1,18 @@
 # MCP Tools Reference
 
-**Last Updated:** 2026-09-09
-**Default MCP surface:** 39 core tools
-**Full canonical surface:** 79 tools
+## Workspace MCP discovery
 
-## Overview
+Connect to `https://api.ailinux.me/v1/mcp` over Streamable HTTP. After initialization, request `tools/list` to see the current catalog for this session. Use `inventory=core` for a smaller set, or choose a profile such as `code`, `files` or `vision`. Tool counts vary with the deployment, profile and permissions. The reference below includes tools restricted to authenticated and administrative clients.
 
-TriForce now exposes a **minimal 39-tool default surface** through `/v1/mcp`. Clients can request `inventory=all` for the **79-tool canonical surface** or a specialized inventory such as `memory`, `filesystem`, `group_chat`, `forum`, `wordpress`, `browser` or `integration`. Legacy aliases and duplicate handlers may remain callable for compatibility, but they are intentionally hidden from normal model discovery.
+For local work, check `workspace_status` without a Share ID first. Pair only when the user shares a one-time ID from AILinux Helper. Confirm that the transport is online, the executor is available and the requested capability is granted. A visible schema alone cannot authorize an action. Authenticated account integrations have separate access checks.
+
+Public discovery describes each tool across **all** its supported modes. `readOnlyHint` means every mode only retrieves information. `openWorldHint` flags interaction with public or open-ended external destinations. `destructiveHint` flags possible irreversible actions such as overwriting a file or sending a message. For example, `file_tree` only reads, while `file_ops` can overwrite files. A status call that accepts a one-time pairing ID can consume it. Clients should still check the arguments and obtain the appropriate user permission before acting.
 
 `app/routes/mcp.py` is the single canonical MCP discovery and tool-call dispatcher. Compatibility functions in `app/services/mcp_service.py` delegate to it; they do not maintain a second registry.
 
 ## Authentication
+
+Public guest discovery works without credentials. Use the authentication method configured for your account when accessing protected integrations.
 
 ```bash
 # Basic Auth
@@ -307,7 +309,7 @@ Canonical scopes:
 - `triforce_auth` — account/integration capabilities such as mail, Flarum, WordPress, notifications, Nova account bridge and n8n; authenticated TriForce access is required.
 - `triforce_admin` — TriForce engine administration: agents/group chat, mesh/remote nodes, services/containers/config/debug, model-runtime administration, vault and other engine-owned controls.
 
-Task-oriented discovery profiles include `code`, `files`, `vision`, `system`, `research`, `automation`, `communication`, `collaboration`, `aihelper`, `workspace`, `models`, `network`, `security`, and `admin`. `tools/list` preserves the requested profile instead of re-expanding a small inventory after workspace overlay. The default core therefore stays focused on global AI/workspace primitives plus the Helper bootstrap/device schemas; TriForce admin/auth tools are selected explicitly when the caller has the required authority.
+Task-oriented discovery profiles include `code`, `files`, `vision`, `system`, `research`, `automation`, `communication`, `collaboration`, `aihelper`, `workspace`, `models`, `network`, `security`, and `admin`. `tools/list` preserves the requested profile instead of re-expanding a small inventory after workspace overlay. The explicit core profile stays focused on global AI/workspace primitives plus the Helper bootstrap/device schemas; TriForce admin/auth tools are selected explicitly when the caller has the required authority.
 
 Every canonical tool is decorated with `x_scope`, `x_namespace`, `x_access`, `x_task_inventory`, `x_inventory_groups`, `x_usage_hint`, `x_display_name`, and `x_tooltip`. The inventory catalog includes compact per-tool rows so clients can render scrollable task groups and show the usage tooltip while the AI/user changes the active tool set.
 
@@ -321,7 +323,7 @@ All MCP/agent initialization prompts also apply a two-pass evidence-reflection l
 
 ### Tool-surface invariants
 
-The canonical registry is the schema source of truth. `tools/list` may intentionally narrow it by task profile, ownership scope, authentication, share grants and client capability. `aihelper_pair` is the canonical Helper/share lifecycle control and stays in the default core profile so modern MCP clients can discover pairing before a local executor is attached. It supports `status`, `pair`, `reconnect` and explicit `disconnect`/revocation. Public/Local MCP also advertises the shipped compatibility names (`workspace_status`, `workspace_pair` and the legacy device names such as `computer_observe`, `computer_input` and `app_ops`) because some hosts cache tool schemas for an entire conversation and cannot adopt a renamed tool mid-session. These compatibility schemas route through the same workspace bridge and do not weaken execution authority: the live lease, advertised Helper capability and share manifest remain mandatory.
+The canonical registry is the schema source of truth. `tools/list` may intentionally narrow it by task profile, ownership scope, authentication, share grants and client capability. `aihelper_pair` is the canonical Helper/share lifecycle control and stays in the core profile so modern MCP clients can discover pairing before a local executor is attached. It supports `status`, `pair`, `reconnect` and explicit `disconnect`/revocation. Public/Local MCP also advertises the shipped compatibility names (`workspace_status`, `workspace_pair` and the legacy device names such as `computer_observe`, `computer_input` and `app_ops`) because some hosts cache tool schemas for an entire conversation and cannot adopt a renamed tool mid-session. These compatibility schemas route through the same workspace bridge and do not weaken execution authority: the live lease, advertised Helper capability and share manifest remain mandatory.
 
 ### Tool ownership and task inventories
 

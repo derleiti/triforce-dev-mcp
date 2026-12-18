@@ -240,6 +240,28 @@ def test_portable_device_read_and_control_are_separate_grants():
     assert manifest_has_grant(controlled, RESOURCE_DEVICE, "control") is True
 
 
+def test_quest_launcher_only_grant_does_not_enable_input_or_compute():
+    payload = {
+        "access_mode": "off",
+        "capabilities": ["app_ops", "computer_screenshot", "vision_status"],
+        "resources": {"native": {
+            "device": {"requested": True, "control": True,
+                       "app_control_only": True, "accessibility_ready": False},
+            "display": {"observe": True, "control": False},
+        }},
+    }
+    manifest = build_share_manifest(payload)
+    assert manifest_has_grant(manifest, RESOURCE_DEVICE, "control")
+    assert manifest_has_grant(manifest, RESOURCE_DISPLAY, "observe")
+    assert not manifest_has_grant(manifest, RESOURCE_DISPLAY, "control")
+    assert not manifest_has_grant(manifest, RESOURCE_COMPUTE, "execute")
+    assert not manifest_has_grant(manifest, RESOURCE_WORKSPACE, "write")
+    # Stale profile alone must not grant app control after capability removal.
+    payload["capabilities"].remove("app_ops")
+    revoked = build_share_manifest(payload)
+    assert not manifest_has_grant(revoked, RESOURCE_DEVICE, "control")
+
+
 def test_display_observe_and_control_are_independent():
     control_only = build_share_manifest({"access_mode": "off", "capabilities": ["computer_input"], "resources": {"native": {"display": {"control": True}}}})
     display = manifest_resource(control_only, RESOURCE_DISPLAY)

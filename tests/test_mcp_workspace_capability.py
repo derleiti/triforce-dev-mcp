@@ -211,6 +211,37 @@ def test_resume_token_reconnects_same_session_after_suspend():
     assert sessions.get_workspace('session-A')['client_id'] == 'mobile-2'
 
 
+def test_resumed_share_refresh_replaces_capabilities_even_when_empty():
+    code = sessions.create_web_pair_code()
+    first = DummyConnection('initial-helper')
+    waiting = sessions.register_waiting_workspace(code, first, mode='read_only',
+                                                  capabilities=['device_info', 'vision_observe'])
+    token = waiting['resume_token']
+    replacement = DummyConnection('resumed-helper')
+    # Settings may change before the user sends the pending Join ID.
+    pending = sessions.reconnect_workspace_with_resume_token(
+        token, replacement, mode='read_only', capabilities=['device_info'])
+    assert pending['waiting_for_session'] is True
+    assert pending['resume_token'] == token
+    claimed = sessions.claim_waiting_workspace(code, 'session-A')
+    assert claimed['lease_id'] == pending['lease_id']
+    # Cleanup of the old transport must not suspend the replacement.
+    sessions.suspend_connection(first)
+    assert sessions.get_workspace('session-A')['connection'] is replacement
+    # Active settings refresh uses the same durable credential and connection.
+    refreshed = sessions.reconnect_workspace_with_resume_token(
+        token, replacement, mode='read_only', capabilities=[])
+    assert refreshed['lease_id'] == claimed['lease_id']
+    assert refreshed['resume_token'] == token
+    assert refreshed['capabilities'] == []
+    assert sessions.get_workspace('session-A')['capabilities'] == []
+    # Missing list retains the last explicit grants; an empty list never does.
+    resumed = sessions.reconnect_workspace_with_resume_token(
+        token, replacement, mode='write', capabilities=None)
+    assert resumed['capabilities'] == []
+    assert resumed['mode'] == 'read_only'
+
+
 def test_resume_token_can_authorize_an_additional_transport_alias():
     code = sessions.create_web_pair_code()
     conn = DummyConnection('mobile-1')
@@ -1252,6 +1283,30 @@ async def test_computer_input_uses_display_control_without_extra_device_control_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["mouse_down", "mouse_up"])
+async def test_quest_drag_requires_display_grant_and_live_feature_marker(action):
+    conn = DummyConnection("quest-drag")
+    conn.share_manifest = {"grants": [{"resource": "display", "action": "control"}]}
+    req = DummyRequest("session-quest-drag")
+    args = {"action": action, "button": "left"}
+    sessions.bind_workspace("session-quest-drag", conn, mode="write", capabilities=["computer_input"])
+    blocked = await call_public_local_tool(req, "aihelper_input", args)
+    assert blocked["structuredContent"]["code"] == "WORKSPACE_QUEST_HID_DRAG_UNAVAILABLE"
+    assert conn.calls == []
+    sessions.bind_workspace("session-quest-drag", conn, mode="write", capabilities=["computer_input", "quest_hid_drag"])
+    conn.share_manifest = {"grants": []}
+    blocked = await call_public_local_tool(req, "aihelper_input", args)
+    assert blocked["structuredContent"]["code"] == "WORKSPACE_DISPLAY_CONTROL_GRANT_REQUIRED"
+    assert conn.calls == []
+    conn.share_manifest = {"grants": [{"resource": "display", "action": "control"}]}
+    allowed = await call_public_local_tool(req, "aihelper_input", args)
+    assert allowed["isError"] is False
+    assert conn.calls[-1][1]["tool"] == "computer_input"
+    assert conn.calls[-1][1]["arguments"]["action"] == action
+    assert conn.calls[-1][1]["arguments"]["button"] == "left"
+
+
+@pytest.mark.asyncio
 async def test_app_ops_always_requires_device_control_grant():
     conn = DummyConnection('android-apps')
     conn.share_manifest = {
@@ -1273,13 +1328,51 @@ async def test_app_ops_always_requires_device_control_grant():
     assert conn.calls[-1][1]['tool'] == 'app_ops'
 
 
-def test_live_vision_tools_are_canonical_and_discoverable_when_unpaired():
+@pytest.mark.asyncio
+async def test_quest_app_only_profile_does_not_authorize_display_input():
+    from app.services.share_manifest import build_share_manifest
+
+    caps = ['app_ops', 'computer_screenshot']
+    conn = DummyConnection('quest-launcher')
+    payload = {
+        'access_mode': 'off',
+        'capabilities': caps,
+        'resources': {'native': {
+            'device': {'control': True, 'app_control_only': True,
+                       'accessibility_ready': False},
+            'display': {'observe': True, 'control': False},
+        }},
+    }
+    conn.share_manifest = build_share_manifest(payload)
+    sessions.bind_workspace('session-A', conn, mode='write', capabilities=caps)
+    req = DummyRequest('session-A')
+    allowed = await call_public_local_tool(req, 'app_ops', {'action': 'list'})
+    assert allowed['isError'] is False
+    assert conn.calls[-1][1]['tool'] == 'app_ops'
+    denied = await call_public_local_tool(req, 'computer_input', {'action': 'home'})
+    assert denied['structuredContent']['code'] == 'WORKSPACE_TOOL_UNAVAILABLE'
+    assert len(conn.calls) == 1
+
+    # Even a stale advertised input capability must not bypass display consent.
+    sessions.bind_workspace('session-A', conn, mode='write',
+                            capabilities=caps + ['computer_input'])
+    denied = await call_public_local_tool(req, 'computer_input', {'action': 'home'})
+    assert denied['structuredContent']['code'] == 'WORKSPACE_DISPLAY_CONTROL_GRANT_REQUIRED'
+    assert len(conn.calls) == 1
+
+    # Revocation must also block a cached app_ops schema.
+    payload['resources']['native']['device']['control'] = False
+    conn.share_manifest = build_share_manifest(payload)
+    denied = await call_public_local_tool(req, 'app_ops', {'action': 'list'})
+    assert denied['structuredContent']['code'] == 'WORKSPACE_DEVICE_CONTROL_GRANT_REQUIRED'
+    assert len(conn.calls) == 1
+
+
+def test_live_vision_tools_remain_in_canonical_workspace_contract():
     from app.mcp.workspace_tool_contract import WORKSPACE_TOOL_NAMES
-    from app.services.mcp_workspace_bridge import DISCOVERABLE_LOCKED_LOCAL_TOOLS
 
     for name in ('aihelper_vision_start', 'aihelper_vision_status', 'aihelper_vision_observe', 'aihelper_vision_stop'):
         assert name in WORKSPACE_TOOL_NAMES
-        assert name in DISCOVERABLE_LOCKED_LOCAL_TOOLS
 
 
 def test_live_vision_result_normalizes_cached_jpeg_to_native_image_content():
@@ -1486,3 +1579,122 @@ async def test_workspace_only_tool_without_lease_skips_v4_error_path(monkeypatch
     assert result["isError"] is True
     assert result["structuredContent"]["code"] == "workspace_not_paired"
     assert result["structuredContent"]["source"] == "workspace_bridge"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('tool,args', [
+    ('vision_start', {}), ('vision_stop', {}),
+    ('aihelper_vision_start', {}), ('aihelper_vision_stop', {}),
+    ('shell', {'command': '@device vision_start {}'}),
+    ('shell', {'command': '@device vision_stop {}'}),
+])
+async def test_live_vision_mutations_require_write_lease(tool, args):
+    conn = DummyConnection()
+    conn.share_manifest = {'grants': [{'resource': 'display', 'action': 'observe'}]}
+    sessions.bind_workspace('session-A', conn, mode='read_only', capabilities=['vision_start', 'vision_stop'])
+    result = await call_public_local_tool(DummyRequest('session-A'), tool, args)
+    assert result['isError'] is True
+    assert result['structuredContent']['code'] == 'WORKSPACE_READ_ONLY'
+    assert conn.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode,tool', [
+    ('read_only', 'vision_status'), ('read_only', 'aihelper_vision_observe'),
+    ('write', 'aihelper_vision_start'), ('write', 'vision_stop'),
+])
+async def test_live_vision_reads_and_authorized_mutations(mode, tool):
+    conn = DummyConnection()
+    conn.share_manifest = {'grants': [{'resource': 'display', 'action': 'observe'}]}
+    wire = tool.removeprefix('aihelper_')
+    sessions.bind_workspace('session-A', conn, mode=mode, capabilities=[wire])
+    result = await call_public_local_tool(DummyRequest('session-A'), tool, {})
+    assert result['isError'] is False
+    assert conn.calls[-1][1]['tool'] == wire
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('tool', ['vision_start', 'aihelper_vision_stop'])
+async def test_live_vision_write_lease_still_requires_display_grant(tool):
+    conn = DummyConnection()
+    conn.share_manifest = {'grants': [], 'resources': {'display': {'enabled': False}}}
+    sessions.bind_workspace('session-A', conn, mode='write', capabilities=[tool.removeprefix('aihelper_')])
+    result = await call_public_local_tool(DummyRequest('session-A'), tool, {})
+    assert result['structuredContent']['code'] == 'WORKSPACE_DISPLAY_GRANT_REQUIRED'
+    assert conn.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('tool', ['vision_start', 'aihelper_vision_start'])
+async def test_live_vision_start_clamps_profile(tool):
+    conn = DummyConnection()
+    conn.share_manifest = {'grants': [{'resource': 'display', 'action': 'observe'}]}
+    sessions.bind_workspace('session-A', conn, mode='write', capabilities=['vision_start'])
+    args = {'max_edge': 9999, 'quality': -1, 'idle_fps': 0.1, 'active_fps': 100}
+    result = await call_public_local_tool(DummyRequest('session-A'), tool, args)
+    assert result['isError'] is False
+    assert conn.calls[-1][1]['arguments'] == {'max_edge': 1920, 'quality': 20, 'idle_fps': 0.25, 'active_fps': 20}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('args', [
+    {'max_edge': True}, {'quality': 20.5}, {'idle_fps': '2'},
+    {'active_fps': float('nan')}, {'idle_fps': float('inf')}, {'quality': None},
+])
+async def test_live_vision_start_rejects_malformed_profile(args):
+    conn = DummyConnection()
+    conn.share_manifest = {'grants': [{'resource': 'display', 'action': 'observe'}]}
+    sessions.bind_workspace('session-A', conn, mode='write', capabilities=['vision_start'])
+    result = await call_public_local_tool(DummyRequest('session-A'), 'vision_start', args)
+    assert result['structuredContent']['code'] == 'WORKSPACE_INVALID_ARGUMENT'
+    assert conn.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capability_field,expected", [({}, ["device_info"]), ({"capabilities": []}, [])])
+async def test_resume_route_preserves_omitted_inventory_but_revokes_explicit_empty(capability_field, expected, monkeypatch):
+    from unittest.mock import AsyncMock
+    from fastapi import WebSocketDisconnect
+    from app.routes import mcp_node
+
+    code = sessions.create_web_pair_code()
+    first = DummyConnection("initial-route-helper")
+    waiting = sessions.register_waiting_workspace(code, first, mode="read_only", capabilities=["device_info"])
+    sessions.claim_waiting_workspace(code, "route-resume-session")
+    ticket = sessions.create_workspace_resume_ticket(waiting["resume_token"])
+    monkeypatch.setattr(mcp_node, "CONNECTED_CLIENTS", {})
+    ws = SimpleNamespace(
+        headers={}, query_params={"mode": "workspace", "pair_code": ticket},
+        accept=AsyncMock(), send_json=AsyncMock(), close=AsyncMock(),
+        receive_json=AsyncMock(side_effect=[
+            {"method": "tools/list", "params": {"tools": ["client_workspace_tool"]}},
+            {"method": "workspace/share", "params": {"access_mode": "read_only", **capability_field}},
+            WebSocketDisconnect(),
+        ]),
+    )
+    await mcp_node.websocket_connect(ws)
+    assert any(call.args[0].get("method") == "workspace/shared" for call in ws.send_json.await_args_list)
+    lease = sessions.get_workspace_lease("route-resume-session")
+    assert lease["capabilities"] == expected
+    assert lease["mode"] == "read_only"
+
+
+@pytest.mark.asyncio
+async def test_stateless_helper_reconnect_does_not_keep_revoked_lease_alive():
+    code = sessions.create_web_pair_code()
+    conn = DummyConnection("stateless-reconnect")
+    waiting = sessions.register_waiting_workspace(code, conn, mode="read_only", capabilities=["device_info"])
+    token = waiting["resume_token"]
+    sessions.claim_waiting_workspace(code, "only-real-session")
+    sessions.suspend_connection(conn)
+    result = await call_public_local_tool(DummyRequest(""), "aihelper_pair",
+                                         {"action": "reconnect", "workspace_token": token, "wait_seconds": 0})
+    assert result["structuredContent"]["connected"] is True
+    assert result["structuredContent"]["executor_online"] is False
+    assert sessions.resolve_resume_token(token)["paired_session_ids"] == ["only-real-session"]
+    revoked = await call_public_local_tool(DummyRequest("only-real-session"), "aihelper_pair", {"action": "disconnect"})
+    assert revoked["structuredContent"]["revoked"] is True
+    assert sessions.resolve_resume_token(token) is None
+    rejected = await call_public_local_tool(DummyRequest(""), "aihelper_pair",
+                                           {"action": "reconnect", "workspace_token": token, "wait_seconds": 0})
+    assert rejected["structuredContent"]["code"] == "AIHELPER_RESUME_INVALID"

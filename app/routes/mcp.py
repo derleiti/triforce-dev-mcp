@@ -2,6 +2,7 @@ from __future__ import annotations
 from .widget_handlers import handle_weather, handle_crypto_prices, handle_stock_indices, handle_market_overview, handle_google_deep_search, handle_current_time, handle_list_timezones
 
 import base64
+from copy import deepcopy
 import hashlib
 import inspect
 import logging
@@ -64,7 +65,17 @@ from ..mcp.handlers_group_chat import GROUP_CHAT_HANDLERS
 from ..mcp.handlers_telegram_agent import TELEGRAM_AGENT_HANDLERS
 from ..mcp.handlers_swarm import SWARM_HANDLERS
 from ..services.n8n_mcp import N8N_TOOLS, N8N_HANDLERS
-from ..mcp.flarum_tools import FLARUM_TOOL_HANDLERS
+from ..mcp.flarum_tools import (
+    FLARUM_DELETE_POST_SCHEMA,
+    FLARUM_DELETE_POST_TOOL,
+    FLARUM_TOOL_HANDLERS,
+    flarum_delete_post_actor,
+    handle_flarum_delete_post,
+)
+from ..mcp.guest_policy import (
+    GuestPolicyError, canonical_guest_tool, guest_ollama_model, is_public_guest,
+    prepare_guest_arguments, reserve_guest_budget,
+)
 from ..mcp.tool_registry_v3 import (
     get_all_tools as registry_v3_get_all_tools,
     get_tool_count as registry_v3_tool_count,
@@ -86,7 +97,7 @@ from ..services.memory_index import MEMORY_INDEX_HANDLERS
 from ..services.mcp_debugger import mcp_debugger
 from ..services.llm_compat import LLM_COMPAT_HANDLERS
 from ..utils.mcp_auth import require_mcp_auth
-from ..utils.tool_normalizer import is_readonly_tool
+from ..utils.tool_normalizer import is_readonly_tool, normalize_tool_name
 from ..utils.mcp_security import (
     client_ip,
     filter_tools_for_external,
@@ -102,16 +113,8 @@ router = APIRouter(dependencies=[Depends(require_mcp_auth)])
 public_router = APIRouter()
 
 
-def _service_mcp_auth_challenge(request: Request):
-    if str(request.url.path or "").rstrip("/") != "/v1/mcp/service":
-        return None
-    if request.headers.get("Authorization", "").strip() or request.headers.get("X-MCP-Token", "").strip():
-        return None
-    return JSONResponse(
-        status_code=401,
-        content={"detail": "Authentication required"},
-        headers={"WWW-Authenticate": 'Bearer realm="AILinux MCP"'},
-    )
+def _dev_transport(request: Request) -> bool:
+    return request.scope["path"] == "/v1/mcp/triforce"
 
 
 def _mcp_instructions_for_request(request: Request) -> str:
@@ -306,6 +309,31 @@ def _workspace_setup_contract_source() -> str:
     return "\n".join(parts)
 
 
+def _flarum_moderation_tool_name(name: Any) -> str:
+    if not isinstance(name, str):
+        return ""
+    return normalize_tool_name(name.lower()).replace("-", "_").removeprefix("triforce_")
+
+
+def _requests_nested_flarum_delete(name: Any, arguments: Any) -> bool:
+    return (
+        _flarum_moderation_tool_name(name) == "execute_mcp_tool"
+        and isinstance(arguments, dict)
+        and _flarum_moderation_tool_name(arguments.get("tool_name")) == FLARUM_DELETE_POST_TOOL
+    )
+
+
+def _mcp_protocol_log_params(method: str, params: Dict[str, Any]) -> Dict[str, Any]:
+    # The dedicated Flarum moderation audit records validated IDs, never raw arguments.
+    if method == "tools/call":
+        name = params.get("name")
+        if _flarum_moderation_tool_name(name) == FLARUM_DELETE_POST_TOOL:
+            return {"name": FLARUM_DELETE_POST_TOOL}
+        if _requests_nested_flarum_delete(name, params.get("arguments")):
+            return {"name": "execute_mcp_tool"}
+    return params
+
+
 def _build_tool_result(result: Any, *, is_error: bool = False) -> Dict[str, Any]:
     """Build an MCP tool result compatible with legacy and structured clients.
 
@@ -434,15 +462,96 @@ async def _call_tool_handler(
     return await handler(arguments)
 
 
+# JSON-RPC methods that are MCP protocol, not tools.  This is the complete
+# protocol surface this server implements: ``initialize``/``server/discover``
+# and ``notifications/*`` are acknowledged by the dispatchers themselves,
+# the rest resolve to the protocol handlers in MCP_HANDLERS.  Unsupported
+# protocol methods (logging/setLevel, completion/complete,
+# resources/templates/list, ...) deliberately stay -32601, as before.
+MCP_PROTOCOL_METHODS = frozenset({
+    "initialize",
+    "server/discover",
+    "ping",
+    "tools/list",
+    "tools/call",
+    "prompts/list",
+    "prompts/get",
+    "resources/list",
+    "resources/read",
+})
+
+
+def _legacy_direct_tool_handler(method: Any) -> Optional[Callable[..., Awaitable[Any]]]:
+    """Return the handler for a legacy direct-tool JSON-RPC method, if any.
+
+    Before S1 was fixed, any MCP_HANDLERS key sent as the JSON-RPC method
+    (``{"method": "codebase_edit"}``, ``posts.create``, ...) executed
+    directly, bypassing the ``is_tool_allowed`` authorization that only ran
+    on the ``tools/call`` path -- a public guest could reach codebase,
+    CLI-agent, WordPress and admin handlers.  The documented legacy style
+    (see app/mcp/api_docs.py) is kept working for authorized callers, but
+    only for names that were dispatchable before; no new direct surface
+    (e.g. ``shell``, which exists only behind ``tools/call``) is opened.
+    """
+    if not isinstance(method, str) or not method:
+        return None
+    if method in MCP_PROTOCOL_METHODS or method.startswith("notifications/"):
+        return None
+    handler = MCP_HANDLERS.get(method)
+    if handler is None and "." in method:
+        handler = MCP_HANDLERS.get(method.replace(".", "_"))
+    if handler is None and "_" in method:
+        handler = MCP_HANDLERS.get(method.replace("_", "."))
+    return handler
+
+
+def _is_supported_mcp_method(method: Any) -> bool:
+    """True if a JSON-RPC method may be dispatched at all (S1 allowlist)."""
+    if not isinstance(method, str) or not method:
+        return False
+    if method in MCP_PROTOCOL_METHODS or method.startswith("notifications/"):
+        return True
+    return _legacy_direct_tool_handler(method) is not None
+
+
 async def _call_mcp_method_handler(
     method: str,
-    handler: Callable[..., Awaitable[Any]],
     params: Dict[str, Any],
     request: Request,
 ) -> Any:
-    if method in {"tools/list", "tools/call"}:
-        return await handler(params, request=request)
-    return await handler(params)
+    """Dispatch one allowlisted JSON-RPC method.
+
+    Protocol methods run their protocol handler.  Legacy direct-tool
+    methods are routed through ``handle_tools_call`` so alias resolution,
+    workspace routing and ``is_tool_allowed`` apply exactly as for a
+    canonical ``tools/call`` -- the params object becomes the tool
+    arguments, and the result is the usual tool-result envelope.
+    """
+    if method == "ping":
+        return {}
+    if method == "server/discover":
+        return build_discover_result(
+            server_name="ailinux-mcp-server",
+            server_version=VERSION,
+            instructions=_mcp_instructions_for_request(request),
+        )
+    if method in MCP_PROTOCOL_METHODS:
+        handler = MCP_HANDLERS.get(method)
+        if handler is None:  # pragma: no cover - allowlist/handlers drift
+            raise LookupError(method)
+        if method in {"initialize", "tools/list", "tools/call"}:
+            return await handler(params, request=request)
+        return await handler(params)
+    if _legacy_direct_tool_handler(method) is not None:
+        mcp_logger.info(
+            "MCP_LEGACY_DIRECT_METHOD | method=%s | auth_method=%s",
+            method,
+            getattr(getattr(request, "state", None), "mcp_auth_method", None),
+        )
+        return await handle_tools_call(
+            {"name": method, "arguments": params}, request=request
+        )
+    raise LookupError(method)
 
 
 def _finish_tools_list(
@@ -498,17 +607,25 @@ def _finish_tools_list(
             if discovery_profile:
                 from ..mcp.tool_registry_unified import filter_tools_for_profile
                 filtered_tools = filter_tools_for_profile(filtered_tools, discovery_profile)
-            # The public/workspace overlay can replace canonical entries. Reapply
-            # effective read-only metadata and the short model-facing hint after
-            # the overlay so discovery text matches the enforced route policy.
-            from ..mcp.tool_registry_unified import usage_hint_for_tool
+            # Public schemas may be replaced by the overlay. Compute the hints
+            # from the final tool name without changing execution or RBAC.
+            from ..mcp.tool_registry_unified import (
+                public_tool_annotations, tooltip_for_tool, usage_hint_for_tool,
+            )
+            from ..services.mcp_workspace_bridge import is_public_guest
+            public = is_public_guest(request)
             refreshed_tools = []
             for overlaid in filtered_tools:
                 refreshed = dict(overlaid)
-                refreshed_annotations = dict(refreshed.get("annotations") or {})
-                refreshed_annotations["readOnlyHint"] = is_readonly_tool(str(refreshed.get("name") or ""))
-                refreshed["annotations"] = refreshed_annotations
+                if public:
+                    refreshed["annotations"] = public_tool_annotations(refreshed)
+                else:
+                    refreshed_annotations = dict(refreshed.get("annotations") or {})
+                    refreshed_annotations["readOnlyHint"] = is_readonly_tool(str(refreshed.get("name") or ""))
+                    refreshed["annotations"] = refreshed_annotations
                 refreshed["x_usage_hint"] = usage_hint_for_tool(refreshed)
+                if public:
+                    refreshed["x_tooltip"] = tooltip_for_tool(refreshed)
                 refreshed_tools.append(refreshed)
             filtered_tools = refreshed_tools
         except Exception as exc:
@@ -530,6 +647,8 @@ def _filter_tools_for_client(tools: List[Dict[str, Any]], request: Optional[Requ
     """Apply normal MCP authorization plus the claimed web-worker capability profile."""
     if request is None:
         return tools
+    if is_public_guest(request):
+        return filter_tools_for_external(tools, request=request)
     try:
         from app.mcp.web_worker import filter_restricted_worker_tools, worker_mode_for_request
         if worker_mode_for_request(request) in {"ticket", "market"}:
@@ -545,16 +664,8 @@ def _filter_tools_for_client(tools: List[Dict[str, Any]], request: Optional[Requ
 
 @public_router.get("/.well-known/oauth-authorization-server")
 async def oauth_authorization_server_metadata(request: Request) -> JSONResponse:
-    """Public OAuth metadata for MCP client discovery."""
-    base = str(request.base_url).rstrip("/")
-    return JSONResponse({
-        "issuer": base,
-        "authorization_endpoint": f"{base}/authorize",
-        "token_endpoint": f"{base}/token",
-        "response_types_supported": ["code"],
-        "grant_types_supported": ["authorization_code", "refresh_token"],
-        "code_challenge_methods_supported": ["S256"],
-    })
+    from .oauth_service import oauth_metadata
+    return JSONResponse(await oauth_metadata())
 
 
 public_oauth_authorization_server_metadata = oauth_authorization_server_metadata
@@ -799,7 +910,7 @@ async def public_mcp_metadata(request: Request) -> Dict[str, Any]:
         "version": VERSION,
         "transport": "streamable-http",
         "endpoint": f"{base}/v1/mcp",
-        "authorization_server": f"{base}/v1/.well-known/oauth-authorization-server",
+        "dev_endpoint": "https://api.ailinux.me/v1/mcp/triforce",
         "protocol_versions": ["2024-11-05", "2025-03-26"],
     }
 
@@ -2159,11 +2270,7 @@ def _request_has_full_access(request: Optional[Request]) -> bool:
 
 
 async def handle_tools_list(params: Dict[str, Any], request: Optional[Request] = None) -> Dict[str, Any]:
-    """MCP tools/list with a minimal default and canonical inventory profiles.
-
-    Legacy handlers remain callable for compatibility, but duplicate/dead tools
-    are intentionally not advertised to models.
-    """
+    """List the caller's effective tools or an explicitly requested profile."""
     inventory = str(params.get("inventory", "")).strip()
     if not inventory:
         # Discovery default. "core" keeps an unauthenticated or narrow client's
@@ -2183,7 +2290,7 @@ async def handle_tools_list(params: Dict[str, Any], request: Optional[Request] =
     # Check if client wants legacy (v3) tools
     use_legacy = inventory in {"legacy", "v3"} or params.get("legacy", False) or params.get("v3", False)
     
-    if use_legacy:
+    if use_legacy and not is_public_guest(request):
         # Return all 134 tools from v3 for backwards compatibility
         tools = registry_v3_get_all_tools()
         for tool in tools:
@@ -2197,6 +2304,10 @@ async def handle_tools_list(params: Dict[str, Any], request: Optional[Request] =
             get_canonical_all_tools, filter_tools_for_profile, get_inventory_catalog,
         )
         canonical_tools = get_canonical_all_tools()
+        if flarum_delete_post_actor(request) is not None:
+            # Keep this destructive Dev-only tool out of the global/public
+            # registry, including the corresponding nested inventory summaries.
+            canonical_tools.append(deepcopy(FLARUM_DELETE_POST_SCHEMA))
         tools = filter_tools_for_profile(canonical_tools, inventory)
 
         for tool in tools:
@@ -2216,7 +2327,13 @@ async def handle_tools_list(params: Dict[str, Any], request: Optional[Request] =
         )
         # Compact semantic index for clients that implement progressive disclosure.
         # These are discovery labels only; RBAC and per-tool policy remain authoritative.
-        result["inventories"] = get_inventory_catalog(canonical_tools)
+        if is_public_guest(request):
+            permitted = get_inventory_catalog(result["tools"], public=True)
+            result["inventories"] = {
+                name: group for name, group in permitted.items() if group["count"]
+            }
+        else:
+            result["inventories"] = get_inventory_catalog(canonical_tools)
         result["selected_inventory"] = inventory
         return result
     except Exception as e:
@@ -2891,6 +3008,8 @@ async def handle_execute_mcp_tool(params: Dict[str, Any]) -> Dict[str, Any]:
     """
     tool_name = params.get("tool_name")
     tool_params = params.get("params", {})
+    if _flarum_moderation_tool_name(tool_name) == FLARUM_DELETE_POST_TOOL:
+        raise ValueError("Flarum post deletion requires its dedicated tools/call method")
 
     # Resolve v4 short names to internal names
     tool_name = resolve_alias_reverse(tool_name) if tool_name else tool_name
@@ -2928,11 +3047,75 @@ async def handle_execute_mcp_tool(params: Dict[str, Any]) -> Dict[str, Any]:
     return await handler(tool_params)
 
 
+async def _call_guest_server_tool(name: str, arguments: Any, request: Request) -> Dict[str, Any]:
+    """Never enter the generic/owner execution map for anonymous server work."""
+    try:
+        arguments = prepare_guest_arguments(name, arguments)
+        if name == "models":
+            model = guest_ollama_model()
+            models = [{"id": model, "provider": "ollama", "capabilities": ["chat"]}] if model else []
+            return _build_tool_result({"models": models, "total": len(models)})
+
+        app = request.scope.get("app")
+        backend = getattr(getattr(app, "state", None), "mcp_guest_quota_redis", None)
+        await reserve_guest_budget(backend, name)
+
+        if name == "chat":
+            # The generic chat path can execute commands and launch web search.
+            from .client_chat import call_ollama
+            data = await asyncio.wait_for(call_ollama(
+                model=arguments["model"],
+                messages=[{"role": "user", "content": arguments["message"]}],
+                max_tokens=arguments["max_tokens"],
+                tools=None, tool_choice="none", allow_model_fallback=False, trust_env=False,
+            ), timeout=25)
+            response = data["choices"][0]["message"]["content"]
+            if not isinstance(response, str) or not response:
+                raise ValueError("Guest chat returned no text")
+            return _build_tool_result({
+                "model": arguments["model"], "provider": "ollama",
+                "output": response, "response": response,
+            })
+        if name == "search":
+            from ..services.search_mcp import handle_search
+            data = await asyncio.wait_for(handle_search(arguments), timeout=15)
+            return _build_tool_result(data)
+        if name == "crawl":
+            # Use the existing public network validation and one-page limit.
+            result = await handle_crawl_url(arguments, request=request)
+            return _build_tool_result(result)
+    except GuestPolicyError as exc:
+        error: Dict[str, Any] = {"ok": False, "code": exc.code, "error": str(exc)}
+        if exc.retry_after is not None:
+            error["retry_after"] = exc.retry_after
+        return _build_tool_result(error, is_error=True)
+    except Exception:
+        return _build_tool_result({
+            "ok": False, "code": "MCP_GUEST_UPSTREAM_UNAVAILABLE",
+            "error": "Guest service could not complete this request.",
+        }, is_error=True)
+    return _build_tool_result({"ok": False, "code": "MCP_TOOL_FORBIDDEN"}, is_error=True)
+
+
 async def handle_tools_call(params: Dict[str, Any], request: Optional[Request] = None) -> Dict[str, Any]:
     """MCP tools/call method - executes a tool."""
     requested_tool_name = params.get("name")
     tool_name = requested_tool_name
     arguments = params.get("arguments", {})
+
+    if tool_name == FLARUM_DELETE_POST_TOOL:
+        # Only the canonical request-aware entry point can perform this action.
+        result = await handle_flarum_delete_post(arguments, request=request)
+        return _build_tool_result(result, is_error=result.get("success") is not True)
+
+    if (
+        _flarum_moderation_tool_name(tool_name) == FLARUM_DELETE_POST_TOOL
+        or _requests_nested_flarum_delete(tool_name, arguments)
+    ):
+        return _build_tool_result(
+            {"error": "Flarum post deletion requires its dedicated tools/call method"},
+            is_error=True,
+        )
 
     if request is not None and tool_name:
         from app.services.mcp_workspace_bridge import call_workspace_tool, should_route_tool_locally
@@ -2955,6 +3138,8 @@ async def handle_tools_call(params: Dict[str, Any], request: Optional[Request] =
     blocked = _maybe_block_write_tool(tool_name, arguments, request, requested_tool_name)
     if blocked is not None:
         return blocked
+    if is_public_guest(request):
+        return await _call_guest_server_tool(canonical_guest_tool(tool_name), arguments, request)
 
     # Map tool names to internal handlers
     tool_map = {
@@ -3286,6 +3471,15 @@ def _safe_path(relative_path: str) -> Optional[Path]:
         # 7. Final containment check using is_relative_to
         if not full_path.is_relative_to(BACKEND_ROOT):
             _mcp_logger.warning(f"Path traversal attempt: {normalized_path}")
+            return None
+
+        # 8. Secret-file denylist (C2): codebase_* tools are reachable by
+        # credential-less guests, so credential-named files inside the
+        # project (credentials*.json, api_token.yaml, *.pem, ...) must not
+        # be readable just because their suffix is a text suffix.
+        from app.utils.secret_paths import is_secret_path
+        if is_secret_path(normalized_path) or is_secret_path(full_path):
+            _mcp_logger.warning(f"Secret path attempt: {normalized_path}")
             return None
 
         return full_path
@@ -4480,7 +4674,8 @@ def _store_session_request_state(session: Dict[str, TypingAny], request: Request
 def _restore_session_request_state(session: Dict[str, TypingAny], request: Request) -> None:
     request.state.mcp_auth_user = session.get("auth_user")
     request.state.mcp_auth_method = session.get("auth_method")
-    request.state.mcp_auth_full_access = bool(session.get("auth_full_access", False))
+    # Only workspace sessions are resumable. Dev authorization is per request.
+    request.state.mcp_auth_full_access = False
     request.state.mcp_authority_role = session.get("authority_role")
     request.state.mcp_authority_level = session.get("authority_level")
     request.state.mcp_authority_source = session.get("authority_source")
@@ -4602,13 +4797,17 @@ def _cleanup_old_sessions():
 
 @router.get("/mcp", tags=["MCP"], summary="MCP health check or SSE endpoint")
 @router.get("/mcp/", tags=["MCP"], summary="MCP health check or SSE endpoint")
-@public_router.get("/mcp/service", tags=["MCP"], summary="Authenticated MCP service bridge endpoint")
-@public_router.get("/mcp/service/", tags=["MCP"], summary="Authenticated MCP service bridge endpoint")
+@public_router.get("/mcp/triforce", tags=["MCP"], summary="TriForce Dev MCP")
 async def mcp_health_or_sse(request: Request):
     """MCP transport for machines, setup page for ordinary browser GET requests."""
-    challenge = _service_mcp_auth_challenge(request)
-    if challenge is not None:
-        return challenge
+    if _dev_transport(request):
+        from .oauth_service import landing
+        from ..services.dev_oauth import authenticate
+        accept = request.headers.get("accept", "")
+        if "text/html" in accept and "text/event-stream" not in accept:
+            return landing()
+        await authenticate(request)
+        return Response(status_code=405, headers={"Allow": "POST"})
     await require_mcp_auth(request)
 
     accept_header = request.headers.get("Accept", "")
@@ -4791,12 +4990,9 @@ async def mcp_sse_connect(request: Request):
         try:
             # First message: Tell client where to POST messages
             # This is the critical message Cursor expects!
+            # The messages endpoint never carries a credential: clients
+            # authenticate the POST with the Authorization header.
             messages_endpoint = f"/v1/mcp/messages/?session_id={session_id}"
-            access_token = None
-            if os.environ.get("ALLOW_QUERY_TOKEN_AUTH") == "1":
-                access_token = request.query_params.get("access_token")
-            if access_token:
-                messages_endpoint += f"&access_token={access_token}"
             yield f"event: endpoint\ndata: {messages_endpoint}\n\n"
 
             mcp_logger.info(f"SSE_ENDPOINT_SENT | Session: {session_id} | Endpoint: {messages_endpoint}")
@@ -4910,9 +5106,16 @@ async def mcp_messages_handler(request: Request, session_id: Optional[str] = Non
 
     try:
         body = await request.json()
+        if not isinstance(body, dict):
+            return JSONResponse(
+                content={"jsonrpc": "2.0", "error": {"code": -32600, "message": "Invalid Request", "data": "request body must be a JSON object"}, "id": None},
+                status_code=400
+            )
         jsonrpc_version = body.get("jsonrpc")
         method = body.get("method")
         params = body.get("params", {})
+        if params is None:
+            params = {}
         req_id = body.get("id")
 
         if jsonrpc_version != "2.0":
@@ -4922,10 +5125,16 @@ async def mcp_messages_handler(request: Request, session_id: Optional[str] = Non
                 status_code=400
             )
 
-        if not method:
+        if not isinstance(method, str) or not method:
             error_msg = "method field is required"
             return JSONResponse(
                 content={"jsonrpc": "2.0", "error": {"code": -32600, "message": "Invalid Request", "data": error_msg}, "id": req_id},
+                status_code=400
+            )
+
+        if not isinstance(params, dict):
+            return JSONResponse(
+                content={"jsonrpc": "2.0", "error": {"code": -32602, "message": "Invalid params", "data": "params must be an object"}, "id": req_id},
                 status_code=400
             )
 
@@ -4949,36 +5158,34 @@ async def mcp_messages_handler(request: Request, session_id: Optional[str] = Non
 
             return JSONResponse(content=response)
 
-        # Handle notifications/initialized (client acknowledgment)
-        if method == "notifications/initialized":
+        # Notifications are fire-and-forget acknowledgments; they never
+        # dispatch to a tool handler.
+        if method.startswith("notifications/"):
             return JSONResponse(content={"jsonrpc": "2.0", "result": {}, "id": req_id})
 
-        # Handle other MCP methods through standard handlers
-        handler = MCP_HANDLERS.get(method)
-        # NOTE: V4-fallback removed 2026-04-28 (Code Review) — the previous
-        # "call_v4_tool(tool_name, arguments)" call referenced undefined names
-        # in this scope, raised NameError, and was silently swallowed. Standard
-        # MCP methods (tools/list, tools/call, etc.) are handled via MCP_HANDLERS
-        # directly; v4 tool dispatch is done inside handle_tools_call.
-
-        if not handler:
+        # S1: only protocol methods dispatch directly; legacy
+        # direct-tool methods go through tools/call authorization
+        # inside _call_mcp_method_handler, everything else is -32601.
+        if not _is_supported_mcp_method(method):
             error_msg = f"Method '{method}' not supported"
             return JSONResponse(
                 content={"jsonrpc": "2.0", "error": {"code": -32601, "message": "Method not found", "data": error_msg}, "id": req_id},
                 status_code=404
             )
 
-        # Execute handler. Request-aware standard MCP methods enforce
-        # client-specific tool visibility and call permissions.
-        result = await _call_mcp_method_handler(method, handler, params, request)
+        # Execute the allowlisted method. Request-aware protocol methods
+        # enforce client-specific tool visibility and call permissions.
+        result = await _call_mcp_method_handler(method, params, request)
 
         latency_ms = (_time.time() - start_time) * 1000
 
         # Log successful call
-        await multi_logger.log_mcp(method, params, result, latency_ms)
+        log_params = _mcp_protocol_log_params(method, params)
+        await multi_logger.log_mcp(method, log_params, result, latency_ms)
         
-        # v2.82: Dedicated tool call logging for tools/call method
-        if method == "tools/call":
+        # Dedicated tool logging for tools/call. Flarum deletion has a separate
+        # outcome audit and must not send unvalidated arguments to this log.
+        if method == "tools/call" and log_params is params:
             tool_name = params.get("name", "unknown")
             tool_args = params.get("arguments", {})
             # Detect caller from request headers
@@ -5006,6 +5213,8 @@ async def mcp_messages_handler(request: Request, session_id: Optional[str] = Non
         # Queue response for SSE if session exists
         if session:
             await session["queue"].put(response)
+            if method == "tools/call" and _workspace_call_changes_tool_inventory(tool_name, tool_args, result):
+                await _queue_tools_list_changed(session_id)
 
         return JSONResponse(content=response)
 
@@ -5046,9 +5255,17 @@ async def _process_mcp_request(
 
     start_time = _time.time()
 
+    if not isinstance(body, dict):
+        return {
+            "jsonrpc": "2.0",
+            "error": {"code": -32600, "message": "Invalid Request", "data": "request body must be a JSON object"},
+            "id": None
+        }
     jsonrpc_version = body.get("jsonrpc")
     method = body.get("method")
     params = body.get("params", {})
+    if params is None:
+        params = {}
     req_id = body.get("id")
 
     # Validate JSON-RPC version
@@ -5061,7 +5278,7 @@ async def _process_mcp_request(
 
     # Handle notifications (methods starting with "notifications/")
     # These can come with or without an id depending on client
-    if method and method.startswith("notifications/"):
+    if isinstance(method, str) and method.startswith("notifications/"):
         # Notifications are fire-and-forget, just acknowledge
         # Common notifications: initialized, cancelled, progress, etc.
         if req_id is None:
@@ -5070,10 +5287,17 @@ async def _process_mcp_request(
             # Some clients send notifications with id, return empty success
             return {"jsonrpc": "2.0", "result": {}, "id": req_id}
 
-    if not method:
+    if not isinstance(method, str) or not method:
         return {
             "jsonrpc": "2.0",
             "error": {"code": -32600, "message": "Invalid Request", "data": "method is required"},
+            "id": req_id
+        }
+
+    if not isinstance(params, dict):
+        return {
+            "jsonrpc": "2.0",
+            "error": {"code": -32602, "message": "Invalid params", "data": "params must be an object"},
             "id": req_id
         }
 
@@ -5100,30 +5324,21 @@ async def _process_mcp_request(
         await multi_logger.log_mcp(method, params, result, latency_ms)
         return {"jsonrpc": "2.0", "result": result, "id": req_id}
 
-    # Find handler
-    handler = MCP_HANDLERS.get(method)
-    # Compatibility fallback
-    if not handler and "." in method:
-        handler = MCP_HANDLERS.get(method.replace(".", "_"))
-    if not handler and "_" in method:
-        handler = MCP_HANDLERS.get(method.replace("_", "."))
-
-    # NOTE: Dead V4 fallback removed 2026-04-28 (Code Review) — referenced
-    # undefined names tool_name/arguments. Tool calls are dispatched through
-    # the "tools/call" handler which has correct argument extraction.
-
-    if not handler:
+    # S1: only protocol methods dispatch directly; legacy direct-tool
+    # methods go through tools/call authorization inside
+    # _call_mcp_method_handler, everything else is -32601.
+    if not _is_supported_mcp_method(method):
         return {
             "jsonrpc": "2.0",
             "error": {"code": -32601, "message": "Method not found", "data": f"'{method}' not supported"},
             "id": req_id
         }
 
-    # Execute handler
+    # Execute the allowlisted method
     try:
-        result = await _call_mcp_method_handler(method, handler, params, request)
+        result = await _call_mcp_method_handler(method, params, request)
         latency_ms = (_time.time() - start_time) * 1000
-        await multi_logger.log_mcp(method, params, result, latency_ms)
+        await multi_logger.log_mcp(method, _mcp_protocol_log_params(method, params), result, latency_ms)
         if method == "tools/call" and isinstance(params, dict):
             tool_name = str(params.get("name") or "")
             tool_args = params.get("arguments", {})
@@ -5162,8 +5377,7 @@ async def _read_mcp_json_body(request: Request, log: logging.Logger, session_id:
 
 @router.post("/mcp", tags=["MCP"], summary="Unified MCP endpoint (Streamable HTTP + Legacy)")
 @router.post("/mcp/", tags=["MCP"], summary="Unified MCP endpoint (Streamable HTTP + Legacy)")
-@public_router.post("/mcp/service", tags=["MCP"], summary="Authenticated MCP service bridge endpoint")
-@public_router.post("/mcp/service/", tags=["MCP"], summary="Authenticated MCP service bridge endpoint")
+@public_router.post("/mcp/triforce", tags=["MCP"], summary="TriForce Dev MCP")
 async def mcp_unified_endpoint(request: Request):
     """
     Unified MCP Endpoint - Maximum Compatibility
@@ -5190,10 +5404,11 @@ async def mcp_unified_endpoint(request: Request):
     """
     import logging
 
-    challenge = _service_mcp_auth_challenge(request)
-    if challenge is not None:
-        return challenge
-    await require_mcp_auth(request)
+    if _dev_transport(request):
+        from ..services.dev_oauth import authenticate
+        await authenticate(request)
+    else:
+        await require_mcp_auth(request)
 
     _log = logging.getLogger("ailinux.mcp.unified")
     client_ip = request.client.host if request.client else "unknown"
@@ -5201,7 +5416,8 @@ async def mcp_unified_endpoint(request: Request):
     # Get headers
     accept_header = request.headers.get("Accept", "application/json")
     explicit_session_id = request.headers.get("Mcp-Session-Id") or request.headers.get("mcp-session-id")
-    session_id = _logical_transport_session_id(request, explicit_session_id)
+    # Dev is stateless. Never persist or restore its authority via a workspace session.
+    session_id = None if _dev_transport(request) else _logical_transport_session_id(request, explicit_session_id)
 
     wants_streaming = "text/event-stream" in accept_header
 
@@ -5249,6 +5465,8 @@ async def mcp_unified_endpoint(request: Request):
         isinstance(body, list) and any(isinstance(item, dict) and item.get("method") == "initialize" for item in body)
     )
     response_headers: Dict[str, str] = {}
+    if _dev_transport(request):
+        is_initialize = False
     if is_initialize and not session_id:
         session_id = str(uuid.uuid4()).replace("-", "")
     if is_initialize:
@@ -5389,8 +5607,7 @@ async def mcp_streamable_get(request: Request):
 
 @router.delete("/mcp", tags=["MCP"], summary="Terminate MCP session")
 @router.delete("/mcp/", tags=["MCP"], summary="Terminate MCP session")
-@public_router.delete("/mcp/service", tags=["MCP"], summary="Terminate authenticated MCP service session")
-@public_router.delete("/mcp/service/", tags=["MCP"], summary="Terminate authenticated MCP service session")
+@public_router.delete("/mcp/triforce", tags=["MCP"], summary="TriForce Dev MCP")
 async def mcp_delete_session(request: Request):
     """
     Terminate an MCP session.
@@ -5399,9 +5616,10 @@ async def mcp_delete_session(request: Request):
     - Client sends DELETE with Mcp-Session-Id header
     - Server removes session
     """
-    challenge = _service_mcp_auth_challenge(request)
-    if challenge is not None:
-        return challenge
+    if _dev_transport(request):
+        from ..services.dev_oauth import authenticate
+        await authenticate(request)
+        return Response(status_code=405, headers={"Allow": "POST"})
     await require_mcp_auth(request)
 
     session_id = request.headers.get("Mcp-Session-Id") or request.headers.get("mcp-session-id")
