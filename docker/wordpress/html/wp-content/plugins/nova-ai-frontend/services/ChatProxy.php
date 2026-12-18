@@ -391,78 +391,10 @@ class ChatProxy {
         header('Content-Type: application/json');
         $this->debug_log('MODELS', ['action' => 'handle_models', 'method' => $_SERVER['REQUEST_METHOD']]);
 
-        $backoff_until = (int) get_transient('nov_ai_models_backoff_until');
-        if ($backoff_until && time() < $backoff_until) {
-            $cached = get_transient('nov_ai_models_cache');
-            if (is_array($cached) && !empty($cached)) {
-                $this->debug_log('MODELS BACKOFF', ['count' => count($cached)]);
-                echo json_encode(['models' => $cached, 'total' => count($cached)]);
-                wp_die();
-            }
-            $this->debug_log('MODELS BACKOFF', ['count' => 0]);
-            echo json_encode(['models' => [], 'total' => 0]);
-            wp_die();
-        }
-
-        $start_time = microtime(true);
-        // Prefer full model catalogue; fallback to client-scoped list if needed
-        $response = $this->api_request('/v1/models', 'GET', null, 3);
-        if (is_wp_error($response)) {
-            $response = $this->api_request('/v1/client/models', 'GET', null, 3);
-        }
-        $elapsed = round((microtime(true) - $start_time) * 1000);
-
-        if (is_wp_error($response)) {
-            $cached = get_transient('nov_ai_models_cache');
-            if (is_array($cached) && !empty($cached)) {
-                $this->debug_log('MODELS CACHE', [
-                    'count' => count($cached),
-                    'elapsed_ms' => $elapsed
-                ]);
-                echo json_encode(['models' => $cached, 'total' => count($cached)]);
-                wp_die();
-            }
-            $this->debug_log('MODELS ERROR', [
-                'error' => $response->get_error_message(),
-                'elapsed_ms' => $elapsed
-            ]);
-            set_transient('nov_ai_models_backoff_until', time() + 30, 60);
-            wp_send_json_error(['error' => $response->get_error_message()]);
-            return;
-        }
-
-        // Transform response: API returns {data: [...]} but frontend expects {models: [...]}
-        $models = [];
-        $raw_models = $response['data'] ?? $response['models'] ?? [];
-
-        foreach ($raw_models as $m) {
-            // Handle both object format and string format
-            if (is_string($m)) {
-                $parts = explode('/', $m, 2);
-                $models[] = [
-                    'id' => $m,
-                    'name' => $parts[1] ?? $m,
-                    'provider' => ucfirst($parts[0] ?? 'Other')
-                ];
-            } else {
-                $id = $m['id'] ?? '';
-                $parts = explode('/', $id, 2);
-                $models[] = [
-                    'id' => $id,
-                    'name' => $m['name'] ?? $parts[1] ?? $id,
-                    'provider' => ucfirst($m['provider'] ?? $parts[0] ?? 'Other')
-                ];
-            }
-        }
-
-        $this->debug_log('MODELS SUCCESS', [
-            'count' => count($models),
-            'elapsed_ms' => $elapsed
-        ]);
-
-        set_transient('nov_ai_models_cache', $models, 300);
-        delete_transient('nov_ai_models_backoff_until');
-        echo json_encode(['models' => $models, 'total' => count($models)]);
+        $result = nova_proxy_models(new \WP_REST_Request('GET', '/nova-ai/v1/models'));
+        $models = $result->get_data()['models'] ?? [];
+        status_header($result->get_status());
+        echo wp_json_encode(['models' => $models, 'total' => count($models)]);
         wp_die();
     }
 
@@ -507,28 +439,10 @@ class ChatProxy {
         header('Content-Type: application/json');
         $this->debug_log('VISION_MODELS', 'start');
         
-        $response = $this->api_request('/v1/client/models', 'GET', null, 5);
-        
-        if (is_wp_error($response)) {
-            wp_send_json_error(['error' => $response->get_error_message()]);
-            return;
-        }
-        
-        // Filter for vision-capable models
-        $vision_keywords = ['vision', 'flash', 'pro', 'gpt-4o', 'claude-3', 'gemini-2', 'gemini-1.5', 'pixtral', 'llava', 'qwen-vl'];
-        $vision_models = [];
-        
-        $raw_models = $response['models'] ?? $response['data'] ?? [];
-        foreach ($raw_models as $model) {
-            $id_lower = strtolower($model['id'] ?? ($model['name'] ?? ''));
-            foreach ($vision_keywords as $kw) {
-                if (strpos($id_lower, $kw) !== false) {
-                    $vision_models[] = $model;
-                    break;
-                }
-            }
-        }
-        
+        $result = nova_proxy_models(new \WP_REST_Request('GET', '/nova-ai/v1/models'));
+        status_header($result->get_status());
+        $vision_models = array_values(array_filter($result->get_data()['models'] ?? [],
+            static fn($model) => !empty($model['vision'])));
         $this->debug_log('VISION_MODELS SUCCESS', ['count' => count($vision_models)]);
         echo json_encode(['models' => $vision_models, 'total' => count($vision_models)]);
         wp_die();

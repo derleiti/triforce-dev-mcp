@@ -462,8 +462,8 @@ async def _gemini(
     settings = get_settings()
     # Production historically used GOOGLE_AI_STUDIO_KEY while Settings only
     # exposed GEMINI_API_KEY. Resolve both without moving or logging the secret.
-    from .google_genai import resolve_ai_studio_key, resolve_api_key
-    api_key = resolve_api_key()
+    from .google_genai import model_key
+    api_key = model_key(model)
     if not api_key:
         raise HTTPException(503, "Gemini support is not configured")
     system, gemini_contents = _gemini_contents(messages)
@@ -494,23 +494,6 @@ async def _gemini(
             fallback.pop("toolConfig", None)
             tool_transport = "text_fallback"
             response = await client.post(url, headers=headers, json=fallback)
-        if response.status_code in (401, 403):
-            # Keep Gemini direct: if the canonical credential is stale, retry once
-            # with the separately configured AI Studio credential. Never route an
-            # authentication failure through OpenRouter.
-            alternate_key = resolve_ai_studio_key()
-            if alternate_key and alternate_key != api_key:
-                headers = {
-                    "x-goog-api-key": alternate_key,
-                    "Content-Type": "application/json",
-                }
-                response = await client.post(url, headers=headers, json=payload)
-                if response.status_code in (400, 404, 422) and payload.get("tools"):
-                    fallback = dict(payload)
-                    fallback.pop("tools", None)
-                    fallback.pop("toolConfig", None)
-                    tool_transport = "text_fallback"
-                    response = await client.post(url, headers=headers, json=fallback)
         if response.status_code >= 400:
             raise HTTPException(response.status_code, _detail("gemini", response))
         data = response.json()
@@ -875,8 +858,8 @@ async def stream_completion(
         return
 
     if provider == "gemini":
-        from .google_genai import resolve_api_key
-        api_key = resolve_api_key()
+        from .google_genai import model_key
+        api_key = model_key(model)
         if not api_key:
             raise HTTPException(503, "Gemini support is not configured")
         system, contents = _gemini_contents(messages)

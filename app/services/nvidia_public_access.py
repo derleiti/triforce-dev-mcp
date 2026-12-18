@@ -12,13 +12,19 @@ import os
 import time
 
 
-def is_public_free_nvidia_model(model_id: str) -> bool:
+def public_endpoint_enabled(model_id: str) -> bool:
     if os.environ.get('NVIDIA_PUBLIC_FREE_ENABLED', '').lower() not in {'1', 'true', 'yes'}:
         return False
     explicit_ids = {value.strip() for value in os.environ.get('NVIDIA_PUBLIC_FREE_MODEL_IDS', '').split(',') if value.strip()}
     if not model_id.startswith('nvidia/') or model_id not in explicit_ids:
         return False
 
+    return True
+
+
+def is_public_free_nvidia_model(model_id: str) -> bool:
+    if not public_endpoint_enabled(model_id):
+        return False
     from .model_registry import registry
     from .model_availability import availability_service
     from .model_capabilities import get_store

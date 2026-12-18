@@ -74,7 +74,7 @@ def test_openai_compatible_provider_prefixes_are_stripped():
         assert strip_provider_prefix(model_id) == expected
 
 @pytest.mark.asyncio
-async def test_gemini_discovery_filters_provider_rejected_legacy_model(monkeypatch):
+async def test_gemini_discovery_keeps_listed_models_for_inference_validation(monkeypatch):
     from types import SimpleNamespace
     from app.services import model_registry
 
@@ -102,5 +102,5 @@ async def test_gemini_discovery_filters_provider_rejected_legacy_model(monkeypat
     registry._settings = SimpleNamespace(gemini_api_key="configured")
     models = await registry._discover_gemini()
     ids = {m.id for m in models}
-    assert "gemini/gemini-2.5-pro" not in ids
+    assert "gemini/gemini-2.5-pro" in ids
     assert "gemini/gemini-3.1-pro-preview" in ids

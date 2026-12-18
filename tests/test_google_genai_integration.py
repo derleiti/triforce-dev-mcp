@@ -61,7 +61,7 @@ def test_generic_gemini_paths_do_not_use_ai_studio_media_key():
     root = Path(__file__).parents[1]
     provider = (root / "app/services/provider_chat.py").read_text()
     router = (root / "app/services/chat_router.py").read_text()
-    assert 'resolve_api_key()' in provider
+    assert 'model_key(model)' in provider
     assert '("GEMINI_API_KEY", "GOOGLE_GEMINI_KEY")' in router
     assert '("GEMINI_API_KEY", "GOOGLE_AI_STUDIO_KEY")' not in router
 

@@ -61,7 +61,8 @@ async def test_models_endpoint_curated_and_copa(monkeypatch):
                        hashlib.sha256(b"app-secret").hexdigest())
     app = await c.get_client_models(authorization=None, x_user_id=None,
                                     x_app_key="app-secret")
-    assert app.models == ["mistral/mistral-medium-latest"]
+    # HTTP success alone grants no free public entitlement.
+    assert app.models == app.verified_free_models == []
     assert app.backend == "curated" and app.curated is True
     assert app.tier == "app" and app.app_id == "ai-adventure"
     monkeypatch.setattr(c, "get_user_and_tier_from_headers",
@@ -160,7 +161,7 @@ async def test_models_endpoint_website_key(monkeypatch):
                                      x_app_key="website-secret")
     assert resp.app_id == "ailinux-website"
     assert resp.tier_name == "AILinux Website"
-    assert resp.models == ["mistral/mistral-medium-latest"]  # no OCR entitlement
+    assert resp.models == resp.verified_free_models == []  # no public heartbeat
     with pytest.raises(HTTPException) as exc:
         await c.get_client_models(authorization=None, x_user_id=None, x_app_key=None)
     assert exc.value.status_code == 401

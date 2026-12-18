@@ -221,11 +221,8 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _normalize_google_ai_studio_key(self) -> "Settings":
-        # GOOGLE_AI_STUDIO_KEY is the canonical working credential. Keep the
-        # legacy gemini_api_key attribute populated for existing consumers, but
-        # do not assign the same validation alias to two fields: pydantic-settings
-        # can otherwise raise KeyError while restoring init kwargs.
-        if self.google_ai_studio_key:
+        # Keep distinct credentials. Studio remains the single-key fallback.
+        if self.google_ai_studio_key and not self.gemini_api_key:
             self.gemini_api_key = self.google_ai_studio_key
         return self
     google_url: Optional[str] = Field(default=None, validation_alias="GOOGLE_URL")
