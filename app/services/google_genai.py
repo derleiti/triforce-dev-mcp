@@ -15,9 +15,13 @@ from ..config import get_settings
 logger = logging.getLogger("ailinux.google_genai")
 
 CANONICAL_KEY_ENV = "GOOGLE_AI_STUDIO_KEY"
-# GEMINI_API_KEY / GOOGLE_GEMINI_KEY held a credential that Google rejects
-# with HTTP 401 on ListModels. GOOGLE_AI_STUDIO_KEY is the working AI Studio
-# credential and is now canonical; the old names stay as fallbacks only.
+# Transition state (2026-12-18): the credential under GEMINI_API_KEY was
+# rejected by Google with HTTP 401 on ListModels, while GOOGLE_AI_STUDIO_KEY
+# holds the working AI Studio credential, so the studio name still wins when
+# both are present. The target end state after key rotation is a single
+# GEMINI_API_KEY (see scripts/rotate-gemini-key.sh); every resolver therefore
+# also accepts GEMINI_API_KEY alone, so removing the studio alias after
+# rotation cannot break the media paths that used to require it.
 LEGACY_KEY_ENVS = ("GEMINI_API_KEY", "GOOGLE_GEMINI_KEY")
 
 
@@ -56,12 +60,19 @@ def warn_on_ambiguous_environment() -> None:
 
 
 def resolve_ai_studio_key() -> str | None:
-    """Resolve the explicitly separate Google AI Studio credential."""
-    value = os.getenv("GOOGLE_AI_STUDIO_KEY")
+    """Resolve the Google AI Studio credential for media paths.
+
+    Prefers GOOGLE_AI_STUDIO_KEY while it exists, then falls back to the
+    single-name GEMINI_API_KEY end state so native image / Imagen / Veo keep
+    working after the studio alias is removed following key rotation.
+    """
+    value = os.getenv("GOOGLE_AI_STUDIO_KEY") or os.getenv("GEMINI_API_KEY")
     if value:
         return value
     settings = get_settings()
-    configured = getattr(settings, "google_ai_studio_key", None)
+    configured = getattr(settings, "google_ai_studio_key", None) or getattr(
+        settings, "gemini_api_key", None
+    )
     return str(configured) if configured else None
 
 def create_client(api_key: str | None = None):

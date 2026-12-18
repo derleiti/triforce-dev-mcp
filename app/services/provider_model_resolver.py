@@ -62,6 +62,12 @@ async def resolve_provider_model(
     if not provider_models:
         raise RuntimeError(f"no available chat/reasoning model discovered for provider {provider}")
     by_id = {m.id: m for m in provider_models}
+    # Prefer currently verified candidates, then permit an explicit or
+    # discovery-only candidate when no verified option exists.
+    verified = [m for m in provider_models if getattr(m, "availability", "unknown") == "ok"]
+    if verified:
+        provider_models = verified
+        by_id = {m.id: m for m in provider_models}
     for model_id in tuple(preferred or PREFERRED_CHAT_MODELS.get(provider, ())):
         if model_id in by_id:
             return model_id

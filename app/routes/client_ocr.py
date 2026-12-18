@@ -241,6 +241,22 @@ async def ocr_mistral(
     if pages:
         text = pages[0].get("markdown", "") or ""
 
+    # Real HTTP-200 OCR inference is curated-list evidence for CopaOCR.
+    try:
+        import time as _time
+        from ..services.model_capabilities import get_store, AVAIL_OK, OCR
+        _store = get_store()
+        _mid = f"mistral/{MISTRAL_OCR_MODEL}"
+        _store.record_runtime(_mid, AVAIL_OK, verify_chat=False)
+        _rec = _store.get(_mid)
+        if _rec is not None:
+            _rec.verified_at[OCR] = _time.time()
+            if OCR not in _rec.capabilities:
+                _rec.capabilities = sorted(set(_rec.capabilities) | {OCR})
+            _store.put(_rec); _store.save()
+    except Exception:
+        logger.exception("Could not record OCR runtime evidence")
+
     # 6. Increment counter (after successful OCR so failed calls don't cost a scan)
     used_after = None
     remaining = None

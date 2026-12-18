@@ -16,8 +16,6 @@ def _build_request(path: str, client_host: str, headers: dict[str, str] | None =
 
 @pytest.mark.asyncio
 async def test_require_mcp_auth_allows_public_guest_on_canonical_mcp_without_credentials(monkeypatch):
-    monkeypatch.setattr(mcp_auth, 'MCP_AUTH_USER', 'user')
-    monkeypatch.setattr(mcp_auth, 'MCP_AUTH_PASS', 'pass')
     request = _build_request('/v1/mcp', '203.0.113.10', {'X-Forwarded-Port': '9100'})
     assert await mcp_auth.require_mcp_auth(request) == 'public_guest'
     assert request.state.mcp_auth_method == 'public_guest'
@@ -26,8 +24,6 @@ async def test_require_mcp_auth_allows_public_guest_on_canonical_mcp_without_cre
 
 @pytest.mark.asyncio
 async def test_public_guest_does_not_depend_on_proxy_or_docker_source(monkeypatch):
-    monkeypatch.setattr(mcp_auth, 'MCP_AUTH_USER', 'user')
-    monkeypatch.setattr(mcp_auth, 'MCP_AUTH_PASS', 'pass')
     monkeypatch.setattr(mcp_auth, 'MCP_ALLOW_UNAUTHENTICATED_LOCAL', False)
     request = _build_request('/v1/mcp', '172.18.0.5')
     assert await mcp_auth.require_mcp_auth(request) == 'public_guest'
@@ -36,8 +32,6 @@ async def test_public_guest_does_not_depend_on_proxy_or_docker_source(monkeypatc
 
 @pytest.mark.asyncio
 async def test_public_guest_can_delete_canonical_mcp_transport(monkeypatch):
-    monkeypatch.setattr(mcp_auth, 'MCP_AUTH_USER', 'user')
-    monkeypatch.setattr(mcp_auth, 'MCP_AUTH_PASS', 'pass')
     request = _build_request('/v1/mcp', '203.0.113.10', method='DELETE')
     assert await mcp_auth.require_mcp_auth(request) == 'public_guest'
     assert request.state.mcp_auth_method == 'public_guest'
@@ -45,16 +39,12 @@ async def test_public_guest_can_delete_canonical_mcp_transport(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_public_guest_can_delete_legacy_sse_transport(monkeypatch):
-    monkeypatch.setattr(mcp_auth, 'MCP_AUTH_USER', 'user')
-    monkeypatch.setattr(mcp_auth, 'MCP_AUTH_PASS', 'pass')
     request = _build_request('/v1/mcp/sse', '203.0.113.10', method='DELETE')
     assert await mcp_auth.require_mcp_auth(request) == 'public_guest'
 
 
 @pytest.mark.asyncio
 async def test_public_guest_can_still_get_legacy_sse_transport(monkeypatch):
-    monkeypatch.setattr(mcp_auth, 'MCP_AUTH_USER', 'user')
-    monkeypatch.setattr(mcp_auth, 'MCP_AUTH_PASS', 'pass')
     request = _build_request('/v1/mcp/sse', '203.0.113.10', method='GET')
     assert await mcp_auth.require_mcp_auth(request) == 'public_guest'
 
@@ -62,8 +52,6 @@ async def test_public_guest_can_still_get_legacy_sse_transport(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_non_mcp_protected_route_still_rejects_without_credentials(monkeypatch):
-    monkeypatch.setattr(mcp_auth, 'MCP_AUTH_USER', 'user')
-    monkeypatch.setattr(mcp_auth, 'MCP_AUTH_PASS', 'pass')
     request = _build_request('/v1/private-admin', '203.0.113.10', {'X-Forwarded-Port': '9100'})
     with pytest.raises(HTTPException) as exc_info:
         await mcp_auth.require_mcp_auth(request)
@@ -72,8 +60,6 @@ async def test_non_mcp_protected_route_still_rejects_without_credentials(monkeyp
 
 @pytest.mark.asyncio
 async def test_invalid_bearer_never_falls_back_to_public_guest(monkeypatch):
-    monkeypatch.setattr(mcp_auth, 'MCP_AUTH_USER', 'user')
-    monkeypatch.setattr(mcp_auth, 'MCP_AUTH_PASS', 'pass')
     monkeypatch.setattr(mcp_auth, 'is_valid_token', lambda _token: False)
     monkeypatch.setattr(mcp_auth, '_validate_jwt', lambda _token: None)
     request = _build_request('/v1/mcp', '203.0.113.10', {'Authorization': 'Bearer wrong'})
@@ -84,10 +70,7 @@ async def test_invalid_bearer_never_falls_back_to_public_guest(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_bearer_authentication_without_write_scopes_is_not_full_access(monkeypatch):
-    monkeypatch.setattr(mcp_auth, 'MCP_AUTH_USER', 'user')
-    monkeypatch.setattr(mcp_auth, 'MCP_AUTH_PASS', 'pass')
     monkeypatch.setattr(mcp_auth, 'is_valid_token', lambda token: token == 'read-token')
-    monkeypatch.setattr(mcp_auth, '_token_has_full_mcp_access', lambda _token: False)
     request = _build_request('/v1/mcp', '172.18.0.5', {'Authorization': 'Bearer read-token'})
     assert await mcp_auth.require_mcp_auth(request) == 'oauth_client'
     assert request.state.mcp_auth_method == 'bearer'
@@ -95,23 +78,17 @@ async def test_bearer_authentication_without_write_scopes_is_not_full_access(mon
 
 
 @pytest.mark.asyncio
-async def test_existing_admin_bearer_still_gets_full_access(monkeypatch):
-    monkeypatch.setattr(mcp_auth, 'MCP_AUTH_USER', 'user')
-    monkeypatch.setattr(mcp_auth, 'MCP_AUTH_PASS', 'pass')
+async def test_existing_admin_bearer_does_not_elevate_workspace(monkeypatch):
     monkeypatch.setattr(mcp_auth, 'is_valid_token', lambda token: token == 'admin-token')
-    monkeypatch.setattr(mcp_auth, '_token_has_full_mcp_access', lambda _token: True)
     request = _build_request('/v1/mcp', '172.18.0.5', {'Authorization': 'Bearer admin-token'})
     assert await mcp_auth.require_mcp_auth(request) == 'oauth_client'
     assert request.state.mcp_auth_method == 'bearer'
-    assert request.state.mcp_auth_full_access is True
+    assert request.state.mcp_auth_full_access is False
 
 
 @pytest.mark.asyncio
 async def test_bearer_workspace_subject_comes_only_from_trusted_token_metadata(monkeypatch):
-    monkeypatch.setattr(mcp_auth, 'MCP_AUTH_USER', 'user')
-    monkeypatch.setattr(mcp_auth, 'MCP_AUTH_PASS', 'pass')
     monkeypatch.setattr(mcp_auth, 'is_valid_token', lambda token: token == 'bridge-token')
-    monkeypatch.setattr(mcp_auth, '_token_has_full_mcp_access', lambda _token: False)
     monkeypatch.setattr(mcp_auth, 'get_token_metadata', lambda _token: {
         'user': 'nova-telegram-bridge',
         'client_id': 'nova-telegram-bridge-mcp',
@@ -138,8 +115,6 @@ def test_auth_middleware_defers_mcp_bearer_to_dual_auth_dependency(monkeypatch):
     from fastapi.testclient import TestClient
     from app.utils.auth_middleware import AuthMiddleware
 
-    monkeypatch.setattr(mcp_auth, "MCP_AUTH_USER", "user")
-    monkeypatch.setattr(mcp_auth, "MCP_AUTH_PASS", "pass")
     monkeypatch.setattr(mcp_auth, "is_valid_token", lambda _token: False)
     monkeypatch.setattr(
         mcp_auth,
@@ -180,7 +155,7 @@ def test_auth_middleware_defers_mcp_bearer_to_dual_auth_dependency(monkeypatch):
     assert response.json() == {
         "user": "admin@example.test",
         "method": "jwt",
-        "full": True,
+        "full": False,
     }
 
 
@@ -189,8 +164,6 @@ def test_auth_middleware_mcp_deferral_does_not_accept_invalid_bearer(monkeypatch
     from fastapi.testclient import TestClient
     from app.utils.auth_middleware import AuthMiddleware
 
-    monkeypatch.setattr(mcp_auth, "MCP_AUTH_USER", "user")
-    monkeypatch.setattr(mcp_auth, "MCP_AUTH_PASS", "pass")
     monkeypatch.setattr(mcp_auth, "is_valid_token", lambda _token: False)
     monkeypatch.setattr(mcp_auth, "_validate_jwt", lambda _token: None)
 

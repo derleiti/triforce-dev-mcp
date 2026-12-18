@@ -1071,6 +1071,12 @@ function openApp(){
 (async function init(){
   const params=new URLSearchParams(location.search);
   const view=params.get('view');
+  // Deep link to registration (e.g. ProjectSheets "Konto erstellen",
+  // WordPress register redirect): ?tab=register preselects the tab,
+  // redirect/app-login params stay untouched for completeBrowserLogin.
+  if(params.get('tab')==='register'){
+    document.querySelector('[data-tab="register"]')?.click();
+  }
   if(params.get('action')==='logout' || params.get('reset')==='1'){
     clearAilinuxAuthState();
     try{history.replaceState(null,'',location.pathname+(params.get('redirect')?'?redirect='+encodeURIComponent(params.get('redirect')):''));}catch{}

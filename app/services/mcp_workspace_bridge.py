@@ -13,6 +13,7 @@ import base64
 import binascii
 import hashlib
 import json
+import math
 import re
 from typing import Any, Dict, List, Optional
 
@@ -41,7 +42,7 @@ from .share_manifest import (
     manifest_resource,
 )
 from .mcp_workspace_sessions import (
-    claim_workspace_with_resume_token, clear_session, get_workspace, get_workspace_by_token, get_workspace_lease, mark_transport_detached,
+    claim_workspace_with_resume_token, clear_session, get_workspace, get_workspace_by_token, get_workspace_by_resume_token, get_workspace_lease, mark_transport_detached,
     resolve_web_pair_code, workspace_status as lease_status,
 )
 
@@ -57,8 +58,9 @@ BROWSER_WRITE_TOOLS = BROWSER_READ_TOOLS | {
 # Public canonical names live in workspace_tool_contract; shipped Helper clients
 # may continue advertising the legacy wire vocabulary indefinitely.
 AIHELPER_WIRE_TO_CANONICAL = {wire: canonical for canonical, wire in AIHELPER_CANONICAL_TO_WIRE.items()}
-DEVICE_READ_TOOLS = {"computer_observe", "computer_screenshot", "vision_start", "vision_status", "vision_observe", "vision_stop", "clipboard_read", "device_info", "process_ops", "service_ops"}
-DEVICE_WRITE_TOOLS = {"clipboard_write", "process_ops", "service_ops", "app_ops", "window_ops", "computer_input"}
+VISION_WRITE_TOOLS = {"vision_start", "vision_stop"}
+DEVICE_READ_TOOLS = {"computer_observe", "computer_screenshot", "vision_status", "vision_observe", "clipboard_read", "device_info", "process_ops", "service_ops"}
+DEVICE_WRITE_TOOLS = {"clipboard_write", "process_ops", "service_ops", "app_ops", "window_ops", "computer_input"} | VISION_WRITE_TOOLS
 DEVICE_TOOLS = DEVICE_READ_TOOLS | DEVICE_WRITE_TOOLS
 AIHELPER_CANONICAL_TOOLS = set(AIHELPER_CANONICAL_TO_WIRE)
 READ_ONLY_TOOLS = CONTROL_TOOLS | BROWSER_READ_TOOLS | DEVICE_TOOLS | AIHELPER_CANONICAL_TOOLS
@@ -72,19 +74,6 @@ def _wire_tool_name(name: str) -> str:
 def _canonical_helper_tool_name(name: str) -> str:
     return AIHELPER_WIRE_TO_CANONICAL.get(str(name or ""), str(name or ""))
 
-# Local MCP mirrors the canonical TriForce inventory automatically. These three
-# product domains intentionally stay invisible because they operate privileged
-# shared services rather than the user's paired workspace.
-LOCAL_ADMIN_ONLY_INVENTORIES = frozenset({"forum", "wordpress", "mail"})
-# Static MCP clients may cache tools/list before the user pairs a native Helper.
-# Keep the AI-facing vision/input schemas discoverable, but mark them locked;
-# execution still requires a live lease, advertised capability and manifest grant.
-# Static MCP clients (notably ChatGPT) may cache tools/list for the lifetime of a
-# connector session. Advertise the complete local contract even before pairing;
-# execution still requires a live lease, the advertised capability and a matching
-# share-manifest grant. This prevents pre-pair discovery from permanently hiding
-# file/code/device tools after the Helper comes online.
-DISCOVERABLE_LOCKED_LOCAL_TOOLS = frozenset(LOCAL_TOOL_NAMES | AIHELPER_CANONICAL_TOOLS)
 WORKSPACE_EXECUTOR_WAIT_SECONDS = 25.0
 WORKSPACE_EXECUTOR_POLL_SECONDS = 0.25
 
@@ -258,6 +247,8 @@ def _local_tool_visible(name: str, binding: Optional[Dict[str, Any]]) -> bool:
     capabilities = set(binding.get("capabilities") or [])
     if name not in capabilities and wire_name not in capabilities:
         return False
+    if wire_name in VISION_WRITE_TOOLS and binding.get("mode") != "write":
+        return False
     manifest = _binding_share_manifest(binding)
     if wire_name in WORKSPACE_WRITE_TOOLS:
         return manifest_has_grant(manifest, RESOURCE_WORKSPACE, "write")
@@ -281,60 +272,28 @@ def _local_tool_visible(name: str, binding: Optional[Dict[str, Any]]) -> bool:
 
 
 def merge_workspace_tools(tools: List[Dict[str, Any]], request: Request) -> List[Dict[str, Any]]:
-    """Overlay the persistent local-workspace surface on canonical TriForce tools.
-
-    Public Local-MCP clients mirror the canonical full TriForce inventory so the
-    catalog cannot drift. Forum, WordPress and mail remain admin-only and are
-    omitted completely. Host/workspace-sensitive tool names are marked for local
-    execution; server-side RBAC remains authoritative for online tools.
-    """
+    """Overlay the live local-workspace grants on the permitted server tools."""
     binding = _share_binding(request)
-    if is_public_guest(request):
-        from app.mcp.tool_registry_unified import get_canonical_all_tools
-        from app.utils.mcp_security import PRIVILEGED_TOOLS, PUBLIC_GUEST_DENIED_TOOLS
+    merged: Dict[str, Dict[str, Any]] = {
+        str(tool.get("name") or ""): deepcopy(tool)
+        for tool in tools
+        if isinstance(tool, dict) and str(tool.get("name") or "")
+    }
+    public = is_public_guest(request)
+    if public:
+        for tool in merged.values():
+            tool["x_execution"] = "triforce_server"
+        if binding:
+            # Existing dual-surface tools such as git retain their granted
+            # local form even when not in canonical_workspace_tools().
+            from app.mcp.tool_registry_unified import get_canonical_all_tools
 
-        merged: Dict[str, Dict[str, Any]] = {}
-        for tool in get_canonical_all_tools():
-            if not isinstance(tool, dict):
-                continue
-            name = str(tool.get("name") or "")
-            inventory = str(tool.get("x_inventory") or "misc")
-            namespace = str(tool.get("x_namespace") or "global")
-            access = str(tool.get("x_access") or "policy")
-            if not name or name in PUBLIC_GUEST_DENIED_TOOLS:
-                continue
-            # Public/WebMCP mirrors the canonical non-admin catalogue. Discovery
-            # is not authority: account integrations stay marked as auth-required
-            # and tools/call still enforces RBAC. Only engine/admin scope is hidden.
-            if str(tool.get("x_scope") or "") == "triforce_admin" or access == "admin":
-                continue
-            locked_local = name in LOCAL_TOOL_NAMES and not _local_tool_visible(name, binding)
-            # Keep selected device/vision schemas stable across the full lease lifecycle.
-            # ChatGPT and other MCP clients may cache tools/list before or during pairing;
-            # hiding a tool when Android temporarily drops a runtime capability (for
-            # example MediaProjection after a process restart) leaves the client with a
-            # stale schema until a new connector session is created.  Discovery is not
-            # authority: execution below still requires the live advertised capability
-            # plus the matching share-manifest grant.
-            if locked_local and name not in DISCOVERABLE_LOCKED_LOCAL_TOOLS:
-                continue
-            cloned = deepcopy(tool)
-            execution = "local_workspace" if name in LOCAL_TOOL_NAMES else "triforce_server"
-            cloned["x_execution"] = execution
-            if access == "authenticated":
-                cloned["x_requires_auth"] = True
-            if locked_local:
-                cloned["x_requires_workspace"] = True
-            if execution == "triforce_server" and name in PRIVILEGED_TOOLS:
-                cloned["x_requires_admin"] = True
-            merged[name] = cloned
-    else:
-        merged = {
-            str(tool.get("name") or ""): deepcopy(tool)
-            for tool in tools
-            if isinstance(tool, dict) and str(tool.get("name") or "")
-        }
-    authenticated_bridge = bool(authenticated_workspace_subject(request))
+            for tool in get_canonical_all_tools():
+                name = str(tool.get("name") or "")
+                if (name in LOCAL_TOOL_NAMES and tool.get("x_scope") != "triforce_admin"
+                    and tool.get("x_access") != "admin" and _local_tool_visible(name, binding)):
+                    merged[name] = {**deepcopy(tool), "x_execution": "local_workspace"}
+    authenticated_bridge = not public and bool(authenticated_workspace_subject(request))
     for cloned in canonical_workspace_tools():
         name = str(cloned.get("name") or "")
         visible_now = _local_tool_visible(name, binding)
@@ -354,13 +313,13 @@ def merge_workspace_tools(tools: List[Dict[str, Any]], request: Request) -> List
     # This is intentionally a discovery-only compatibility layer: tools/call
     # routes these names through the same workspace bridge and therefore the
     # same lease/capability/share-manifest authorization as canonical names.
-    if is_public_guest(request) or authenticated_bridge:
+    if public or authenticated_bridge:
         for alias in legacy_workspace_alias_tools():
             alias_name = str(alias.get("name") or "")
             canonical_name = str(alias.get("x_compat_alias_for") or "")
             visible_now = alias_name in CONTROL_TOOLS or _local_tool_visible(canonical_name, binding)
-            # All shipped compatibility aliases remain discoverable so cached
-            # clients see the same device vocabulary as canonical aihelper_* tools.
+            if not visible_now and public:
+                continue
             if not visible_now:
                 alias["x_requires_workspace"] = True
             merged[alias_name] = alias
@@ -432,6 +391,8 @@ def _workspace_required(request: Request) -> Dict[str, Any]:
 
 def workspace_tool_requires_write(name: str, arguments: Dict[str, Any] | None = None) -> bool:
     args = arguments or {}
+    if _wire_tool_name(name) in VISION_WRITE_TOOLS:
+        return True
     if name in {"file_edit", "directory_create", "workspace_clear", "code_edit", "shell", "computer_input"}:
         return True
     if name == "file_ops":
@@ -749,6 +710,22 @@ async def call_workspace_tool(request: Request, name: str, arguments: Dict[str, 
         elif action == "status":
             name = "workspace_status"
         elif action == "reconnect":
+            if binding is None and workspace_token:
+                # The caller must prove possession of the existing resume
+                # credential; never infer a lease from IP, UA or a consumed ID.
+                try:
+                    # No transport identity means no durable alias to claim.
+                    # A synthetic alias could keep a revoked lease alive.
+                    binding = (claim_workspace_with_resume_token(workspace_token, effective_sid)
+                               if effective_sid else get_workspace_by_resume_token(workspace_token))
+                    if binding is None:
+                        raise ValueError("resume lease unavailable")
+                except (ValueError, RuntimeError):
+                    return _tool_error(
+                        "AIHELPER_RESUME_INVALID",
+                        "The supplied workspace resume credential is invalid or expired.",
+                        tool="aihelper_pair", action="reconnect", retryable=False,
+                    )
             if binding is None:
                 if code:
                     name = "workspace_pair"
@@ -760,7 +737,7 @@ async def call_workspace_tool(request: Request, name: str, arguments: Dict[str, 
                     )
             else:
                 refreshed = await wait_for_workspace_executor(request, binding, timeout=wait_seconds)
-                return _workspace_binding_response(refreshed, token="")
+                return _workspace_binding_response(refreshed, token=str(binding.get("resume_token") or ""))
         elif action == "disconnect":
             if binding is None or not effective_sid:
                 return {
@@ -894,7 +871,7 @@ async def call_workspace_tool(request: Request, name: str, arguments: Dict[str, 
 
     mode = str(binding.get("mode") or "read_only")
     wire_name = _wire_tool_name(name)
-    if mode != "write" and name in BROWSER_WRITE_TOOLS and workspace_tool_requires_write(wire_name, arguments):
+    if mode != "write" and (name in BROWSER_WRITE_TOOLS or wire_name in VISION_WRITE_TOOLS) and workspace_tool_requires_write(wire_name, arguments):
         return _tool_error("WORKSPACE_READ_ONLY", f"Browser workspace is Read only; tool '{name}' requires Write mode.", tool=name)
 
     capabilities = set(binding.get("capabilities") or [])
@@ -920,6 +897,16 @@ async def call_workspace_tool(request: Request, name: str, arguments: Dict[str, 
         return _tool_error(
             "WORKSPACE_DISPLAY_CONTROL_GRANT_REQUIRED",
             "The paired helper has not granted desktop control for this workspace.",
+            tool=name,
+        )
+    if (
+        wire_name == "computer_input"
+        and arguments.get("action") in ("mouse_down", "mouse_up")
+        and "quest_hid_drag" not in capabilities
+    ):
+        return _tool_error(
+            "WORKSPACE_QUEST_HID_DRAG_UNAVAILABLE",
+            "The paired Quest Helper has not advertised active virtual HID drag support.",
             tool=name,
         )
     if wire_name in SHARE_DEVICE_READ_TOOLS and not manifest_has_grant(
@@ -986,6 +973,21 @@ async def call_workspace_tool(request: Request, name: str, arguments: Dict[str, 
                     "WORKSPACE_COMPUTE_SANDBOX_FAILED", str(exc),
                     tool=name, retryable=False, sandboxed=True,
                 )
+
+    if wire_name == "vision_start":
+        limits = {"max_edge": (240, 1920), "quality": (20, 85),
+                  "idle_fps": (0.25, 8), "active_fps": (1, 20)}
+        for key, (minimum, maximum) in limits.items():
+            if key not in arguments:
+                continue
+            value = arguments[key]
+            if (isinstance(value, bool) or not isinstance(value, (int, float))
+                    or (isinstance(value, float) and not math.isfinite(value))
+                    or (key in {"max_edge", "quality"} and isinstance(value, float)
+                        and not value.is_integer())):
+                return _tool_error("WORKSPACE_INVALID_ARGUMENT", f"Invalid numeric value for {key}.", tool=name)
+            value = max(minimum, min(maximum, value))
+            arguments[key] = int(value) if key in {"max_edge", "quality"} else value
 
     try:
         result = await connection.send_tool_call(

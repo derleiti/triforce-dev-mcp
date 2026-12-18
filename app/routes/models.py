@@ -123,7 +123,10 @@ async def capability_index(
     from ..services.model_capabilities import get_store, ALL_CAPABILITIES
 
     store = get_store()
-    index = store.index(usable_only=usable_only)
+    models = await registry.list_models()
+    index = {cap: sorted(m.id for m in models if cap in m.capabilities and
+                        (not usable_only or (m.availability == "ok" and availability_service.is_available(m.id))))
+             for cap in ALL_CAPABILITIES}
     return {
         "capabilities": {cap: index.get(cap, []) for cap in ALL_CAPABILITIES},
         "counts": {cap: len(index.get(cap, [])) for cap in ALL_CAPABILITIES},
@@ -142,24 +145,26 @@ async def models_by_capability(
     from ..services.model_capabilities import get_store
 
     store = get_store()
+    models = await registry.list_models()
     records = [
-        r for r in store.all()
-        if capability in r.capabilities and (r.usable or not usable_only)
+        r for r in models
+        if capability in r.capabilities and (not usable_only or
+            (r.availability == "ok" and availability_service.is_available(r.id)))
         and (provider is None or r.provider == provider)
     ]
-    records.sort(key=lambda r: ({"probed": 0, "declared": 1, "heuristic": 2}.get(r.source, 3),
-                                r.model_id))
+    records.sort(key=lambda r: ({"probed": 0, "declared": 1, "heuristic": 2}.get(r.capability_source, 3),
+                                r.id))
     return {
         "capability": capability,
         "total": len(records),
         "models": [
             {
-                "id": r.model_id,
+                "id": r.id,
                 "provider": r.provider,
                 "capabilities": r.capabilities,
-                "source": r.source,
+                "source": r.capability_source,
                 "availability": r.availability,
-                "detail": r.availability_detail,
+                "detail": "",
             }
             for r in records
         ],
@@ -176,11 +181,13 @@ async def unavailable_models(_admin: dict = Depends(require_admin)) -> dict[str,
     from ..services.model_capabilities import get_store
 
     buckets: dict[str, list[dict[str, str]]] = {}
-    for r in get_store().all():
-        if r.usable:
+    for m in await registry.list_models():
+        if m.availability == "ok" and availability_service.is_available(m.id):
             continue
-        buckets.setdefault(r.availability, []).append(
-            {"id": r.model_id, "provider": r.provider, "detail": r.availability_detail}
+        r = get_store().get(m.id)
+        buckets.setdefault(m.availability, []).append(
+            {"id": m.id, "provider": m.provider,
+             "detail": r.availability_detail if r and r.effective_availability() == r.availability else ""}
         )
     return {
         "total": sum(len(v) for v in buckets.values()),

@@ -44,6 +44,58 @@ ALLOW_AUTO_REGISTER = os.environ.get("ALLOW_AUTO_REGISTER", "false").lower() in 
 if ALLOW_AUTO_REGISTER:
     logger.warning("ALLOW_AUTO_REGISTER is enabled - unknown login emails may create accounts")
 
+
+# Self-registration is invite-only (S2). Invite codes live exclusively in the
+# server environment, never in source. Format for
+# TRIFORCE_REGISTRATION_INVITE_CODES: comma-separated entries, each either
+# "<code>" (tier "registered") or "<code>=<tier>" with tier "registered" or
+# "pro". Higher tiers are deliberately not grantable by invite: "enterprise"
+# maps to the admin client role, so an invite must never mint it. When the
+# variable is unset/empty, registration fails closed. Existing accounts
+# (local, WordPress, Google) log in exactly as before and need no invite.
+_REGISTRATION_INVITE_ENV = "TRIFORCE_REGISTRATION_INVITE_CODES"
+_REGISTRATION_INVITE_TIERS = {"registered", "pro"}
+
+
+def _configured_registration_invites() -> list[tuple[str, str]]:
+    raw = os.environ.get(_REGISTRATION_INVITE_ENV, "")
+    invites: list[tuple[str, str]] = []
+    for entry in raw.replace(";", ",").replace("\n", ",").split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        code, sep, tier = entry.partition("=")
+        code = code.strip()
+        tier = tier.strip().lower() if sep else "registered"
+        if not code or tier not in _REGISTRATION_INVITE_TIERS:
+            # Misconfigured entries (including enterprise) grant nothing.
+            logger.warning("Ignoring invalid registration invite entry in %s", _REGISTRATION_INVITE_ENV)
+            continue
+        invites.append((code, tier))
+    return invites
+
+
+def registration_invite_tier(candidate: Optional[str]) -> Optional[str]:
+    """Return the tier for a valid invite code, else None. Never logs codes."""
+    candidate = (candidate or "").strip()
+    if not candidate:
+        return None
+    matched: Optional[str] = None
+    for code, tier in _configured_registration_invites():
+        if secrets.compare_digest(candidate, code):
+            matched = tier
+    return matched
+
+
+def require_registration_invite(candidate: Optional[str]) -> str:
+    """Gate every self-registration path; fail closed without configuration."""
+    if not _configured_registration_invites():
+        raise HTTPException(403, "Registration is invite-only and currently closed")
+    tier = registration_invite_tier(candidate)
+    if tier is None:
+        raise HTTPException(403, "A valid invite code is required to register")
+    return tier
+
 GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
 GOOGLE_TOKENINFO_URL = "https://oauth2.googleapis.com/tokeninfo?id_token="
 
@@ -569,11 +621,15 @@ class UserLoginRequest(BaseModel):
     email: str = Field(..., description="Email address")
     password: str = Field(..., description="Password")
     name: Optional[str] = Field(None, description="Display name (optional, for new users)")
+    invite_code: Optional[str] = Field(None, description="Invite code (only for auto-registration of new accounts)")
+    beta_code: Optional[str] = Field(None, description="Legacy alias for invite_code")
 
 
 class GoogleLoginRequest(BaseModel):
     """Sign in with Google credential from Google Identity Services."""
     credential: str = Field(..., description="Google ID token / credential JWT")
+    invite_code: Optional[str] = Field(None, description="Invite code (only when creating a new account)")
+    beta_code: Optional[str] = Field(None, description="Legacy alias for invite_code")
 
 
 class AuthConfigResponse(BaseModel):
@@ -625,7 +681,8 @@ class UserRegisterRequest(BaseModel):
     email: str = Field(..., description="Email address")
     password: str = Field(..., min_length=6, description="Password (min 6 chars)")
     name: Optional[str] = Field(None, description="Display name")
-    beta_code: Optional[str] = Field(None, description="Beta code for tier upgrade")
+    invite_code: Optional[str] = Field(None, description="Invite code required to register")
+    beta_code: Optional[str] = Field(None, description="Legacy alias for invite_code")
 
 
 class UserRegisterResponse(BaseModel):
@@ -636,13 +693,7 @@ class UserRegisterResponse(BaseModel):
     email: str
 
 
-# Beta codes für Tier-Upgrades
-BETA_CODES = {
-    "AILINUX2026": "pro",
-    "TRIFORCE": "pro",
-    "MARKUS": "enterprise",
-    "ADMIN": "enterprise",
-}
+# No hardcoded beta/invite codes: see TRIFORCE_REGISTRATION_INVITE_CODES.
 
 class ClientAuthRequest(BaseModel):
     """Client Auth Request"""
@@ -1000,9 +1051,12 @@ async def google_login(request: GoogleLoginRequest):
 
     user = USER_REGISTRY.get(email)
     if not user:
+        # A Google identity alone must not self-register an account (S2);
+        # existing Google accounts above/below need no invite.
+        invite_tier = require_registration_invite(request.invite_code or request.beta_code)
         user = {
             "password_hash": hash_secret(secrets.token_urlsafe(32)),
-            "tier": "pro",
+            "tier": invite_tier,
             "name": name,
             "billing": False,
             "nova_entitlements": {},
@@ -1082,12 +1136,15 @@ async def user_login(request: UserLoginRequest):
         wp_user = verify_wordpress_login(email, request.password)
         if not wp_user:
             if not user and ALLOW_AUTO_REGISTER:
-                logger.warning(f"Auto-registering unknown email via login because ALLOW_AUTO_REGISTER=true: {email}")
+                # ALLOW_AUTO_REGISTER alone no longer creates accounts: a
+                # valid invite code is required as well (S2, fail closed).
+                invite_tier = require_registration_invite(request.invite_code or request.beta_code)
+                logger.warning(f"Auto-registering unknown email via login with invite: {email}")
                 user = register_new_user(
                     email=email,
                     password=request.password,
                     name=request.name if hasattr(request, 'name') and request.name else None,
-                    tier="guest"
+                    tier=invite_tier
                 )
                 if not user:
                     logger.error(f"Failed to register new user: {email}")
@@ -1243,36 +1300,31 @@ async def client_handshake(authorization: str = Header(None)):
 @router.post("/register", response_model=UserRegisterResponse)
 async def user_register(request: UserRegisterRequest):
     """
-    Register a new user account.
-    Beta phase: All accounts get PRO tier automatically!
+    Register a new user account (invite-only, S2).
+
+    Requires a valid code from TRIFORCE_REGISTRATION_INVITE_CODES; without
+    that configuration registration is closed. Existing accounts log in via
+    /login (local/WordPress/Google) and are unaffected.
     """
+    # Gate first so unauthenticated callers cannot probe the user registry.
+    tier = require_registration_invite(request.invite_code or request.beta_code)
+
     email = request.email.lower().strip()
-    
-    # Prüfe ob User bereits existiert
     if email in USER_REGISTRY:
         raise HTTPException(400, "Email already registered. Please login instead.")
-    
-    # Bestimme Tier basierend auf Beta-Code
-    tier = "pro"  # Beta: Alle bekommen PRO!
-    if request.beta_code:
-        beta_tier = BETA_CODES.get(request.beta_code.upper())
-        if beta_tier:
-            tier = beta_tier
-            logger.info(f"Beta code used: {request.beta_code} -> {tier}")
-    
-    # Registriere neuen User
+
     user = register_new_user(
         email=email,
         password=request.password,
         name=request.name,
         tier=tier
     )
-    
+
     if not user:
         raise HTTPException(500, "Failed to register user")
-    
+
     logger.info(f"New user registered: {email} (tier: {tier})")
-    
+
     return UserRegisterResponse(
         success=True,
         message=f"Account created! Tier: {tier.upper()}",
