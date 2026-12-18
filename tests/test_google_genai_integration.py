@@ -70,3 +70,36 @@ def test_triforce_keeps_manual_tool_execution_ownership():
     root = Path(__file__).parents[1]
     text = (root / "app/services/gemini_access.py").read_text()
     assert "AutomaticFunctionCallingConfig(disable=True)" in text
+from types import SimpleNamespace
+
+from app.routes import client_chat
+from app.services import model_capabilities
+
+
+def _entry(model_id):
+    return SimpleNamespace(id=model_id, provider="gemini", availability="ok",
+                           verified_capabilities=["chat"])
+
+
+def _patch(monkeypatch):
+    monkeypatch.setattr(client_chat, "provider_is_configured", lambda p: True)
+    monkeypatch.setattr(client_chat.availability_service, "is_available", lambda m: True)
+    monkeypatch.setenv("GOOGLE_AI_STUDIO_KEY", "test-only")
+    monkeypatch.setattr(model_capabilities, "get_store", lambda: SimpleNamespace(get=lambda _id: None))
+
+
+def test_curated_gemini_blocked_without_free_attestation(monkeypatch):
+    _patch(monkeypatch)
+    monkeypatch.delenv("TRIFORCE_GEMINI_FREE_CONFIRMED", raising=False)
+    monkeypatch.delenv("TRIFORCE_GEMINI_FREE_MODEL_IDS", raising=False)
+    assert client_chat.is_curated_model(_entry("gemini/gemini-2.5-flash-lite")) is False
+
+
+def test_curated_gemini_allowed_only_documented_free_attested(monkeypatch):
+    _patch(monkeypatch)
+    monkeypatch.setenv("TRIFORCE_GEMINI_FREE_CONFIRMED", "true")
+    monkeypatch.setenv("TRIFORCE_GEMINI_FREE_MODEL_IDS", "gemini/gemini-2.5-flash-lite")
+    assert client_chat.is_curated_model(_entry("gemini/gemini-2.5-flash-lite")) is True
+    # Pro/preview never admitted even if attested by mistake.
+    monkeypatch.setenv("TRIFORCE_GEMINI_FREE_MODEL_IDS", "gemini/gemini-3.1-pro-preview")
+    assert client_chat.is_curated_model(_entry("gemini/gemini-3.1-pro-preview")) is False
