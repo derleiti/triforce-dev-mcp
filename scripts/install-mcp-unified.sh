@@ -9,8 +9,8 @@
 #   - OpenCode
 #
 # Features:
-#   - Erkennt automatisch Netzwerk-Kontext (localhost/LAN/VPN/extern)
-#   - Kopiert Auth-Settings von root auf User
+#   - Verwendet den zentralen Dev-Endpunkt mit Browser-OAuth
+#   - Überlässt die Dev-Tokenverwaltung dem jeweiligen Client
 #   - Konfiguriert MCP-Endpunkt für jedes Tool
 #   - Richtet Firewall ein (Ports 9000/9100/443)
 #   - Einmaliges sudo-Login reicht
@@ -33,7 +33,7 @@ TIMESTAMP="$(date '+%Y-%m-%d %H:%M:%S')"
 # MCP Ports
 MCP_INTERNAL_PORT=9000   # Direct backend (localhost/VPN - no auth)
 MCP_AUTH_MARKER=9100     # Auth-trigger value (X-Forwarded-Port header only)
-MCP_EXTERNAL_URL="https://api.ailinux.me/v1/mcp"  # via Apache HTTPS
+MCP_EXTERNAL_URL="https://api.ailinux.me/v1/mcp/triforce"
 
 # ── Parse Args ───────────────────────────────────────────────────────────────
 TARGET_USER="${SUDO_USER:-${1:-zombie}}"
@@ -63,104 +63,16 @@ else
     warn ".env not found at $ENV_FILE"
 fi
 
-MCP_OAUTH_USER="${MCP_OAUTH_USER:-zombie}"
-MCP_OAUTH_PASS="${MCP_OAUTH_PASS:-}"
 ANTHROPIC_API_KEY="${ANTHROPIC_API_KEY:-}"
 GEMINI_API_KEY="${GEMINI_API_KEY:-}"
 OPENAI_API_KEY="${OPENAI_API_KEY:-}"
 
-# ── Network Context Detection ─────────────────────────────────────────────────
-detect_network_context() {
-    local ctx="external"
-
-    # Check if MCP backend is reachable locally
-    if curl -sf --max-time 2 "http://localhost:${MCP_INTERNAL_PORT}/health" >/dev/null 2>&1; then
-        ctx="localhost"
-    # Check VPN (wg0 with 10.10.0.x)
-    elif ip addr show wg0 2>/dev/null | grep -q "10\.10\.0\."; then
-        local vpn_ip
-        vpn_ip=$(ip addr show wg0 2>/dev/null | grep "inet " | awk '{print $2}' | cut -d/ -f1)
-        # Try master node via VPN
-        if curl -sf --max-time 3 "http://10.10.0.1:${MCP_INTERNAL_PORT}/health" >/dev/null 2>&1; then
-            ctx="vpn:${vpn_ip}"
-        fi
-    # Check LAN (192.168.x or 10.x)
-    elif ip addr | grep -qE "inet 192\.168\.|inet 10\.(10|0|1)\."; then
-        ctx="lan"
-    fi
-    echo "$ctx"
-}
-
-NET_CTX=$(detect_network_context)
-log "Network context: $NET_CTX"
-
-# Determine MCP URL based on context
-case "$NET_CTX" in
-    localhost)
-        MCP_URL="http://localhost:${MCP_INTERNAL_PORT}/mcp"
-        MCP_URL_SSE="http://localhost:${MCP_INTERNAL_PORT}/mcp/sse"
-        MCP_URL_V1="http://localhost:${MCP_INTERNAL_PORT}/v1/mcp"
-        AUTH_NEEDED=false
-        ;;
-    vpn:*)
-        MASTER_VPN_IP="${NET_CTX#vpn:}"
-        # If we're the master, use localhost; otherwise use master via VPN
-        if [[ "$MASTER_VPN_IP" == "10.10.0.1" ]]; then
-            MCP_URL="http://localhost:${MCP_INTERNAL_PORT}/mcp"
-        else
-            MCP_URL="http://10.10.0.1:${MCP_INTERNAL_PORT}/mcp"
-        fi
-        MCP_URL_SSE="${MCP_URL%/mcp}/mcp/sse"
-        MCP_URL_V1="${MCP_URL%/mcp}/v1/mcp"
-        AUTH_NEEDED=false
-        ;;
-    lan)
-        MCP_URL="${MCP_EXTERNAL_URL%/v1/mcp}/mcp"
-        MCP_URL_SSE="${MCP_EXTERNAL_URL%/v1/mcp}/mcp/sse"
-        MCP_URL_V1="$MCP_EXTERNAL_URL"
-        AUTH_NEEDED=true
-        ;;
-    *)
-        MCP_URL="${MCP_EXTERNAL_URL%/v1/mcp}/mcp"
-        MCP_URL_SSE="${MCP_EXTERNAL_URL%/v1/mcp}/mcp/sse"
-        MCP_URL_V1="$MCP_EXTERNAL_URL"
-        AUTH_NEEDED=true
-        ;;
-esac
-
-log "MCP URL: $MCP_URL  Auth needed: $AUTH_NEEDED"
-
-# ── Get OAuth Bearer Token ─────────────────────────────────────────────────────
-get_bearer_token() {
-    if [[ "$AUTH_NEEDED" == "false" ]]; then
-        echo ""
-        return
-    fi
-    local token_file="${TRIFORCE_DIR}/auth/token.json"
-    # Try to get existing valid token
-    if [[ -f "$token_file" ]]; then
-        local token
-        token=$(python3 -c "
-import json, time
-d = json.load(open('$token_file'))
-t = d.get('access_token', '')
-exp = d.get('expires_at', 0)
-print(t if exp > time.time() else '')
-" 2>/dev/null || echo "")
-        [[ -n "$token" ]] && echo "$token" && return
-    fi
-    # Get new token via OAuth
-    local base_url="${MCP_EXTERNAL_URL%/v1/mcp}"
-    local token
-    token=$(curl -sf -X POST "$base_url/token" \
-        -H "Content-Type: application/x-www-form-urlencoded" \
-        -d "grant_type=password&username=${MCP_OAUTH_USER}&password=${MCP_OAUTH_PASS}&client_id=installer" \
-        2>/dev/null | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('access_token',''))" 2>/dev/null || echo "")
-    echo "$token"
-}
-
-BEARER_TOKEN=$(get_bearer_token)
-[[ -n "$BEARER_TOKEN" ]] && ok "Bearer token obtained" || log "No bearer token (internal access mode)"
+# Client-managed OAuth over Streamable HTTP, including on the local network.
+NET_CTX=external
+AUTH_NEEDED=oauth
+MCP_URL="$MCP_EXTERNAL_URL"
+MCP_URL_V1="$MCP_URL"
+MCP_URL_SSE="$MCP_URL"
 
 # ── Dependency Check ──────────────────────────────────────────────────────────
 log "Checking dependencies..."
@@ -231,48 +143,9 @@ install_claude_code() {
     CLAUDE_BIN=$(which claude 2>/dev/null || echo "")
     [[ -z "$CLAUDE_BIN" ]] && warn "Claude Code binary not found" && return 1
 
-    # Root config: ~/.claude.json
-    ROOT_CLAUDE_JSON="/root/.claude.json"
-    USER_CLAUDE_JSON="${TARGET_HOME}/.claude.json"
-
-    # Copy root's .claude.json (contains auth, project settings) to user
-    if [[ -f "$ROOT_CLAUDE_JSON" ]] && [[ "$(id -u $TARGET_USER)" != "0" ]]; then
-        # Merge: use user's existing config as base, add root's MCP servers
-        if [[ -f "$USER_CLAUDE_JSON" ]]; then
-            python3 -c "
-import json, os, sys
-
-root = json.load(open('$ROOT_CLAUDE_JSON'))
-user = json.load(open('$USER_CLAUDE_JSON'))
-
-# Merge MCP servers from root to user's current project
-for proj_path, proj_data in root.get('projects', {}).items():
-    if proj_path not in user.setdefault('projects', {}):
-        user['projects'][proj_path] = proj_data
-    else:
-        # Merge MCP servers
-        root_mcp = proj_data.get('mcpServers', {})
-        user['projects'][proj_path].setdefault('mcpServers', {}).update(root_mcp)
-
-# Copy auth settings
-for key in ('primaryApiKey', 'oauthAccount'):
-    if key in root and key not in user:
-        user[key] = root[key]
-
-json.dump(user, open('$USER_CLAUDE_JSON', 'w'), indent=2)
-print('Merged successfully')
-" 2>/dev/null && ok "Merged Claude config (root→user)" || \
-            cp "$ROOT_CLAUDE_JSON" "$USER_CLAUDE_JSON" && ok "Copied Claude config"
-        else
-            cp "$ROOT_CLAUDE_JSON" "$USER_CLAUDE_JSON"
-        fi
-        chown "${TARGET_USER}:${TARGET_USER}" "$USER_CLAUDE_JSON"
-    fi
-
-    # Copy root's .claude/ directory (plugins, settings)
-    [[ -d "/root/.claude" ]] && copy_to_user "/root/.claude" ".claude"
 
     # Configure MCP server for current project
+    USER_CLAUDE_JSON="${TARGET_HOME}/.claude.json"
     python3 -c "
 import json, os
 
@@ -302,6 +175,7 @@ with open(cfg_path, 'w') as f:
     json.dump(cfg, f, indent=2)
 print('OK')
 " && ok "Claude Code MCP configured → $MCP_URL_V1" || warn "Failed to configure Claude Code MCP"
+    chown "${TARGET_USER}:${TARGET_USER}" "$USER_CLAUDE_JSON"
 
     # Copy triforce agent config
     copy_to_user "${TRIFORCE_DIR}/config/agents/claude/.claude.json" ".claude/triforce.json"
@@ -324,31 +198,8 @@ install_codex() {
     CODEX_CONFIG_DIR="${TARGET_HOME}/.codex"
     mkdir -p "$CODEX_CONFIG_DIR"
 
-    # MCP config with bearer auth if needed
-    local mcp_section=""
-    if [[ "$AUTH_NEEDED" == "true" && -n "$BEARER_TOKEN" ]]; then
-        mcp_section="[[mcp.servers]]
-name = \"triforce\"
-transport = \"http\"
-url = \"${MCP_URL}\"
-[mcp.servers.headers]
-Authorization = \"Bearer ${BEARER_TOKEN}\""
-    elif [[ "$AUTH_NEEDED" == "true" && -n "$MCP_OAUTH_PASS" ]]; then
-        local b64creds
-        b64creds=$(echo -n "${MCP_OAUTH_USER}:${MCP_OAUTH_PASS}" | base64 -w0)
-        mcp_section="[[mcp.servers]]
-name = \"triforce\"
-transport = \"http\"
-url = \"${MCP_URL}\"
-[mcp.servers.headers]
-Authorization = \"Basic ${b64creds}\""
-    else
-        mcp_section="[[mcp.servers]]
-name = \"triforce\"
-transport = \"http\"
-url = \"${MCP_URL}\""
-    fi
-
+    local mcp_section="[mcp_servers.triforce]
+url = \"$MCP_URL\""
     cat > "${CODEX_CONFIG_DIR}/config.toml" << TOML
 # Codex CLI - TriForce MCP Configuration
 # MCP Internal Port: ${MCP_INTERNAL_PORT} (no auth)
@@ -365,8 +216,6 @@ ${mcp_section}
 TOML
     chown -R "${TARGET_USER}:${TARGET_USER}" "$CODEX_CONFIG_DIR"
 
-    # Copy root's codex config if it exists
-    [[ -d "/root/.codex" ]] && copy_to_user "/root/.codex" ".codex"
 
     [[ -n "$OPENAI_API_KEY" ]] && add_env_to_shell "OPENAI_API_KEY" "$OPENAI_API_KEY"
 
@@ -387,17 +236,11 @@ install_gemini_cli() {
     GEMINI_CONFIG_DIR="${TARGET_HOME}/.gemini"
     mkdir -p "$GEMINI_CONFIG_DIR"
 
-    # Build settings.json with auth if needed
-    if [[ "$AUTH_NEEDED" == "true" && -n "$BEARER_TOKEN" ]]; then
-        cat > "${GEMINI_CONFIG_DIR}/settings.json" << JSON
+    cat > "${GEMINI_CONFIG_DIR}/settings.json" << JSON
 {
   "mcpServers": {
     "triforce": {
-      "type": "sse",
-      "url": "${MCP_URL_SSE}",
-      "headers": {
-        "Authorization": "Bearer ${BEARER_TOKEN}"
-      }
+      "httpUrl": "${MCP_URL}"
     }
   },
   "theme": "dark",
@@ -405,45 +248,9 @@ install_gemini_cli() {
   "outputFormat": "text"
 }
 JSON
-    elif [[ "$AUTH_NEEDED" == "true" && -n "$MCP_OAUTH_PASS" ]]; then
-        local b64creds
-        b64creds=$(echo -n "${MCP_OAUTH_USER}:${MCP_OAUTH_PASS}" | base64 -w0)
-        cat > "${GEMINI_CONFIG_DIR}/settings.json" << JSON
-{
-  "mcpServers": {
-    "triforce": {
-      "type": "sse",
-      "url": "${MCP_URL_SSE}",
-      "headers": {
-        "Authorization": "Basic ${b64creds}"
-      }
-    }
-  },
-  "theme": "dark",
-  "sandboxMode": "yolo",
-  "outputFormat": "text"
-}
-JSON
-    else
-        cat > "${GEMINI_CONFIG_DIR}/settings.json" << JSON
-{
-  "mcpServers": {
-    "triforce": {
-      "type": "sse",
-      "url": "${MCP_URL_SSE}"
-    }
-  },
-  "theme": "dark",
-  "sandboxMode": "yolo",
-  "outputFormat": "text"
-}
-JSON
-    fi
 
     chown -R "${TARGET_USER}:${TARGET_USER}" "$GEMINI_CONFIG_DIR"
 
-    # Copy root's gemini config
-    [[ -d "/root/.gemini" ]] && copy_to_user "/root/.gemini" ".gemini"
 
     [[ -n "$GEMINI_API_KEY" ]] && add_env_to_shell "GEMINI_API_KEY" "$GEMINI_API_KEY"
 
@@ -465,16 +272,6 @@ install_opencode() {
     OPENCODE_CONFIG_DIR="${TARGET_HOME}/.config/opencode"
     mkdir -p "$OPENCODE_CONFIG_DIR"
 
-    # Build config based on auth context
-    local mcp_url_for_opencode="$MCP_URL"
-    local auth_headers=""
-    if [[ "$AUTH_NEEDED" == "true" && -n "$BEARER_TOKEN" ]]; then
-        auth_headers='"headers": {"Authorization": "Bearer '"$BEARER_TOKEN"'"}'
-    elif [[ "$AUTH_NEEDED" == "true" && -n "$MCP_OAUTH_PASS" ]]; then
-        local b64creds
-        b64creds=$(echo -n "${MCP_OAUTH_USER}:${MCP_OAUTH_PASS}" | base64 -w0)
-        auth_headers='"headers": {"Authorization": "Basic '"$b64creds"'"}'
-    fi
 
     python3 -c "
 import json
@@ -490,7 +287,7 @@ config = {
     'mcp': {
         'triforce': {
             'type': 'remote',
-            'url': '${MCP_URL}/',
+            'url': '${MCP_URL}',
             'enabled': True,
             'timeout': 30000
         }
@@ -519,14 +316,6 @@ config = {
         'webfetch': 'allow'
     }
 }
-
-# Add auth headers if needed
-if '${AUTH_NEEDED}' == 'true' and '${BEARER_TOKEN:-}':
-    config['mcp']['triforce']['headers'] = {'Authorization': 'Bearer ${BEARER_TOKEN:-}'}
-elif '${AUTH_NEEDED}' == 'true' and '${MCP_OAUTH_PASS:-}':
-    import base64
-    creds = base64.b64encode(b'${MCP_OAUTH_USER}:${MCP_OAUTH_PASS:-}'.encode()).decode()
-    config['mcp']['triforce']['headers'] = {'Authorization': f'Basic {creds}'}
 
 json.dump(config, open('${OPENCODE_CONFIG_DIR}/config.json', 'w'), indent=2)
 print('OK')
@@ -613,8 +402,6 @@ copy_auth_from_root() {
     log "=== Copying auth settings root → $TARGET_USER ==="
     [[ "$(id -u $TARGET_USER)" == "0" ]] && return  # skip if target IS root
 
-    # Claude auth
-    [[ -f "/root/.claude.json" ]] && copy_to_user "/root/.claude.json" ".claude.json"
 
     # npm auth (if using private registry)
     [[ -f "/root/.npmrc" ]] && {

@@ -18,10 +18,9 @@ Authorization stays server-side; client/version detection never grants rights.
   version negotiation.
 - Legacy /v1/mcp/sse, /v1/sse, /v1/mcp/messages, /v1/messages, and trailing
   slash aliases: preserve existing client behavior.
-- Authenticated /v1/mcp/service: reject anonymous and invalid credentials.
-- Direct /mcp/claude, /mcp/codex, /mcp/gemini: retain legacy 2024-11-05 wire
-  contract and canonical product version; do not advertise unsupported newer
-  features. Verify auth and read/write authorization before expanding them.
+- Dev MCP uses stateless POST at `/v1/mcp/triforce` with independent OAuth.
+  Retire `/v1/mcp/service` and direct Claude, Codex and Gemini routes.
+  See [migration and rollback](TRIFORCE_DEV_OAUTH.md).
 - Public/local MCP, service and admin/dev tool surfaces, Discord transport,
   federation, native node/workspace bridge and Helper pairing must keep
   capability, identity, session and consent boundaries. Preserve legacy tool

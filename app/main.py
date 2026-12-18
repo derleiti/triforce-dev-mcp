@@ -163,10 +163,13 @@ async def lifespan(app: FastAPI):
     # Connect to Redis and initialize the rate limiter
     redis_connection = redis.from_url(settings.redis_url, encoding="utf-8", decode_responses=True)
     await FastAPILimiter.init(redis_connection)
+    # Independent of FastAPILimiter compatibility/fallback behavior.
+    app.state.mcp_guest_quota_redis = redis_connection
 
-    # Start periodic model registry refresh (every hour)
-    from .services.model_registry import registry
-    registry.start_periodic_refresh(interval_seconds=3600.0)
+    # Start periodic model registry refresh (default every 10 minutes,
+    # rotating probe slice; hourly/daily probe budgets unchanged)
+    from .services.model_registry import registry, refresh_interval_seconds
+    registry.start_periodic_refresh(interval_seconds=refresh_interval_seconds())
 
     # Initialize TriStar services
     try:
@@ -366,6 +369,7 @@ async def lifespan(app: FastAPI):
             pass
 
     await FastAPILimiter.close()
+    await redis_connection.aclose()
 
 def create_app() -> FastAPI:
     # import logging (centralized)
@@ -393,10 +397,12 @@ def create_app() -> FastAPI:
             return JSONResponse(
                 status_code=exc.status_code,
                 content=exc.detail,
+                headers=getattr(exc, "headers", None),
             )
         return JSONResponse(
             status_code=exc.status_code,
             content={"detail": exc.detail},
+            headers=getattr(exc, "headers", None),
         )
 
     @app.exception_handler(Exception)

@@ -427,6 +427,20 @@ def _workspace_transport_ticket(headers: Any) -> str:
     )
 
 
+def _bearer_token_from_headers(headers: Any) -> str:
+    """Return the Authorization Bearer token from upgrade headers, if any.
+
+    Native clients send the session token in the Authorization header so it
+    never lands in URLs or proxy logs. A malformed/non-Bearer header yields
+    an empty string; the caller then falls back to the legacy query token.
+    """
+    raw = str((headers or {}).get("authorization") or "").strip()
+    scheme, _, value = raw.partition(" ")
+    if scheme.lower() != "bearer":
+        return ""
+    return value.strip()
+
+
 @router.websocket("/connect")
 async def websocket_connect(
     websocket: WebSocket,
@@ -441,16 +455,20 @@ async def websocket_connect(
     WebSocket-Verbindung für MCP Node Client
 
     Client sendet Query-Parameter:
-    - token: JWT Token (required)
+    - Authorization: Bearer <JWT> header (preferred, native clients)
+    - token: JWT Token query parameter (legacy fallback only)
     - session_id: Persistente Session-ID
     - machine_id: Eindeutige Machine-ID
-    - user_id: User-ID (aus Login)
-    - tier: User-Tier (free/pro/enterprise)
+    - user_id/tier: legacy query claims, ignored; identity and tier are
+      resolved server-side from the token
     - client_version: Client-Version
 
     Nach Verbindung kann der Server Tools auf dem Client ausführen.
     """
     request_headers = getattr(websocket, "headers", {}) or {}
+    # Prefer the Authorization Bearer header so tokens stay out of URLs/logs;
+    # the query token remains a legacy fallback for older clients.
+    token = _bearer_token_from_headers(request_headers) or token
     offered_protocols = {item.strip() for item in str(request_headers.get("sec-websocket-protocol") or "").split(",") if item.strip()}
     accepted_protocol = "ailinux-workspace-v1" if "ailinux-workspace-v1" in offered_protocols else None
     await websocket.accept(subprotocol=accepted_protocol)
@@ -508,7 +526,7 @@ async def websocket_connect(
             await websocket.close(code=4003)
             return
     
-    logger.info(f"WebSocket connecting: mode={mode}, session={session_id}, tier={tier}")
+    logger.info(f"WebSocket connecting: mode={mode}, session={session_id}")
 
     # Token validieren (bei telemetry_only: toleranter)
     payload = {}
@@ -648,6 +666,10 @@ async def websocket_connect(
                 connection.share_manifest = share_manifest
                 legacy_share = legacy_workspace_view(share_manifest)
                 shared_capabilities = list(legacy_share.get("capabilities") or [])
+                # A resume/handoff can omit the inventory; an explicit empty
+                # list revokes it. The live manifest still fails closed for
+                # omitted resource grants.
+                capability_update = shared_capabilities if "capabilities" in share else None
                 logger.info(
                     "Workspace capability manifest | client=%s count=%d capabilities=%s",
                     client_id,
@@ -660,7 +682,7 @@ async def websocket_connect(
                         handoff_context, connection,
                         mode=legacy_share["mode"],
                         task=legacy_share["task"],
-                        capabilities=legacy_share["capabilities"],
+                        capabilities=capability_update,
                     )
                     previous_connection = binding.pop("previous_connection", None)
                     logger.info(
@@ -693,7 +715,7 @@ async def websocket_connect(
                         resume_token, connection,
                         mode=legacy_share["mode"],
                         task=legacy_share["task"],
-                        capabilities=legacy_share["capabilities"],
+                        capabilities=capability_update,
                     )
                     waiting_for_session = bool(binding.get("waiting_for_session"))
                     logger.info(

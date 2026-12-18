@@ -532,7 +532,7 @@ async def _image_proxy(req: ImageRequest) -> Dict[str, Any]:
         from ..services.google_genai import resolve_ai_studio_key
         gemini_key = resolve_ai_studio_key()
         if not gemini_key:
-            raise HTTPException(status_code=400, detail="GOOGLE_AI_STUDIO_KEY missing for Gemini native image")
+            raise HTTPException(status_code=400, detail="Gemini API key missing for Gemini native image")
         gemini_model = req.model[len("gemini/"):]
         # Map pixel size to aspect ratio string for imageConfig
         _aspect_map2 = {
@@ -582,7 +582,7 @@ async def _image_proxy(req: ImageRequest) -> Dict[str, Any]:
         from ..services.google_genai import resolve_ai_studio_key
         gemini_key = resolve_ai_studio_key()
         if not gemini_key:
-            raise HTTPException(status_code=400, detail="GOOGLE_AI_STUDIO_KEY missing for Imagen")
+            raise HTTPException(status_code=400, detail="Gemini API key missing for Imagen")
         gemini_model = req.model[len("gemini/"):]
         aspect_map = {
             # 1:1 Square
@@ -910,7 +910,7 @@ async def _video_proxy(req: VideoRequest) -> Dict[str, Any]:
         from ..services.google_genai import resolve_ai_studio_key
         key = resolve_ai_studio_key()
         if not key:
-            raise HTTPException(status_code=400, detail="GOOGLE_AI_STUDIO_KEY fehlt für Gemini Veo")
+            raise HTTPException(status_code=400, detail="Gemini API key fehlt für Gemini Veo")
         size_clean = req.size.replace("\u00d7", "x").replace("×", "x").replace(" ", "")
         parts = size_clean.split("x")
         width, height = (int(parts[0]), int(parts[1])) if len(parts) == 2 else (1280, 720)

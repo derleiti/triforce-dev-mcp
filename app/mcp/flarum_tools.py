@@ -16,9 +16,13 @@ Tools:
   flarum_refresh      - Cache leeren / Status prüfen
 """
 
+import hashlib
 import json
 import logging
+import re
+
 import requests
+from starlette.concurrency import run_in_threadpool
 from typing import Any, Dict, Optional
 
 logger = logging.getLogger("ailinux.mcp.flarum")
@@ -47,6 +51,144 @@ ADMIN_USER_ID = int(_env_value("FLARUM_ADMIN_USER_ID") or "1")
 TIMEOUT      = 15
 
 JSON_API_MIME = "application/vnd.api+json"
+
+
+FLARUM_DELETE_POST_TOOL = "flarum_delete_post"
+_MAX_POST_ID = 2**63 - 1
+_POST_ID_PATTERN = r"[1-9][0-9]{0,18}"
+FLARUM_DELETE_POST_SCHEMA = {
+    "name": FLARUM_DELETE_POST_TOOL,
+    "description": (
+        "Permanently delete one existing Flarum reply by its explicit post_id. "
+        "Owner/admin Dev OAuth only. First posts and other post types are refused. "
+        "This is irreversible; confirm the exact post and deletion with the user before calling."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "post_id": {
+                "description": "One positive ID of an existing Flarum reply.",
+                "oneOf": [
+                    {"type": "integer", "minimum": 1, "maximum": _MAX_POST_ID},
+                    {"type": "string", "pattern": f"^{_POST_ID_PATTERN}$"},
+                ],
+            },
+        },
+        "required": ["post_id"],
+        "additionalProperties": False,
+    },
+    "annotations": {
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    },
+    "x_inventory": "forum",
+    "x_scope": "triforce_admin",
+    "x_access": "admin",
+    "x_namespace": "triforce",
+}
+
+
+def flarum_delete_post_actor(request: Any) -> Optional[str]:
+    """Require the state set only after Dev OAuth's per-request admin check."""
+    scope = getattr(request, "scope", None)
+    if not isinstance(scope, dict) or scope.get("path") != "/v1/mcp/triforce":
+        return None
+    state = getattr(request, "state", None)
+    if (
+        getattr(state, "mcp_auth_method", None) != "dev_oauth"
+        or getattr(state, "mcp_auth_full_access", None) is not True
+    ):
+        return None
+    user = getattr(state, "mcp_auth_user", None)
+    if not isinstance(user, str) or not user.strip():
+        return None
+    # Stable audit identifier without logging an email, token or request header.
+    return hashlib.sha256(user.strip().casefold().encode("utf-8")).hexdigest()[:24]
+
+
+def _flarum_post_id(value: Any) -> Optional[int]:
+    if isinstance(value, str) and re.fullmatch(_POST_ID_PATTERN, value):
+        value = int(value)
+    return value if type(value) is int and 0 < value <= _MAX_POST_ID else None
+
+
+def _is_flarum_reply(document: Any, post_id: int) -> bool:
+    data = document.get("data") if isinstance(document, dict) and not document.get("errors") else None
+    if not isinstance(data, dict) or data.get("type") != "posts" or _flarum_post_id(data.get("id")) != post_id:
+        return False
+    attributes = data.get("attributes")
+    if not isinstance(attributes, dict) or attributes.get("contentType") != "comment":
+        return False
+    number = attributes.get("number")
+    relationships = data.get("relationships")
+    discussion = relationships.get("discussion") if isinstance(relationships, dict) else None
+    reference = discussion.get("data") if isinstance(discussion, dict) else None
+    return (
+        type(number) is int and number > 1
+        and isinstance(reference, dict) and reference.get("type") == "discussions"
+        and _flarum_post_id(reference.get("id")) is not None
+    )
+
+
+def _delete_flarum_reply(post_id: int, actor: str) -> Dict[str, Any]:
+    def failure(code: str, message: str, status: Optional[int] = None) -> Dict[str, Any]:
+        logger.warning(
+            "flarum_delete_post actor=%s post_id=%d outcome=%s status=%s",
+            actor, post_id, code, status,
+        )
+        result = {"success": False, "post_id": post_id, "code": code, "error": message}
+        if status is not None:
+            result["status_code"] = status
+        return result
+
+    # Both requests use the same fixed resource and server-owned credentials.
+    # No redirect may retarget this destructive operation.
+    target = f"{FLARUM_API.rstrip('/')}/posts/{post_id}"
+    try:
+        headers = _headers(user_id=ADMIN_USER_ID)
+    except RuntimeError:
+        return failure("not_configured", "Flarum moderation is not configured.")
+    try:
+        lookup = requests.get(
+            target, headers=headers, params={"include": "discussion"},
+            timeout=TIMEOUT, allow_redirects=False,
+        )
+    except requests.RequestException:
+        return failure("metadata_unavailable", "Could not verify the Flarum reply; no deletion was sent.")
+    if lookup.status_code != 200:
+        return failure("metadata_rejected", "Could not verify the Flarum reply; no deletion was sent.", lookup.status_code)
+    if lookup.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != JSON_API_MIME:
+        return failure("not_verified_reply", "Flarum did not confirm an ordinary reply; no deletion was sent.")
+    try:
+        document = lookup.json()
+    except ValueError:
+        document = None
+    if not _is_flarum_reply(document, post_id):
+        return failure("not_verified_reply", "Flarum did not confirm an ordinary reply; no deletion was sent.")
+
+    try:
+        deleted = requests.delete(target, headers=headers, timeout=TIMEOUT, allow_redirects=False)
+    except requests.RequestException:
+        return failure("deletion_unconfirmed", "Flarum did not confirm deletion. Check the post before retrying.")
+    if deleted.status_code != 204:
+        return failure("deletion_unconfirmed", "Flarum did not confirm deletion.", deleted.status_code)
+    logger.info("flarum_delete_post actor=%s post_id=%d outcome=deleted status=204", actor, post_id)
+    return {"success": True, "post_id": post_id, "status_code": 204}
+
+
+async def handle_flarum_delete_post(params: Any, request: Any = None) -> Dict[str, Any]:
+    """Request-aware only; deliberately not bound to generic or legacy handlers."""
+    actor = flarum_delete_post_actor(request)
+    if actor is None:
+        logger.warning("flarum_delete_post outcome=forbidden")
+        return {"success": False, "code": "forbidden", "error": "Owner/admin Dev OAuth required."}
+    post_id = _flarum_post_id(params.get("post_id")) if isinstance(params, dict) and set(params) == {"post_id"} else None
+    if post_id is None:
+        logger.warning("flarum_delete_post actor=%s outcome=invalid_post_id", actor)
+        return {"success": False, "code": "invalid_post_id", "error": "Provide exactly one positive post_id."}
+    return await run_in_threadpool(_delete_flarum_reply, post_id, actor)
 
 
 def is_flarum_configured() -> bool:

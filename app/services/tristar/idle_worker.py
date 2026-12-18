@@ -87,9 +87,8 @@ def _remember_idle_auth_issue(profile_id: str, model: str, error: str) -> None:
 def _automatic_profile_candidates(selected: str) -> list[str]:
     """Rotate profiles, temporarily skipping known-broken background auth sessions.
 
-    An explicit profile request never uses this filter. If every profile is
-    deferred, attempt one anyway so the worker reports an actual failure rather
-    than silently swallowing operator-assigned work.
+    Explicit profile requests bypass the filter. Automatic work pauses
+    instead of repeatedly using an expired account when all are deferred.
     """
     if selected not in DEFAULT_PROFILES:
         return [selected]
@@ -106,7 +105,7 @@ def _automatic_profile_candidates(selected: str) -> list[str]:
                 continue
             _AUTH_DEFERRED.pop(name, None)
         eligible.append(name)
-    return eligible if eligible else ordered[:1]
+    return eligible
 
 
 async def _provider_preflight(model: str) -> str:
@@ -202,17 +201,29 @@ def create_snapshot(workspace: str | Path, *, snapshot_root: str | Path = SNAPSH
     target_root.mkdir(parents=True, exist_ok=True)
     target = Path(tempfile.mkdtemp(prefix="idle-", dir=target_root))
     raw = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+    skipped: list[str] = []
     try:
         for item in raw.split(b"\0"):
             if not item:
                 continue
             rel = item.decode("utf-8", errors="surrogateescape")
             src, dst = root / rel, target / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            if src.is_symlink():
-                dst.symlink_to(os.readlink(src))
-            elif src.is_file():
-                shutil.copy2(src, dst)
+            try:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if src.is_symlink():
+                    dst.symlink_to(os.readlink(src))
+                elif src.is_file():
+                    shutil.copy2(src, dst)
+            except OSError:
+                # One unreadable tracked file (e.g. a uid-82 WordPress plugin
+                # file with mode 640) must not fail the whole idle cycle.
+                # Skip it, keep analysing everything else, and say so once.
+                skipped.append(rel)
+        if skipped:
+            logger.warning(
+                "idle snapshot skipped %d unreadable file(s): %s",
+                len(skipped), ", ".join(skipped[:5]),
+            )
         return target
     except Exception:
         shutil.rmtree(target, ignore_errors=True)
@@ -319,6 +330,9 @@ async def run_idle_once(*, workspace: str | Path = DEFAULT_WORKSPACE, profile_id
     findings = list(state.get("findings") or [])[-12:]
     previous = "\n".join(f"- {r.get('dedup_key','?')}: {r.get('title','')}" for r in findings) or "NONE"
     candidates = [selected_profile] if explicit_profile else _automatic_profile_candidates(selected_profile)
+    if not candidates:
+        return {"status": "paused", "reason": "all_background_profiles_in_auth_cooldown",
+                "work_type": work_type, "fingerprint": fingerprint, "attempted_profiles": []}
     snapshot: Path | None = None
     result = None
     model = ""
