@@ -272,6 +272,14 @@ def test_metadata_advertises_cimd_and_register_issued_at(client):
     assert abs(registered.json()["client_id_issued_at"] - int(time.time())) < 60
 
 
+def test_authorize_cimd_missing_resource_rejected_without_fetch(client, fetch):
+    params = authorize_params()
+    del params["resource"]
+    response = client.get("/authorize", params=params)
+    assert response.status_code == 400
+    assert fetch[1] == []
+
+
 def test_authorize_with_cimd_client(client):
     response = client.get("/authorize", params=authorize_params())
     assert response.status_code == 200

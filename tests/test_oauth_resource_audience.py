@@ -1,7 +1,7 @@
-"""RFC 8707 step A: audience stored and enforced, missing resource logged.
+"""RFC 8707 step B: audience stored/enforced, resource parameter mandatory.
 
-Missing resource is still accepted in step A; making it mandatory
-(step B) needs a separate decision based on the logged client data.
+Step A logged clients that omitted resource; step B rejects them in both
+the authorize and token requests. Legacy grants without aud stay valid.
 """
 
 import asyncio
@@ -75,27 +75,27 @@ def request_for(token):
     )
 
 
-def test_exchange_stores_audience_and_logs_missing_resource(caplog):
+def test_exchange_missing_resource_rejected_and_code_survives(caplog):
     code = seed_code()
-    with caplog.at_level(logging.INFO, logger="ailinux.oauth"):
-        result = auth._exchange(code_form(code))
+    with caplog.at_level(logging.WARNING, logger="ailinux.oauth"):
+        assert auth._exchange(code_form(code)) is None
+    assert "oauth_resource_rejected endpoint=token client_id=tf-test" in caplog.text
+    assert code not in caplog.text
+    # The code was not consumed: retrying with resource completes the grant
+    # and the issued grants carry the audience.
+    result = auth._exchange(code_form(code, resource=auth.RESOURCE))
     assert result and result["access_token"] and result["refresh_token"]
     stored = {kind: data for kind, data in grants()}
     assert stored["access"]["aud"] == auth.RESOURCE
     assert stored["refresh"]["aud"] == auth.RESOURCE
-    assert "oauth_resource_missing endpoint=token client_id=tf-test" in caplog.text
-    # No token or code values in the log event.
-    assert result["access_token"] not in caplog.text
-    assert result["refresh_token"] not in caplog.text
-    assert code not in caplog.text
 
 
-def test_exchange_with_resource_does_not_log(caplog):
+def test_exchange_with_resource_does_not_log_rejection(caplog):
     code = seed_code()
     with caplog.at_level(logging.INFO, logger="ailinux.oauth"):
         result = auth._exchange(code_form(code, resource=auth.RESOURCE))
     assert result
-    assert "oauth_resource_missing" not in caplog.text
+    assert "oauth_resource_rejected" not in caplog.text
 
 
 def test_exchange_rejects_wrong_resource():
@@ -108,21 +108,43 @@ def test_exchange_rejects_foreign_audience_grant():
     assert auth._exchange(code_form(code, resource=auth.RESOURCE)) is None
 
 
-def test_refresh_keeps_audience_and_logs_missing_resource(caplog):
+def test_refresh_missing_resource_rejected_and_token_survives(caplog):
     first = auth._exchange(code_form(seed_code(), resource=auth.RESOURCE))
-    with caplog.at_level(logging.INFO, logger="ailinux.oauth"):
-        second = auth._exchange(
-            dict(
-                grant_type="refresh_token",
-                refresh_token=first["refresh_token"],
-                client_id="tf-test",
-            )
-        )
+    refresh = dict(
+        grant_type="refresh_token",
+        refresh_token=first["refresh_token"],
+        client_id="tf-test",
+    )
+    with caplog.at_level(logging.WARNING, logger="ailinux.oauth"):
+        assert auth._exchange(refresh) is None
+    assert "oauth_resource_rejected endpoint=token" in caplog.text
+    assert first["refresh_token"] not in caplog.text
+    # Not marked spent: retrying with resource rotates and keeps audience.
+    second = auth._exchange({**refresh, "resource": auth.RESOURCE})
     assert second and second["access_token"] != first["access_token"]
     stored = {kind: data for kind, data in grants() if kind in ("access", "refresh")}
     assert stored["access"]["aud"] == auth.RESOURCE
     assert stored["refresh"]["aud"] == auth.RESOURCE
-    assert "oauth_resource_missing endpoint=token" in caplog.text
+
+
+def test_legacy_refresh_without_aud_gains_audience_with_resource():
+    # Pre-audience refresh grant: accepted once, upgraded on rotation.
+    token = seed(
+        "refresh",
+        {"client_id": "tf-test", "identity": IDENTITY},
+    )
+    result = auth._exchange(
+        dict(
+            grant_type="refresh_token",
+            refresh_token=token,
+            client_id="tf-test",
+            resource=auth.RESOURCE,
+        )
+    )
+    assert result
+    stored = {kind: data for kind, data in grants() if kind in ("access", "refresh")}
+    assert stored["access"]["aud"] == auth.RESOURCE
+    assert stored["refresh"]["aud"] == auth.RESOURCE
 
 
 def test_authenticate_accepts_own_audience():
@@ -178,15 +200,23 @@ def authorize_params(client, **overrides):
     return params
 
 
-def test_authorize_missing_resource_accepted_logged_and_aud_stored(client, caplog):
+def test_authorize_missing_resource_rejected_and_logged(client, caplog):
     params = authorize_params(client)
-    with caplog.at_level(logging.INFO, logger="ailinux.oauth"):
+    with caplog.at_level(logging.WARNING, logger="ailinux.oauth"):
         response = client.get("/authorize", params=params)
-    assert response.status_code == 200
+    assert response.status_code == 400
+    assert "location" not in response.headers
     assert (
-        f"oauth_resource_missing endpoint=authorize client_id={params['client_id']}"
+        f"oauth_resource_rejected endpoint=authorize client_id={params['client_id']}"
         in caplog.text
     )
+    assert [data for kind, data in grants() if kind == "pending"] == []
+
+
+def test_authorize_with_resource_accepted_and_aud_stored(client):
+    params = authorize_params(client, resource=auth.RESOURCE)
+    response = client.get("/authorize", params=params)
+    assert response.status_code == 200
     pending = [data for kind, data in grants() if kind == "pending"]
     assert pending and pending[0]["aud"] == auth.RESOURCE
 
