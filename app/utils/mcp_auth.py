@@ -1,39 +1,18 @@
-"""
-MCP Authentication - OAuth 2.0 + Basic Auth + Bearer Token
-==========================================================
-
-Unified authentication for ALL MCP routes supporting:
-1. Bearer Token (from OAuth 2.0 flow)
-2. Basic Auth (username:password from .env)
-3. OAuth 2.0 Password Grant
-4. OAuth 2.0 Authorization Code with PKCE
-
-Compatible with:
-- Claude Code CLI, Codex CLI, Gemini CLI, OpenCode CLI
-- Claude.ai, ChatGPT web interfaces
-- Any OAuth 2.0 compliant client
-
-Credentials from .env:
-- MCP_OAUTH_USER: Username
-- MCP_OAUTH_PASS: Password
-"""
+"""Workspace and internal request authentication. Dev OAuth is resource-specific."""
 
 from __future__ import annotations
 
 import os
 import logging
 import secrets
-import hashlib
-import base64
 import json
 from pathlib import Path
 
 from app.paths import LOG_DIR, TRISTAR_DIR
 from datetime import datetime, timezone, timedelta
-from typing import Any, Dict, Optional, Set, Tuple
+from typing import Any, Dict, Optional, Set
 
-from fastapi import Depends, HTTPException, Request, status
-from fastapi.security import OAuth2PasswordRequestForm
+from fastapi import HTTPException, Request, status
 
 from ..config import get_settings
 
@@ -77,22 +56,28 @@ VERIFIED_DOMAINS = [
 # Standard OAuth Issuer URL (extern)
 DEFAULT_ISSUER = "https://api.ailinux.me"
 
+# RFC 9728 protected-resource metadata for the Dev MCP resource; sent as
+# resource_metadata in 401 challenges (MCP spec 2026-07-28).
+RESOURCE_METADATA_URL = (
+    "https://api.ailinux.me/triforce-oauth"
+    "/.well-known/oauth-protected-resource/v1/mcp/triforce"
+)
+
+# Query parameters that used to carry MCP credentials. Access tokens must
+# travel in the Authorization header only, never in the URL (they land in
+# logs and history), so a credential presented this way is rejected
+# outright instead of being validated or silently downgraded to guest.
+QUERY_CREDENTIAL_PARAMS = ("access_token", "mcp_token", "token")
+
 # Settings
 _settings = get_settings()
 
-# OAuth credentials from .env
-MCP_AUTH_USER = _settings.mcp_oauth_user or os.getenv("MCP_OAUTH_USER", "")
-MCP_AUTH_PASS = _settings.mcp_oauth_pass or os.getenv("MCP_OAUTH_PASS", "")
 MCP_ALLOW_UNAUTHENTICATED_LOCAL = _settings.mcp_allow_unauthenticated_local
 
 # Token Storage (file-based for multi-worker support)
 _AUTH_DIR = TRISTAR_DIR / "auth"
 _TOKEN_FILE = _AUTH_DIR / "tokens.json"
-_AUTH_CODES_FILE = _AUTH_DIR / "auth_codes.json"
-_ACTIVE_TOKENS: Set[str] = set()
 _PERSISTENT_TOKENS: Dict[str, Dict[str, Any]] = {}
-_AUTH_CODES: Dict[str, Dict[str, Any]] = {}
-_AUTH_CODE_TTL = 300  # 5 minutes
 
 
 def _ensure_private_auth_dir() -> None:
@@ -109,8 +94,6 @@ def _open_private_json(path: Path):
     return os.fdopen(fd, "w", encoding="utf-8")
 
 
-# Token expiration (default 365 days for long-lived tokens)
-_DEFAULT_TOKEN_EXPIRY_DAYS = 365
 
 
 # Fingerprint (mtime_ns, size) of the token file as of the last successful load.
@@ -142,56 +125,16 @@ def _load_persistent_tokens(force: bool = False):
         logger.warning(f"Could not load tokens: {e}")
 
 
-def _load_auth_codes():
-    """Load auth codes from disk (multi-worker safe)."""
-    global _AUTH_CODES
-    try:
-        if _AUTH_CODES_FILE.exists():
-            data = json.loads(_AUTH_CODES_FILE.read_text())
-            # Filter expired codes and merge with current
-            now = datetime.now(timezone.utc)
-            for k, v in data.items():
-                try:
-                    exp = datetime.fromisoformat(v.get("expires_at", "2000-01-01T00:00:00+00:00").replace("Z", "+00:00"))
-                    if exp > now:
-                        _AUTH_CODES[k] = v
-                except Exception:
-                    pass
-    except Exception as e:
-        logger.warning(f"Could not load auth codes: {e}")
 
 
-def _save_auth_codes():
-    """Save auth codes to disk (multi-worker safe with file locking)."""
-    import fcntl
-    try:
-        _ensure_private_auth_dir()
-        # Load existing codes first to merge
-        existing = {}
-        if _AUTH_CODES_FILE.exists():
-            try:
-                existing = json.loads(_AUTH_CODES_FILE.read_text())
-            except Exception:
-                pass
-        # Merge with current (current overwrites existing)
-        merged = {**existing, **_AUTH_CODES}
-        # Filter expired
-        now = datetime.now(timezone.utc)
-        merged = {
-            k: v for k, v in merged.items()
-            if datetime.fromisoformat(v.get("expires_at", "2000-01-01T00:00:00+00:00").replace("Z", "+00:00")) > now
-        }
-        # Keep authorization codes private even when the service umask changes.
-        with _open_private_json(_AUTH_CODES_FILE) as f:
-            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-            json.dump(merged, f, indent=2)
-            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
-    except Exception as e:
-        logger.warning(f"Could not save auth codes: {e}")
+
+
+
+
 
 
 def _save_persistent_tokens():
-    """Save tokens to disk."""
+    """Save service/workspace tokens to disk with private permissions."""
     try:
         with _open_private_json(_TOKEN_FILE) as f:
             json.dump(_PERSISTENT_TOKENS, f, indent=2)
@@ -199,21 +142,9 @@ def _save_persistent_tokens():
         logger.warning(f"Could not save tokens: {e}")
 
 
-def add_token(token: str, metadata: Optional[Dict] = None):
-    """Add a new token to storage."""
-    _ACTIVE_TOKENS.add(token)
-    if metadata:
-        _PERSISTENT_TOKENS[token] = metadata
-        _save_persistent_tokens()
-
-
 def is_valid_token(token: str) -> bool:
     """Check if a bearer token is valid."""
-    # Check in-memory tokens first
-    if token in _ACTIVE_TOKENS:
-        return True
-
-    # Check persistent tokens
+    # Check persistent service/workspace tokens
     _load_persistent_tokens()
     if token in _PERSISTENT_TOKENS:
         data = _PERSISTENT_TOKENS[token]
@@ -229,15 +160,8 @@ def is_valid_token(token: str) -> bool:
     return False
 
 
-def get_active_tokens() -> Set[str]:
-    """Get all active session tokens."""
-    return _ACTIVE_TOKENS
 
 
-def get_persistent_tokens() -> Dict[str, Dict[str, Any]]:
-    """Get all persistent tokens."""
-    _load_persistent_tokens()
-    return _PERSISTENT_TOKENS
 
 
 def get_token_metadata(token: str) -> Dict[str, Any]:
@@ -249,42 +173,12 @@ def get_token_metadata(token: str) -> Dict[str, Any]:
     return dict(data) if isinstance(data, dict) else {}
 
 
-# Canonical MCP scopes advertised via discovery metadata (RFC 8414/9728).
-# "mcp" is the always-granted base scope; the granular scopes gate privileged
-# tool visibility (see _token_has_full_mcp_access).
-SUPPORTED_MCP_SCOPES = ["mcp", "mcp:read", "mcp:write", "mcp:tools"]
 
 
-def filter_scopes(requested: str) -> str:
-    """Validate a requested scope string against SUPPORTED_MCP_SCOPES.
-
-    Keeps only recognised scopes (order per SUPPORTED_MCP_SCOPES), always
-    includes the "mcp" base scope, and never invents scopes the client did not
-    ask for. Unknown scopes are dropped rather than granting anything implicit.
-    """
-    asked = {part.strip().lower() for part in (requested or "").split() if part.strip()}
-    granted = [s for s in SUPPORTED_MCP_SCOPES if s == "mcp" or s in asked]
-    return " ".join(granted)
 
 
-def get_token_scope(token: str) -> str:
-    """Return the scope actually stored on a token (for token-response echoing)."""
-    if not token:
-        return "mcp"
-    _load_persistent_tokens()
-    metadata = _PERSISTENT_TOKENS.get(token) or {}
-    return str(metadata.get("scope") or "mcp")
 
 
-def _token_has_full_mcp_access(token: str) -> bool:
-    """Authorize privileged MCP tools only for tokens carrying explicit scopes."""
-    if not token:
-        return False
-    _load_persistent_tokens()
-    metadata = _PERSISTENT_TOKENS.get(token) or {}
-    raw_scope = str(metadata.get("scope") or "")
-    scopes = {part.strip().lower() for part in raw_scope.split() if part.strip()}
-    return {"mcp:write", "mcp:tools"}.issubset(scopes)
 
 
 def _safe_compare(a: str, b: str) -> bool:
@@ -294,156 +188,25 @@ def _safe_compare(a: str, b: str) -> bool:
     return secrets.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
 
 
-def _validate_credentials(username: str, password: str) -> bool:
-    """
-    Validate OAuth username/password or static client_id/client_secret
-    against MCP_OAUTH_USER / MCP_OAUTH_PASS from the live environment.
-    Reads os.environ at call time so systemd/env rotations work after restart.
-    """
-    import os
-    import secrets
-    import logging
-
-    expected_user = os.getenv("MCP_OAUTH_USER", "").strip()
-    expected_pass = os.getenv("MCP_OAUTH_PASS", "").strip()
-
-    username = (username or "").strip()
-    password = (password or "").strip()
-
-    if not expected_user or not expected_pass:
-        logging.getLogger("ailinux.auth").error(
-            "AUTH_ERROR | MCP_OAUTH_USER/PASS not configured"
-        )
-        return False
-
-    ok = (
-        secrets.compare_digest(username, expected_user)
-        and secrets.compare_digest(password, expected_pass)
-    )
-
-    if not ok:
-        logging.getLogger("ailinux.auth").warning(
-            "AUTH_FAIL | user_len=%s expected_user_len=%s pass_len=%s expected_pass_len=%s",
-            len(username), len(expected_user), len(password), len(expected_pass)
-        )
-
-    return ok
 
 
-def _extract_basic_auth(request: Request) -> Tuple[str, str]:
-    """Extract username and password from Basic Auth header."""
-    auth_header = request.headers.get("Authorization", "")
-    if auth_header.startswith("Basic "):
-        try:
-            creds = base64.b64decode(auth_header[6:]).decode("utf-8")
-            if ":" in creds:
-                return tuple(creds.split(":", 1))
-        except Exception:
-            pass
-    return ("", "")
-
-
-def _verify_pkce(verifier: str, challenge: str, method: str = "S256") -> bool:
-    """Verify PKCE code verifier against challenge."""
-    if method == "plain":
-        return _safe_compare(verifier, challenge)
-    elif method == "S256":
-        computed = base64.urlsafe_b64encode(
-            hashlib.sha256(verifier.encode()).digest()
-        ).rstrip(b"=").decode()
-        return _safe_compare(computed, challenge)
-    return False
-
-
-def _unauthorized(detail: str, www_auth: str = "Bearer") -> HTTPException:
-    """Return 401 Unauthorized with appropriate WWW-Authenticate header."""
+def _unauthorized(detail: str) -> HTTPException:
+    """Return 401 with an RFC 9728 resource_metadata challenge."""
     return HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail=detail,
-        headers={"WWW-Authenticate": f'{www_auth} realm="AILinux MCP"'},
+        headers={
+            "WWW-Authenticate": (
+                f'Bearer resource_metadata="{RESOURCE_METADATA_URL}", scope="mcp"'
+            )
+        },
     )
 
 
-def create_token(user: str = "oauth_client", client_id: str = None,
-                 scope: str = "mcp", expires_days: int = _DEFAULT_TOKEN_EXPIRY_DAYS,
-                 workspace_subject: str | None = None) -> str:
-    """Create a new bearer token.
-
-    ``workspace_subject`` is trusted server-side metadata used to keep one
-    logical local-workspace identity stable while MCP transport sessions and
-    bearer credentials are rotated. It is never accepted from request headers.
-    """
-    token = secrets.token_urlsafe(32)
-    metadata = {
-        "created_at": datetime.now(timezone.utc).isoformat(),
-        "expires_at": (datetime.now(timezone.utc) + timedelta(days=expires_days)).isoformat(),
-        "user": user,
-        "client_id": client_id,
-        "scope": scope,
-    }
-    if workspace_subject:
-        metadata["workspace_subject"] = str(workspace_subject)[:256]
-    add_token(token, metadata)
-    logger.info(f"TOKEN_CREATED | User: {user} | Client: {client_id} | Expires: {expires_days}d")
-    return token
 
 
-def store_auth_code(code: str, client_id: str, redirect_uri: str,
-                    code_challenge: str = None, code_challenge_method: str = "S256",
-                    scope: str = "mcp", user: str = None):
-    """Store an authorization code for later exchange (file-based for multi-worker)."""
-    _load_auth_codes()  # Load latest from disk
-    _AUTH_CODES[code] = {
-        "expires_at": (datetime.now(timezone.utc) + timedelta(seconds=_AUTH_CODE_TTL)).isoformat(),
-        "client_id": client_id,
-        "redirect_uri": redirect_uri,
-        "code_challenge": code_challenge,
-        "code_challenge_method": code_challenge_method or "S256",
-        "scope": scope,
-        "user": user or MCP_AUTH_USER,
-    }
-    _save_auth_codes()  # Persist to disk
 
 
-def exchange_auth_code(code: str, code_verifier: str = None) -> Optional[str]:
-    """Exchange authorization code for access token (file-based for multi-worker)."""
-    _load_auth_codes()  # Load latest from disk
-
-    if not code or code not in _AUTH_CODES:
-        logger.warning(f"AUTH_CODE_NOT_FOUND | code={code[:8] if code else 'none'}...")
-        return None
-
-    auth_data = _AUTH_CODES.pop(code)
-    _save_auth_codes()  # Remove used code from disk
-
-    # Check expiration
-    expires_at = auth_data.get("expires_at", "")
-    if isinstance(expires_at, str):
-        expires_at = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
-
-    if expires_at < datetime.now(timezone.utc):
-        logger.warning(f"AUTH_CODE_EXPIRED | code={code[:8]}...")
-        return None
-
-    # PKCE verification (if challenge was provided)
-    if auth_data.get("code_challenge"):
-        if not code_verifier:
-            logger.warning("PKCE_FAIL | code_verifier required but not provided")
-            return None
-        if not _verify_pkce(code_verifier, auth_data["code_challenge"],
-                          auth_data.get("code_challenge_method", "S256")):
-            logger.warning("PKCE_FAIL | Invalid code_verifier")
-            return None
-
-    # Create token
-    token = create_token(
-        user=auth_data.get("user", "oauth_client"),
-        client_id=auth_data.get("client_id"),
-        scope=auth_data.get("scope", "mcp"),
-    )
-
-    logger.info(f"AUTH_CODE_EXCHANGED | client={auth_data.get('client_id')}")
-    return token
 
 
 def _validate_jwt(token: str) -> Optional[Dict[str, Any]]:
@@ -499,6 +262,11 @@ def _is_public_guest_mcp_path(path: str) -> bool:
     return str(path or "") in PUBLIC_GUEST_MCP_PATHS
 
 
+def has_query_credential(request: Request) -> bool:
+    """True if the URL carries a credential-shaped query parameter."""
+    return any(request.query_params.get(name) for name in QUERY_CREDENTIAL_PARAMS)
+
+
 async def require_mcp_auth(request: Request) -> str:
     """
     Unified MCP authentication.
@@ -510,15 +278,9 @@ async def require_mcp_auth(request: Request) -> str:
     """
     client_ip = request.client.host if request.client else "unknown"
     auth_header = request.headers.get("Authorization", "")
-    query_token = ""
-    if os.environ.get("ALLOW_QUERY_TOKEN_AUTH") == "1":
-        query_token = (
-            request.query_params.get("access_token")
-            or request.query_params.get("mcp_token")
-            or request.query_params.get("token")
-            or ""
-        ).strip()
-    
+    if has_query_credential(request) or request.headers.get("x-mcp-token"):
+        logger.warning("AUTH_FAIL | IP: %s | Reason: legacy_credential_rejected", client_ip)
+        raise _unauthorized("Credentials must be sent in the Authorization header")
     forwarded_port = request.headers.get("X-Forwarded-Port", "")
     forwarded_for = request.headers.get("X-Forwarded-For", "")
 
@@ -542,8 +304,7 @@ async def require_mcp_auth(request: Request) -> str:
     # No credentials on the canonical MCP transport means public guest. Never
     # downgrade invalid/partial credentials to guest: if a credential was sent,
     # the normal authentication branches below must validate it.
-    x_mcp_token = request.headers.get("X-MCP-Token", "").strip()
-    has_credentials = bool(auth_header.strip() or query_token or x_mcp_token)
+    has_credentials = bool(auth_header.strip())
     # Exact public MCP transport paths support the full transport lifecycle,
     # including DELETE. The high-entropy Mcp-Session-Id remains the capability
     # used by the delete route; service/admin paths are not in this allowlist.
@@ -559,27 +320,6 @@ async def require_mcp_auth(request: Request) -> str:
         logger.debug("AUTH_OK | IP: %s | Method: public_guest", client_ip)
         return "public_guest"
     
-    if not MCP_AUTH_USER or not MCP_AUTH_PASS:
-        logger.error("AUTH_ERROR | MCP_OAUTH_USER/PASS not configured")
-        raise _unauthorized("Server authentication not configured")
-    
-    # Method 0: query parameter fallback for MCP clients that drop headers
-    if query_token:
-        if is_valid_token(query_token):
-            metadata = get_token_metadata(query_token)
-            request.state.mcp_auth_user = str(metadata.get("user") or "oauth_client")
-            request.state.mcp_auth_method = "query"
-            request.state.mcp_auth_full_access = _token_has_full_mcp_access(query_token)
-            request.state.mcp_auth_client_id = metadata.get("client_id")
-            request.state.mcp_workspace_subject = metadata.get("workspace_subject")
-            logger.debug(
-                "AUTH_OK | IP: %s | Method: query-param | FullAccess: %s",
-                client_ip, request.state.mcp_auth_full_access,
-            )
-            return "oauth_client"
-        logger.warning(f"AUTH_FAIL | IP: {client_ip} | Reason: invalid_query_param")
-        raise _unauthorized("Invalid query credential")
-
     # Method 1: Bearer Token
     if auth_header.lower().startswith("bearer "):
         token = auth_header[7:].strip()
@@ -587,7 +327,7 @@ async def require_mcp_auth(request: Request) -> str:
             metadata = get_token_metadata(token)
             request.state.mcp_auth_user = str(metadata.get("user") or "oauth_client")
             request.state.mcp_auth_method = "bearer"
-            request.state.mcp_auth_full_access = _token_has_full_mcp_access(token)
+            request.state.mcp_auth_full_access = False  # legacy token scopes grant no Dev access
             request.state.mcp_auth_client_id = metadata.get("client_id")
             request.state.mcp_workspace_subject = metadata.get("workspace_subject")
             logger.debug(
@@ -605,7 +345,7 @@ async def require_mcp_auth(request: Request) -> str:
             request.state.mcp_authority_role = authority_role
             request.state.mcp_authority_level = authority_level
             request.state.mcp_authority_source = authority_source
-            request.state.mcp_auth_full_access = authority_role in {"human_owner", "human_admin"}
+            request.state.mcp_auth_full_access = not _is_public_guest_mcp_path(request.url.path) and authority_role in {"human_owner", "human_admin"}
             request.state.mcp_auth_client_id = jwt_payload.get("client_id")
             request.state.mcp_workspace_subject = None
             logger.debug(
@@ -616,85 +356,11 @@ async def require_mcp_auth(request: Request) -> str:
         logger.warning(f"AUTH_FAIL | IP: {client_ip} | Reason: invalid_bearer")
         raise _unauthorized("Invalid bearer token")
     
-    # Method 2: Basic Auth
-    if auth_header.lower().startswith("basic "):
-        username, password = _extract_basic_auth(request)
-        if _validate_credentials(username, password):
-            request.state.mcp_auth_user = username
-            request.state.mcp_auth_method = "basic"
-            logger.debug(f"AUTH_OK | IP: {client_ip} | Method: basic | User: {username}")
-            return username
-        else:
-            logger.warning(f"AUTH_FAIL | IP: {client_ip} | Reason: invalid_basic")
-            raise _unauthorized("Invalid credentials", "Basic")
-    
     # No auth provided outside the exact public MCP transport allowlist.
     logger.warning("AUTH_FAIL | IP: %s | Reason: no_credentials", client_ip)
     raise _unauthorized("Authentication required")
 
 
-async def issue_token(form_data: OAuth2PasswordRequestForm = Depends()) -> dict:
-    """
-    Issue a bearer token via OAuth 2.0 Password Grant.
-
-    Usage:
-        POST /token
-        Content-Type: application/x-www-form-urlencoded
-
-        grant_type=password&username=user&password=pass
-    """
-    username = form_data.username or ""
-    password = form_data.password or ""
-
-    logger.info(f"TOKEN_REQUEST | User: {username} | Grant: password")
-
-    if not _validate_credentials(username, password):
-        logger.warning(f"TOKEN_FAIL | User: {username} | Reason: invalid_credentials")
-        raise _unauthorized("Invalid credentials")
-
-    token = create_token(user=username, scope="mcp")
-    return {"access_token": token, "token_type": "bearer", "scope": "mcp"}
-
-
-# ============================================================================
-# OAuth 2.0 Discovery Helpers
-# ============================================================================
-
-def get_oauth_metadata(issuer: str) -> dict:
-    """Get OAuth 2.0 Authorization Server Metadata (RFC 8414)."""
-    return {
-        "issuer": issuer,
-        "authorization_endpoint": f"{issuer}/authorize",
-        "token_endpoint": f"{issuer}/token",
-        "response_types_supported": ["code", "token"],
-        "grant_types_supported": ["authorization_code", "password", "client_credentials"],
-        "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
-        "scopes_supported": ["mcp", "mcp:read", "mcp:write", "mcp:tools"],
-        "code_challenge_methods_supported": ["S256", "plain"],
-    }
-
-
-def get_protected_resource_metadata(issuer: str, resource: str = "/") -> dict:
-    """Get OAuth 2.0 Protected Resource Metadata (RFC 9728 / RFC 8707).
-
-    ``resource`` must be a canonical absolute URI. A bare "/" (the well-known
-    root request) maps to the canonical MCP resource so Resource Indicators
-    line up with the actual protected endpoint.
-    """
-    issuer = (issuer or DEFAULT_ISSUER).rstrip("/")
-    path = resource or "/"
-    if path in ("", "/"):
-        canonical = f"{issuer}/v1/mcp/sse"
-    elif path.startswith("http://") or path.startswith("https://"):
-        canonical = path
-    else:
-        canonical = f"{issuer}/{path.lstrip('/')}"
-    return {
-        "resource": canonical,
-        "authorization_servers": [issuer],
-        "bearer_methods_supported": ["header"],
-        "scopes_supported": list(SUPPORTED_MCP_SCOPES),
-    }
 
 
 # ============================================================================
@@ -702,4 +368,4 @@ def get_protected_resource_metadata(issuer: str, resource: str = "/") -> dict:
 # ============================================================================
 
 _load_persistent_tokens()
-logger.info(f"MCP Auth initialized | User: {MCP_AUTH_USER or '(not set)'} | Tokens loaded: {len(_PERSISTENT_TOKENS)}")
+logger.info(f"MCP Auth initialized | Service tokens loaded: {len(_PERSISTENT_TOKENS)}")
