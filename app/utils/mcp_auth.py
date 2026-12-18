@@ -56,6 +56,19 @@ VERIFIED_DOMAINS = [
 # Standard OAuth Issuer URL (extern)
 DEFAULT_ISSUER = "https://api.ailinux.me"
 
+# RFC 9728 protected-resource metadata for the Dev MCP resource; sent as
+# resource_metadata in 401 challenges (MCP spec 2026-07-28).
+RESOURCE_METADATA_URL = (
+    "https://api.ailinux.me/triforce-oauth"
+    "/.well-known/oauth-protected-resource/v1/mcp/triforce"
+)
+
+# Query parameters that used to carry MCP credentials. Access tokens must
+# travel in the Authorization header only, never in the URL (they land in
+# logs and history), so a credential presented this way is rejected
+# outright instead of being validated or silently downgraded to guest.
+QUERY_CREDENTIAL_PARAMS = ("access_token", "mcp_token", "token")
+
 # Settings
 _settings = get_settings()
 
@@ -177,12 +190,16 @@ def _safe_compare(a: str, b: str) -> bool:
 
 
 
-def _unauthorized(detail: str, www_auth: str = "Bearer") -> HTTPException:
-    """Return 401 Unauthorized with appropriate WWW-Authenticate header."""
+def _unauthorized(detail: str) -> HTTPException:
+    """Return 401 with an RFC 9728 resource_metadata challenge."""
     return HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail=detail,
-        headers={"WWW-Authenticate": f'{www_auth} realm="AILinux MCP"'},
+        headers={
+            "WWW-Authenticate": (
+                f'Bearer resource_metadata="{RESOURCE_METADATA_URL}", scope="mcp"'
+            )
+        },
     )
 
 
@@ -245,6 +262,11 @@ def _is_public_guest_mcp_path(path: str) -> bool:
     return str(path or "") in PUBLIC_GUEST_MCP_PATHS
 
 
+def has_query_credential(request: Request) -> bool:
+    """True if the URL carries a credential-shaped query parameter."""
+    return any(request.query_params.get(name) for name in QUERY_CREDENTIAL_PARAMS)
+
+
 async def require_mcp_auth(request: Request) -> str:
     """
     Unified MCP authentication.
@@ -256,15 +278,9 @@ async def require_mcp_auth(request: Request) -> str:
     """
     client_ip = request.client.host if request.client else "unknown"
     auth_header = request.headers.get("Authorization", "")
-    query_token = ""
-    if os.environ.get("ALLOW_QUERY_TOKEN_AUTH") == "1":
-        query_token = (
-            request.query_params.get("access_token")
-            or request.query_params.get("mcp_token")
-            or request.query_params.get("token")
-            or ""
-        ).strip()
-    
+    if has_query_credential(request) or request.headers.get("x-mcp-token"):
+        logger.warning("AUTH_FAIL | IP: %s | Reason: legacy_credential_rejected", client_ip)
+        raise _unauthorized("Credentials must be sent in the Authorization header")
     forwarded_port = request.headers.get("X-Forwarded-Port", "")
     forwarded_for = request.headers.get("X-Forwarded-For", "")
 
@@ -288,8 +304,7 @@ async def require_mcp_auth(request: Request) -> str:
     # No credentials on the canonical MCP transport means public guest. Never
     # downgrade invalid/partial credentials to guest: if a credential was sent,
     # the normal authentication branches below must validate it.
-    x_mcp_token = request.headers.get("X-MCP-Token", "").strip()
-    has_credentials = bool(auth_header.strip() or query_token or x_mcp_token)
+    has_credentials = bool(auth_header.strip())
     # Exact public MCP transport paths support the full transport lifecycle,
     # including DELETE. The high-entropy Mcp-Session-Id remains the capability
     # used by the delete route; service/admin paths are not in this allowlist.
@@ -305,23 +320,6 @@ async def require_mcp_auth(request: Request) -> str:
         logger.debug("AUTH_OK | IP: %s | Method: public_guest", client_ip)
         return "public_guest"
     
-    # Method 0: query parameter fallback for MCP clients that drop headers
-    if query_token:
-        if is_valid_token(query_token):
-            metadata = get_token_metadata(query_token)
-            request.state.mcp_auth_user = str(metadata.get("user") or "oauth_client")
-            request.state.mcp_auth_method = "query"
-            request.state.mcp_auth_full_access = False  # legacy token scopes grant no Dev access
-            request.state.mcp_auth_client_id = metadata.get("client_id")
-            request.state.mcp_workspace_subject = metadata.get("workspace_subject")
-            logger.debug(
-                "AUTH_OK | IP: %s | Method: query-param | FullAccess: %s",
-                client_ip, request.state.mcp_auth_full_access,
-            )
-            return "oauth_client"
-        logger.warning(f"AUTH_FAIL | IP: {client_ip} | Reason: invalid_query_param")
-        raise _unauthorized("Invalid query credential")
-
     # Method 1: Bearer Token
     if auth_header.lower().startswith("bearer "):
         token = auth_header[7:].strip()
