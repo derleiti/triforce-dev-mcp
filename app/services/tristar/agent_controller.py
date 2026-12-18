@@ -1224,7 +1224,7 @@ class AgentController:
                     if agent_type == AgentType.GEMINI and direct_provider_model:
                         try:
                             from ..model_availability import availability_service
-                            availability_service.mark_success(direct_provider_model)
+                            availability_service.mark_success(direct_provider_model, verified=False)
                         except Exception as availability_exc:
                             logger.warning("Failed to clear Gemini quota availability for %s: %s", agent_id, availability_exc)
                     return {

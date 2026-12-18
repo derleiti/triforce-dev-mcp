@@ -56,13 +56,13 @@ def test_idle_cooldown_applies_only_to_account_auth_not_rate_limits(monkeypatch)
     assert "gemini-mcp" in idle_worker._AUTH_DEFERRED
 
 
-def test_idle_all_unavailable_still_reports_real_attempt(monkeypatch):
+def test_idle_all_unavailable_pauses_automatic_attempt(monkeypatch):
     monkeypatch.setattr(idle_worker, "_AUTH_DEFERRED", {})
     monkeypatch.setattr(idle_worker, "load_profile", lambda _: {"model": "model"})
     for profile in idle_worker.DEFAULT_PROFILES:
         idle_worker._remember_idle_auth_issue(profile, "model", "token expired")
-    # Do not silently discard operator work when every model is inaccessible.
-    assert idle_worker._automatic_profile_candidates("codex-mcp") == ["codex-mcp"]
+    # Explicit operator work still bypasses this filter.
+    assert idle_worker._automatic_profile_candidates("codex-mcp") == []
 
 
 @pytest.mark.asyncio

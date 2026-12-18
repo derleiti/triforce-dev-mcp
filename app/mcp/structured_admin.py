@@ -18,8 +18,14 @@ logger = logging.getLogger("ailinux.mcp.admin")
 PROJECT_ROOT = Path(os.environ.get("TRIFORCE_PROJECT_ROOT", str(Path(__file__).resolve().parents[2])))
 SSH_KEY_PATH = Path(os.environ.get("TRIFORCE_SSH_KEY", str(Path.home() / ".ssh" / "id_ed25519")))
 
+# Server-side read roots for authenticated/internal callers only; credential-less
+# public guests never reach this handler (see app/utils/mcp_security.py) and read
+# their paired workspace through the lease/share bridge instead.  /etc/wireguard
+# (private keys), ~/.config (app tokens) and /var/log (log_viewer covers logs;
+# raw logs can embed tokens) were removed for C2.  Secret file names are denied
+# on top of these roots via app.utils.secret_paths.
 READ_PATHS = ["/home/zombie/workspace/triforce", "/etc/systemd/system", "/etc/apache2",
-              "/etc/nginx", "/etc/wireguard", "/var/log", "/tmp", "/home/zombie/.config"]
+              "/etc/nginx", "/tmp"]
 WRITE_PATHS = ["/home/zombie/workspace/triforce", "/tmp"]
 SERVICES = ["triforce","apache2","nginx","docker","wireguard","redis-server",
             "ollama","mesh-guardian","federation-node"]
@@ -56,10 +62,19 @@ def _parse_unit_state(output):
 
 
 def _ok_path(p, allowed):
+    """True when the fully resolved path stays inside an allowed root.
+
+    Both sides are resolved, so a symlink inside an allowed root that
+    points outside it (or a symlinked root) cannot escape containment.
+    """
     try:
+        if not p or not isinstance(p, str):
+            return False
         resolved = Path(p).resolve()
-        return any(resolved == Path(a) or Path(a) in resolved.parents for a in allowed)
-    except: return False
+        roots = [Path(a).resolve() for a in allowed]
+        return any(resolved == root or root in resolved.parents for root in roots)
+    except Exception:
+        return False
 
 async def _terminate_process_group(proc, grace=1.0):
     """Terminate a subprocess and every descendant in its dedicated session."""
@@ -281,11 +296,20 @@ async def handle_file_ops(a):
     act,p=a.get("action"),a.get("path","")
     if act in ("read","list","find","size"):
         if not _ok_path(p,READ_PATHS): return {"error":"Path not allowed for read"}
+        # C2: secret files stay unreadable even inside an allowed root and
+        # even for authenticated callers; check the resolved target so a
+        # symlink with an innocent name cannot smuggle e.g. .env out.
+        from app.utils.secret_paths import is_secret_path
+        words = act == "read"
+        if is_secret_path(p, word_patterns=words) or is_secret_path(
+            Path(p).resolve(), word_patterns=words
+        ):
+            return {"error":"Path not allowed for read: secret file"}
     elif act in ("write","append"):
         if not _ok_path(p,WRITE_PATHS): return {"error":"Path not allowed for write"}
     if act=="read":
         try:
-            with open(p,"r",errors="replace") as f: lines=f.readlines()
+            with open(Path(p).resolve(),"r",errors="replace") as f: lines=f.readlines()
             s,e=a.get("start_line"),a.get("end_line")
             if s and e: lines=lines[max(0,s-1):e]
             elif s: lines=lines[max(0,s-1):]
@@ -306,8 +330,11 @@ async def handle_file_ops(a):
     elif act=="list": return {"action":act,"path":p,**(await _run(["ls","-la",p]))}
     elif act=="find":
         pat=a.get("pattern","*")
-        r=await _run(["find",p,"-maxdepth","3","-name",pat,"-type","f"],10)
-        return {"action":act,"path":p,"files":r["output"].split("\n")[:50] if r["output"] else []}
+        r=await _run(["find",str(Path(p).resolve()),"-maxdepth","3","-name",pat,"-type","f"],10)
+        from app.utils.secret_paths import is_secret_path
+        files=[f for f in (r["output"].split("\n") if r["output"] else [])
+               if f and not is_secret_path(f)]
+        return {"action":act,"path":p,"files":files[:50]}
     elif act=="size": return {"action":act,"path":p,**(await _run(["du","-sh",p]))}
     return {"error":f"Unknown action: {act}"}
 

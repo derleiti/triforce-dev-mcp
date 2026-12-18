@@ -28,8 +28,7 @@ def is_public_free_nvidia_model(model_id: str) -> bool:
     if 'chat' not in matched.capabilities or not availability_service.is_available(model_id):
         return False
     record = get_store().get(model_id)
-    if not record or record.availability != 'ok' or record.source != 'probed':
+    if not record or record.effective_availability() != 'ok':
         return False
-    # Provider switches, 403s and retired NIMs change over time. Fail closed
-    # on stale capability evidence even when cached registry says 'ok'.
-    return bool(record.probed_at > 0 and time.time() - record.probed_at < 12 * 3600)
+    return bool("chat" in record.verified_capabilities() and
+                0 <= time.time() - record.verified_at.get("chat", 0) < 12 * 3600)

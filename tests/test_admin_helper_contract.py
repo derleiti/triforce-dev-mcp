@@ -50,7 +50,7 @@ def test_fresh_config_sanitizes_template_secrets_and_generates_local_auth():
     assert "secrets.token_urlsafe(32)" in text
     assert '"JWT_SECRET": secrets.token_urlsafe(48)' in text
     assert '"TRIFORCE_ADMIN_SECRET": secrets.token_urlsafe(32)' in text
-    assert '"MCP_OAUTH_PASS": secrets.token_urlsafe(32)' in text
+    assert '"MCP_OAUTH_PASS": secrets.token_urlsafe(32)' not in text
     assert "seen_generated" in text
     assert "change-this-password" not in text
 

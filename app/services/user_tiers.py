@@ -202,13 +202,9 @@ class UserTierService:
             return True
         if not requested.startswith("nvidia/"):
             return False
-        # Never infer free status from the NVIDIA provider or a public listing.
-        from .model_registry import registry
-        from .model_availability import availability_service
-        return any(m.id.lower() == requested and m.provider == "nvidia"
-                   and m.free_status == "catalog_free" and m.availability == "ok"
-                   and availability_service.is_available(m.id)
-                   for m in (registry._cache or []))
+        # Share the exact public NVIDIA entitlement check with client chat.
+        from .nvidia_public_access import is_public_free_nvidia_model
+        return is_public_free_nvidia_model(model.strip())
 
     def is_ollama_model(self, model: str) -> bool:
         """Prüft ob Modell ein Ollama-Modell ist"""

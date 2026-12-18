@@ -23,7 +23,7 @@ def _request(client_host: str = "172.18.0.10") -> Request:
     return Request(scope)
 
 
-def test_sse_session_restores_full_owner_authorization():
+def test_sse_session_cannot_restore_dev_authorization():
     handshake = _request()
     handshake.state.mcp_auth_user = "oauth_client"
     handshake.state.mcp_auth_method = "bearer"
@@ -40,9 +40,9 @@ def test_sse_session_restores_full_owner_authorization():
     mcp._restore_session_request_state(session, message)
     assert message.state.mcp_auth_user == "oauth_client"
     assert message.state.mcp_auth_method == "bearer"
-    assert message.state.mcp_auth_full_access is True
-    assert is_internal_full_request(message) is True
-    assert is_tool_allowed("shell", message, {"command": "true"}) is True
+    assert message.state.mcp_auth_full_access is False
+    assert is_internal_full_request(message) is False
+    assert is_tool_allowed("shell", message, {"command": "true"}) is False
 
 
 def test_sse_session_preserves_public_default_deny():

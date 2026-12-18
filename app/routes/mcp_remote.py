@@ -52,23 +52,11 @@ from ..services.huggingface_inference import HF_INFERENCE_TOOLS, HF_HANDLERS
 from ..mcp.adaptive_code import ADAPTIVE_CODE_TOOLS, ADAPTIVE_CODE_HANDLERS
 from ..mcp.structured_admin import STRUCTURED_ADMIN_TOOLS, STRUCTURED_ADMIN_HANDLERS
 from ..utils.throttle import request_slot
+from ..utils.mcp_security import is_tool_allowed
 from ..mcp.api_docs import get_api_docs, API_DOCUMENTATION
 from ..mcp.specialists import specialist_router, SPECIALISTS
 from ..mcp.context import context_manager, prompt_library
-from ..utils.mcp_auth import (
-    AUTH_ENABLED,
-    MCP_AUTH_USER,
-    MCP_AUTH_PASS,
-    require_mcp_auth,
-    is_valid_token,
-    create_token,
-    add_token,
-    get_active_tokens,
-    get_persistent_tokens,
-    _validate_credentials,
-    _extract_basic_auth,
-    _safe_compare,
-)
+from ..utils.mcp_auth import require_mcp_auth
 
 router = APIRouter(tags=["MCP Remote Server"])
 
@@ -97,139 +85,6 @@ MCP_CAPABILITIES = {
 }
 
 # ============================================================================
-# Authentication - Uses central mcp_auth module
-# NOTE: /authorize and /token endpoints are now in oauth_service.py
-# ============================================================================
-
-
-# Helper for localhost automation
-@router.post("/auth/auto", tags=["Auth"], summary="Automated localhost authorization")
-async def auto_authorize(request: Request):
-    """
-    Automates the OAuth flow for localhost CLI tools.
-    Input: JSON with { "auth_url": "...", "username": "...", "password": "..." }
-    Action: Parses URL, validates credentials, and triggers the callback.
-    """
-    from ..utils.mcp_auth import store_auth_code
-
-    try:
-        data = await request.json()
-        auth_url = data.get("auth_url")
-        username = data.get("username")
-        password = data.get("password")
-
-        if not auth_url:
-            raise HTTPException(status_code=400, detail="Missing auth_url")
-
-        # Verify credentials using central auth module
-        if not _validate_credentials(username, password):
-             raise HTTPException(status_code=401, detail="Invalid credentials for auto-auth")
-
-        from urllib.parse import urlparse, parse_qs, urlencode
-        parsed = urlparse(auth_url)
-        params = parse_qs(parsed.query)
-
-        state = params.get("state", [None])[0]
-        redirect_uri = params.get("redirect_uri", [None])[0]
-        client_id = params.get("client_id", [None])[0]
-
-        if not (state and redirect_uri):
-             raise HTTPException(status_code=400, detail="Invalid auth URL params")
-
-        # Generate and store auth code using central auth module
-        code = secrets.token_urlsafe(16)
-        code_challenge = params.get("code_challenge", [None])[0]
-        code_challenge_method = params.get("code_challenge_method", [None])[0]
-
-        store_auth_code(
-            code=code,
-            client_id=client_id,
-            redirect_uri=redirect_uri,
-            code_challenge=code_challenge,
-            code_challenge_method=code_challenge_method,
-            user=username,
-        )
-
-        # Construct Callback URL
-        callback_params = {"code": code, "state": state}
-        callback_url = f"{redirect_uri}?{urlencode(callback_params)}"
-
-        # Perform the callback (HIT the CLI tool's local server)
-        import httpx
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            # CLI tools usually expect a GET request to their callback
-            await client.get(callback_url)
-
-        return {"status": "success", "callback_url": callback_url}
-
-    except Exception as e:
-        return JSONResponse(status_code=500, content={"error": str(e)})
-
-
-# NOTE: /token endpoint is now handled by oauth_service.py
-# Token endpoints are kept for backward compatibility but use central mcp_auth module
-
-@router.post("/auth/create-token", tags=["Auth"], summary="Create a long-lived token for Claude Web")
-async def create_persistent_token(request: Request):
-    """
-    Create a long-lived Bearer token for Claude Web integration.
-    This bypasses the OAuth redirect flow.
-
-    POST with JSON: {"username": "...", "password": "...", "name": "claude-web"}
-    Returns: {"token": "...", "expires_in": 86400*30}
-
-    Use this token in Claude Web MCP settings as Bearer token.
-    """
-    try:
-        data = await request.json()
-    except:
-        raise HTTPException(status_code=400, detail="JSON body required")
-
-    username = data.get("username", "")
-    password = data.get("password", "")
-    token_name = data.get("name", "unnamed")
-
-    if not _validate_credentials(username, password):
-        raise HTTPException(status_code=401, detail="Invalid credentials")
-
-    # Generate long-lived token using central auth module
-    token = create_token(user=token_name, scope="mcp", expires_days=30)
-
-    return {
-        "token": token,
-        "token_type": "bearer",
-        "expires_in": 86400 * 30,  # 30 days
-        "name": token_name,
-        "usage": {
-            "header": f"Authorization: Bearer {token}",
-            "claude_web": "In Claude Web MCP settings, use this token as Bearer token",
-            "curl_example": f"curl -H 'Authorization: Bearer {token}' https://api.ailinux.me/v1/mcp -d '{{\"jsonrpc\":\"2.0\",\"method\":\"tools/list\",\"id\":1}}'"
-        }
-    }
-
-
-@router.get("/auth/tokens", tags=["Auth"], summary="List active tokens")
-async def list_tokens(request: Request):
-    """List all active persistent tokens (requires auth)."""
-    await require_mcp_auth(request)
-
-    persistent = get_persistent_tokens()
-    tokens_info = []
-    for token, info in persistent.items():
-        tokens_info.append({
-            "token_prefix": token[:12] + "...",
-            "name": info.get("name") or info.get("user"),
-            "created_at": info.get("created_at"),
-            "expires_at": info.get("expires_at")
-        })
-
-    return {"tokens": tokens_info, "count": len(tokens_info)}
-
-
-# ============================================================================
-# Tool Definitions
-# ============================================================================
-
 def get_tools() -> List[Dict[str, Any]]:
     """Return available MCP tools."""
     return [
@@ -1730,19 +1585,11 @@ async def mcp_discovery(request: Request):
             "sse": f"{mcp_url}/sse",
             "rpc": mcp_url
         },
-        # Simple HTTP Auth - NO OAuth redirect, NO login form!
-        "authentication": {
-            "type": "http",
-            "scheme": "basic",
-            "description": "Use Basic Auth with username:password from .env (MCP_OAUTH_USER:MCP_OAUTH_PASS)"
-        }
+        "authentication": {"type": "workspace"},
+        "dev": {"endpoint": "https://api.ailinux.me/v1/mcp/triforce", "authentication": "oauth2"},
     }
 
 
-@router.get("/_legacy_mcp_disabled")
-@router.get("/_legacy_mcp_disabled/")
-@router.get("/_legacy_mcp_disabled/sse")
-@router.get("/_legacy_mcp_disabled/sse-alias")
 async def mcp_sse_endpoint(request: Request):
     """
     SSE endpoint for MCP communication.
@@ -1793,8 +1640,6 @@ async def mcp_sse_endpoint(request: Request):
 _mcp_sessions: Dict[str, datetime] = {}
 
 
-@router.post("/_legacy_mcp_disabled")
-@router.post("/_legacy_mcp_disabled/")
 async def mcp_rpc_endpoint(request: Request):
     """
     JSON-RPC endpoint for MCP tool calls.
@@ -1828,10 +1673,30 @@ async def mcp_rpc_endpoint(request: Request):
             }
         )
 
+    if not isinstance(body, dict):
+        return JSONResponse(
+            status_code=400,
+            content={
+                "jsonrpc": "2.0",
+                "error": {"code": -32600, "message": "Invalid Request"},
+                "id": None
+            }
+        )
     jsonrpc = body.get("jsonrpc")
     method = body.get("method")
     params = body.get("params", {})
+    if params is None:
+        params = {}
     req_id = body.get("id")
+    if not isinstance(params, dict):
+        return JSONResponse(
+            status_code=400,
+            content={
+                "jsonrpc": "2.0",
+                "error": {"code": -32602, "message": "Invalid params"},
+                "id": req_id
+            }
+        )
     # Log the incoming MCP request
     _log.info(f"MCP request: method={method}")
 
@@ -1879,7 +1744,12 @@ async def mcp_rpc_endpoint(request: Request):
         )
 
     elif method == "tools/list":
-        tools_result = get_tools()
+        # S1 chain fix: discovery follows the same authorization as
+        # execution, so non-full callers no longer see privileged tools.
+        tools_result = [
+            tool for tool in get_tools()
+            if is_tool_allowed(str(tool.get("name") or ""), request, {})
+        ]
 
         latency_ms = (_time.time() - start_time) * 1000
         await multi_logger.log_mcp(method, params, {"tools_count": len(tools_result)}, latency_ms)
@@ -1896,12 +1766,44 @@ async def mcp_rpc_endpoint(request: Request):
         tool_name = params.get("name")
         arguments = params.get("arguments", {})
 
-        handler = TOOL_HANDLERS.get(tool_name)
+        handler = TOOL_HANDLERS.get(tool_name) if isinstance(tool_name, str) else None
         if not handler:
             return JSONResponse(
                 content={
                     "jsonrpc": "2.0",
                     "error": {"code": -32601, "message": f"Tool '{tool_name}' not found"},
+                    "id": req_id
+                },
+                headers=response_headers
+            )
+
+        if not isinstance(arguments, dict):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "jsonrpc": "2.0",
+                    "error": {"code": -32602, "message": "Invalid params"},
+                    "id": req_id
+                },
+                headers=response_headers
+            )
+        if not is_tool_allowed(tool_name, request, arguments):
+            payload = {
+                "ok": False,
+                "error": "Tool is not allowed for this MCP client",
+                "code": "MCP_TOOL_FORBIDDEN",
+                "tool_name": tool_name,
+            }
+            return JSONResponse(
+                content={
+                    "jsonrpc": "2.0",
+                    "result": {
+                        "content": [
+                            {"type": "text", "text": json.dumps(payload, separators=(',', ':'))}
+                        ],
+                        "structuredContent": payload,
+                        "isError": True
+                    },
                     "id": req_id
                 },
                 headers=response_headers
@@ -2061,9 +1963,20 @@ async def _handle_agent_mcp_call(agent_id: str, request: Request):
             }
         )
 
+    if not isinstance(body, dict):
+        return JSONResponse(
+            status_code=400,
+            content={
+                "jsonrpc": "2.0",
+                "error": {"code": -32600, "message": "Invalid Request"},
+                "id": None
+            }
+        )
     jsonrpc = body.get("jsonrpc")
     method = body.get("method")
     params = body.get("params", {})
+    if params is None:
+        params = {}
     req_id = body.get("id")
 
     if jsonrpc != "2.0":
@@ -2072,6 +1985,44 @@ async def _handle_agent_mcp_call(agent_id: str, request: Request):
             content={
                 "jsonrpc": "2.0",
                 "error": {"code": -32600, "message": "Invalid Request"},
+                "id": req_id
+            }
+        )
+    if not isinstance(params, dict):
+        return JSONResponse(
+            status_code=400,
+            content={
+                "jsonrpc": "2.0",
+                "error": {"code": -32602, "message": "Invalid params"},
+                "id": req_id
+            }
+        )
+
+    # S1 chain fix: agent lifecycle/call/output map to the privileged
+    # agent_* tools and need the same authorization as tools/call.
+    _agent_tool_by_method = {
+        "agent/start": "agent_start",
+        "agent/stop": "agent_stop",
+        "agent/call": "agent_call",
+        "agent/output": "agent_output",
+    }
+    _effective_method = method
+    if method == "tools/call":
+        _effective_method = params.get("name")
+    _agent_tool = (
+        _agent_tool_by_method.get(_effective_method)
+        if isinstance(_effective_method, str) else None
+    )
+    if _agent_tool is not None and not is_tool_allowed(_agent_tool, request, params):
+        return JSONResponse(
+            status_code=403,
+            content={
+                "jsonrpc": "2.0",
+                "error": {
+                    "code": -32001,
+                    "message": "Tool is not allowed for this MCP client",
+                    "data": {"code": "MCP_TOOL_FORBIDDEN", "tool_name": _agent_tool},
+                },
                 "id": req_id
             }
         )
@@ -2282,8 +2233,6 @@ async def _handle_agent_mcp_call(agent_id: str, request: Request):
         )
 
 
-@router.post("/mcp/claude")
-@router.post("/mcp/claude/")
 async def mcp_claude_endpoint(request: Request):
     """
     Direct MCP endpoint for Claude Code agent.
@@ -2302,8 +2251,6 @@ async def mcp_claude_endpoint(request: Request):
     return await _handle_agent_mcp_call("claude-mcp", request)
 
 
-@router.post("/mcp/codex")
-@router.post("/mcp/codex/")
 async def mcp_codex_endpoint(request: Request):
     """
     Direct MCP endpoint for Codex agent.
@@ -2312,8 +2259,6 @@ async def mcp_codex_endpoint(request: Request):
     return await _handle_agent_mcp_call("codex-mcp", request)
 
 
-@router.post("/mcp/gemini")
-@router.post("/mcp/gemini/")
 async def mcp_gemini_endpoint(request: Request):
     """
     Direct MCP endpoint for Gemini agent.
@@ -2322,8 +2267,6 @@ async def mcp_gemini_endpoint(request: Request):
     return await _handle_agent_mcp_call("gemini-mcp", request)
 
 
-@router.get("/mcp/claude")
-@router.get("/mcp/claude/")
 async def mcp_claude_info(request: Request):
     """Get Claude agent info."""
     await require_mcp_auth(request)
@@ -2338,8 +2281,6 @@ async def mcp_claude_info(request: Request):
     }
 
 
-@router.get("/mcp/codex")
-@router.get("/mcp/codex/")
 async def mcp_codex_info(request: Request):
     """Get Codex agent info."""
     await require_mcp_auth(request)
@@ -2354,8 +2295,6 @@ async def mcp_codex_info(request: Request):
     }
 
 
-@router.get("/mcp/gemini")
-@router.get("/mcp/gemini/")
 async def mcp_gemini_info(request: Request):
     """Get Gemini agent info."""
     await require_mcp_auth(request)

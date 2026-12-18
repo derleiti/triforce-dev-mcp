@@ -379,6 +379,17 @@ def is_internal_full_request(request) -> bool:
     """
     if request is None:
         return False
+    # Public guest transports never receive internal-full, regardless of
+    # any other signal on the request. Keep this dependency-light: this
+    # module is also loaded standalone by the ai-coder contract tests.
+    if getattr(getattr(request, "url", None), "path", "") in {
+        "/v1/mcp", "/v1/mcp/", "/v1/mcp/sse", "/v1/mcp/sse/",
+        "/v1/mcp/messages", "/v1/mcp/messages/",
+        "/v1/mcp/stream", "/v1/mcp/stream/",
+        "/v1/sse", "/v1/sse/", "/v1/messages", "/v1/messages/",
+        "/mcp", "/mcp/", "/mcp/sse", "/mcp/sse/",
+    }:
+        return False
     if _is_authenticated_full(request):
         return True
     try:
@@ -429,26 +440,23 @@ def is_ai_coder_request(request) -> bool:
 def filter_tools_for_external(
     tools: List[Dict[str, Any]], request=None,
 ) -> List[Dict[str, Any]]:
-    """Expose one complete non-admin catalogue to external MCP clients.
+    """Keep anonymous discovery on its strict public server allowlist."""
+    state = getattr(request, "state", None)
+    public_guest = getattr(state, "mcp_auth_method", None) == "public_guest"
+    if public_guest:
+        from app.mcp.guest_policy import guest_tool_schema
 
-    Discovery is intentionally broader than execution authority: ChatGPT/WebMCP
-    clients must be able to learn the same canonical non-admin vocabulary even
-    before account auth or a Helper share is attached.  ``is_tool_allowed`` and
-    the workspace share-manifest remain the authoritative execution gates.
-    TriForce engine/admin tools are the only canonical tools hidden here.
-    """
-    state = getattr(request, "state", None) if request is not None else None
-    auth_method = str(getattr(state, "mcp_auth_method", "") or "")
-    public_guest = auth_method == "public_guest"
     result: List[Dict[str, Any]] = []
     for tool in tools:
-        name = str(tool.get("name") or "")
         scope = str(tool.get("x_scope") or "global")
         if scope == "triforce_admin":
             continue
-        # Shared-memory writes remain undiscoverable to anonymous guests. This is
-        # a persistence/poisoning boundary, not merely an execution permission.
-        if public_guest and name in PUBLIC_GUEST_DENIED_TOOLS:
+        if public_guest:
+            if scope == "triforce_auth" or tool.get("x_access") == "admin":
+                continue
+            advertised = guest_tool_schema(tool)
+            if advertised is not None:
+                result.append(advertised)
             continue
         cloned = dict(tool)
         if scope == "triforce_auth":
@@ -476,12 +484,54 @@ def _is_authenticated_request(request) -> bool:
     return bool(method and method not in {"public_guest", "none", "anonymous"} and user)
 
 
+# Owner integrations (scope "triforce_auth": mail, WordPress, forum,
+# Cloudflare, Stripe, n8n, notifications, ...) run with server-side owner
+# credentials, so mere authentication must never unlock them (S2). Trusted
+# identities are exactly the owner-recognition paths already used elsewhere:
+#   * JWT authority human_owner/human_admin (ADMIN_EMAIL root owner,
+#     ADMIN_USER_IDS admins, fresh WordPress admin -- resolve_user_authority),
+#   * identities listed in ADMIN_EMAIL / ADMIN_USER_IDS /
+#     TRIFORCE_OWNER_ALLOWLIST (comma-separated, read at call time so the
+#     owner can allowlist a service identity without a code change),
+# A self-registered member (human_member, any tier incl. pro) qualifies via
+# none of these and stays on the global/workspace surface.
+_OWNER_ALLOWLIST_ENVS = ("ADMIN_EMAIL", "ADMIN_USER_IDS", "TRIFORCE_OWNER_ALLOWLIST")
+_TRUSTED_AUTHORITY_ROLES = {"human_owner", "human_admin"}
+
+
+def _owner_allowlist() -> Set[str]:
+    allowed: Set[str] = set()
+    for env_name in _OWNER_ALLOWLIST_ENVS:
+        for value in (os.environ.get(env_name) or "").replace(";", ",").split(","):
+            value = value.strip().lower()
+            if value:
+                allowed.add(value)
+    return allowed
+
+
+def is_trusted_integration_request(request) -> bool:
+    """True only for owner/admin identities allowed to use owner integrations."""
+    if not _is_authenticated_request(request):
+        return False
+    state = getattr(request, "state", None)
+    authority = str(getattr(state, "mcp_authority_role", "") or "").strip().lower()
+    if authority in _TRUSTED_AUTHORITY_ROLES:
+        return True
+    user = str(getattr(state, "mcp_auth_user", "") or "").strip().lower()
+    if user and user in _owner_allowlist():
+        return True
+    return False
+
+
 def is_tool_allowed(tool_name: str, request, arguments: Optional[Dict[str, Any]] = None) -> bool:
     """Authorize one server-side MCP call after discovery filtering.
 
     Global tools follow the external allowlist/read-only rules. TriForce account
-    integrations (mail/forum/WordPress/notifications/Nova/n8n) require a real
-    authenticated identity. TriForce engine/admin tools remain internal_full only.
+    integrations (mail/forum/WordPress/notifications/Nova/n8n) run with
+    server-side owner credentials and require a trusted owner/admin identity
+    (see is_trusted_integration_request); any other authenticated account --
+    including a self-registered one -- is denied. TriForce engine/admin tools
+    remain internal_full only.
     AILinux Helper tools are authorized separately by the workspace lease/share
     manifest and are routed before this server-side gate.
     """
@@ -499,9 +549,16 @@ def is_tool_allowed(tool_name: str, request, arguments: Optional[Dict[str, Any]]
         state = getattr(request, "state", None) if request is not None else None
         if str(getattr(state, "mcp_worker_mode", "") or "") in {"ticket", "market"}:
             return False
+    state = getattr(request, "state", None)
+    if getattr(state, "mcp_auth_method", None) == "public_guest":
+        from app.mcp.guest_policy import GUEST_TOOLS, canonical_guest_tool
+
+        return canonical_guest_tool(name) in GUEST_TOOLS
     internal_full = is_internal_full_request(request)
     if internal_full:
         return True
+    if name in SERVER_FILE_TOOLS and not _is_authenticated_request(request):
+        return False
     try:
         from app.mcp.tool_registry_unified import (
             CANONICAL_TOOL_NAMES,
@@ -519,7 +576,7 @@ def is_tool_allowed(tool_name: str, request, arguments: Optional[Dict[str, Any]]
     if scope == TOOL_SCOPE_TRIFORCE_ADMIN:
         return False
     if scope == TOOL_SCOPE_TRIFORCE_AUTH:
-        return _is_authenticated_request(request)
+        return is_trusted_integration_request(request)
     if name in PRIVILEGED_TOOLS:
         return False
     if name in PUBLIC_GUEST_DENIED_TOOLS and not _is_authenticated_request(request):
@@ -539,6 +596,15 @@ PUBLIC_GUEST_DENIED_TOOLS: Set[str] = {
     "tristar_memory_store",
 }
 
+# Server-side file tools read the TriForce host filesystem.  Credential-less
+# guests have no legitimate need for that: their file access is the paired
+# local workspace, which the workspace bridge routes (lease + share grant)
+# before this gate is consulted.  These names therefore stay discoverable
+# for guests (not in PUBLIC_GUEST_DENIED_TOOLS, so paired-workspace clients
+# keep their cached schema) but server-side execution requires a real
+# authenticated identity or internal_full.  C2.
+SERVER_FILE_TOOLS: Set[str] = {"file_read", "file_ops"}
+
 EXTERNAL_TOOL_ALLOWLIST: Set[str] = EXTERNAL_TOOL_ALLOWLIST_FULL
 
 
@@ -549,9 +615,11 @@ __all__ = [
     "AI_CODER_TOOL_ALLOWLIST",
     "PRIVILEGED_TOOLS",
     "PUBLIC_GUEST_DENIED_TOOLS",
+    "SERVER_FILE_TOOLS",
     "client_ip",
     "is_ai_coder_request",
     "is_internal_full_request",
+    "is_trusted_integration_request",
     "filter_tools_for_external",
     "is_tool_allowed",
     "generate_hmac_token",

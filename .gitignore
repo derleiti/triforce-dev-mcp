@@ -156,8 +156,10 @@ tests/
 !tests/
 tests/*
 !tests/test_lemonsqueezy_shop_contract.py
+!tests/test_provider_probe_errors.py
 !tests/test_aicoder_mcp_contract.py
 !tests/test_mcp_http_compatibility.py
+!tests/test_mcp_method_dispatch_authz.py
 !tests/test_remote_coding_agent.py
 !tests/test_aicoder_runner.py
 !tests/test_aicoder_agent_events.py
@@ -166,6 +168,14 @@ tests/*
 !tests/test_android_workspace_contract.py
 !tests/test_mcp_workspace_schema_contract.py
 !tests/test_workspace_compute_sandbox.py
+!tests/test_oauth_consent_pkce.py
+!tests/test_oauth_discovery_metadata.py
+!tests/test_mcp_legacy_token_paths.py
+!tests/test_oauth_resource_audience.py
+!tests/test_oauth_cimd.py
+!tests/test_registration_gate_s2.py
+!tests/test_c2_guest_file_read.py
+!tests/test_mcp_node_ws_auth_header.py
 # DKIM-Keys — private keys, never commit
 docker/mailserver/config/opendkim/
 # Temp/debug files
@@ -268,6 +278,7 @@ android_workspace/**/build/
 !tests/test_tool_result_logging.py
 
 !tests/test_slack_notifications.py
+!tests/test_idle_snapshot_unreadable.py
 docker/wordpress/.cf_token
 docker/wordpress/.cf_token.DISABLED
 

@@ -495,7 +495,7 @@ class TestMcpRuntimeSecurity:
         payload = await route_mcp.handle_tools_list({}, request=guest)
         names = {tool["name"] for tool in payload["tools"]}
 
-        assert "memory_search" in names
+        assert "memory_search" not in names
         assert "memory_store" not in names
         assert "tristar_memory_store" not in names
 
@@ -514,7 +514,7 @@ class TestMcpRuntimeSecurity:
             {"name": "memory_search", "x_scope": "global"},
         ]
 
-        assert [t["name"] for t in filter_tools_for_external(tools, guest)] == ["memory_search"]
+        assert filter_tools_for_external(tools, guest) == []
         assert {t["name"] for t in filter_tools_for_external(tools, authenticated)} == {
             "memory_store", "tristar_memory_store", "memory_search"
         }
@@ -537,13 +537,19 @@ class TestMcpRuntimeSecurity:
         assert is_tool_allowed("mail_inbox", guest, {}) is False
         assert is_tool_allowed("n8n_mcp_call", guest, {}) is False
         assert is_tool_allowed("group_chat_create", guest, {}) is False
-        assert is_tool_allowed("status", guest, {}) is True
+        assert is_tool_allowed("status", guest, {}) is False
         assert is_tool_allowed("memory_store", guest, {"content": "poison"}) is False
         assert is_tool_allowed("tristar_memory_store", guest, {"content": "poison"}) is False
         assert is_tool_allowed("shell", guest, {}) is False
 
+        # S2: mere authentication no longer unlocks owner integrations
+        # (server-side owner credentials); owner/admin authority does.
+        assert is_tool_allowed("mail_inbox", authenticated, {}) is False
+        assert is_tool_allowed("n8n_mcp_call", authenticated, {}) is False
+        authenticated.state.mcp_authority_role = "human_owner"
         assert is_tool_allowed("mail_inbox", authenticated, {}) is True
         assert is_tool_allowed("n8n_mcp_call", authenticated, {}) is True
+        authenticated.state.mcp_authority_role = "human_member"
         assert is_tool_allowed("group_chat_create", authenticated, {}) is False
         assert is_tool_allowed("status", authenticated, {}) is True
         assert is_tool_allowed("memory_store", authenticated, {"content": "trusted"}) is True
@@ -588,8 +594,6 @@ class TestGlobalAuthMiddlewareRegistration:
             "headers": [], "client": ("172.18.0.42", 12345),
             "server": ("backend", 9000), "state": {},
         })
-        monkeypatch.setattr(auth_middleware, "MCP_AUTH_USER", "test-user")
-        monkeypatch.setattr(auth_middleware, "MCP_AUTH_PASS", "test-pass")
 
         async def call_next(_request):
             return Response(status_code=204)
@@ -614,8 +618,6 @@ class TestGlobalAuthMiddlewareRegistration:
             "client": ("203.0.113.10", 12345),
             "server": ("backend", 9000), "state": {},
         })
-        monkeypatch.setattr(auth_middleware, "MCP_AUTH_USER", "test-user")
-        monkeypatch.setattr(auth_middleware, "MCP_AUTH_PASS", "test-pass")
 
         async def call_next(_request):
             return Response(status_code=204)
@@ -652,8 +654,6 @@ class TestGlobalAuthMiddlewareRegistration:
             "client": ("203.0.113.10", 12345),
             "server": ("backend", 9000), "state": {},
         })
-        monkeypatch.setattr(auth_middleware, "MCP_AUTH_USER", "test-user")
-        monkeypatch.setattr(auth_middleware, "MCP_AUTH_PASS", "test-pass")
 
         async def call_next(_request):
             return Response(status_code=204)
@@ -682,8 +682,6 @@ class TestGlobalAuthMiddlewareRegistration:
             "client": ("203.0.113.10", 12345),
             "server": ("backend", 9000), "state": {},
         })
-        monkeypatch.setattr(auth_middleware, "MCP_AUTH_USER", "test-user")
-        monkeypatch.setattr(auth_middleware, "MCP_AUTH_PASS", "test-pass")
 
         async def call_next(_request):
             return Response(status_code=204)
@@ -1052,21 +1050,14 @@ def test_oauth_state_files_are_private(monkeypatch, tmp_path):
 
     auth_dir = tmp_path / "auth"
     token_file = auth_dir / "tokens.json"
-    code_file = auth_dir / "auth_codes.json"
     monkeypatch.setattr(mcp_auth, "_AUTH_DIR", auth_dir)
     monkeypatch.setattr(mcp_auth, "_TOKEN_FILE", token_file)
-    monkeypatch.setattr(mcp_auth, "_AUTH_CODES_FILE", code_file)
     monkeypatch.setattr(mcp_auth, "_PERSISTENT_TOKENS", {"secret-token": {"user": "test"}})
-    monkeypatch.setattr(mcp_auth, "_AUTH_CODES", {
-        "secret-code": {"expires_at": "2999-01-01T00:00:00+00:00"}
-    })
 
     mcp_auth._save_persistent_tokens()
-    mcp_auth._save_auth_codes()
 
     assert auth_dir.stat().st_mode & 0o777 == 0o700
     assert token_file.stat().st_mode & 0o777 == 0o600
-    assert code_file.stat().st_mode & 0o777 == 0o600
 
 class TestInternalEntitlementSyncAuthBoundary:
     @pytest.mark.asyncio
