@@ -367,6 +367,12 @@ def is_curated_model(entry, capability: str = "chat") -> bool:
         return False
     if entry.provider == "openrouter" and not entry.id.endswith(":free"):
         return False
+    # Gemini free price column is not proof of a free-tier project: a
+    # billing-linked AI Studio key bills overage. Curated (app/login)
+    # admission therefore needs the same explicit free attestation as
+    # registered free models, never probe success alone.
+    if entry.provider == "gemini" and not is_confirmed_free_gemini(entry.id):
+        return False
     return availability_service.is_available(entry.id)
 
 
