@@ -539,7 +539,7 @@ PROBE_ENDPOINTS: Dict[str, Dict[str, Any]] = {
     "openrouter": {"base": "https://openrouter.ai/api/v1", "env": "OPENROUTER_API_KEY", "style": "openai"},
     "ollama":    {"base": "http://localhost:11434/v1",        "env": "",                  "style": "openai"},
     "anthropic": {"base": "https://api.anthropic.com/v1",     "env": "ANTHROPIC_API_KEY", "style": "anthropic"},
-    "gemini": {"base": "https://generativelanguage.googleapis.com/v1beta", "env": "GOOGLE_AI_STUDIO_KEY", "style": "gemini"},
+    "gemini": {"base": "https://generativelanguage.googleapis.com/v1beta", "env": "GEMINI_API_KEY", "style": "gemini"},
     "cloudflare": {"base": "https://api.cloudflare.com/client/v4", "env": "CLOUDFLARE_AI_WORKERS_API", "style": "openai"},
     "huggingface": {"base": "https://router.huggingface.co/v1", "env": "HUGGINGFACE_API_KEY", "style": "openai"},
     "together": {"base": "https://api.together.xyz/v1", "env": "TOGETHER_API_KEY", "style": "openai"},
