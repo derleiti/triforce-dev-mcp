@@ -172,6 +172,7 @@ tests/*
 !tests/test_oauth_discovery_metadata.py
 !tests/test_mcp_legacy_token_paths.py
 !tests/test_oauth_resource_audience.py
+!tests/test_oauth_cimd.py
 !tests/test_registration_gate_s2.py
 !tests/test_c2_guest_file_read.py
 !tests/test_mcp_node_ws_auth_header.py
