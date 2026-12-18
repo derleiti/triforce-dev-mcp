@@ -225,8 +225,11 @@ def _load_lease_by_resume(token: str) -> Optional[dict[str, Any]]:
     pair_key = _RESUME_INDEX.get(resume_hash)
     if pair_key:
         item = _WEB_PAIR.get(pair_key)
-        if item and not _expired(item):
+        if item and not _expired(item) and secrets.compare_digest(str(item.get("resume_hash") or ""), resume_hash):
             return item
+        # A pair key can retain the original hash in its name after handoff.
+        # Never authenticate against an index whose actual credential rotated.
+        _RESUME_INDEX.pop(resume_hash, None)
     client = _redis_client()
     if client is None:
         return None
@@ -284,6 +287,8 @@ def _load_lease_by_resume(token: str) -> Optional[dict[str, Any]]:
             "created_at": now,
             "expires_at": float(data.get("expires_at") or (now + LEASE_TTL_SECONDS)),
             "pair_expires_at": 0,
+            "pair_consumed_at": now,
+            "join_hash": str(data.get("join_hash") or ""),
             "connection": None,
             "connection_id": None,
             "client_id": "",
@@ -987,6 +992,8 @@ def _detach_session_from_previous_pair(session_id: str, new_pair_key: str | None
     switched to a new pairing ID.
     """
     current = _SESSION_WORKSPACE.get(session_id)
+    if not current and new_pair_key:
+        current = _restore_workspace_for_alias(session_id)
     if not current:
         return
     old_pair_key = str(current.get("reconnect_pair_key") or "")
@@ -1000,6 +1007,9 @@ def _detach_session_from_previous_pair(session_id: str, new_pair_key: str | None
     old_pair["paired_session_ids"] = sorted(aliases)
     if str(old_pair.get("paired_session_id") or "") == session_id:
         old_pair["paired_session_id"] = next(iter(sorted(aliases)), None)
+    # The old lease must also forget the alias durably. Otherwise a process
+    # restart or old Helper reconnect can rebind it to the previous device.
+    _persist_lease(old_pair)
 
 
 def bind_workspace(
@@ -1095,13 +1105,44 @@ def _restore_workspace_for_alias(session_id: str) -> Optional[dict[str, Any]]:
         now = time.time()
         if float(data.get("expires_at") or 0) <= now:
             return None
+        # The alias index is only an optimization. A revoked alias can still
+        # have a stale Redis index when other aliases retain the lease.
+        aliases = {str(x) for x in (data.get("paired_session_ids") or []) if str(x)}
+        legacy = str(data.get("paired_session_id") or "")
+        if legacy:
+            aliases.add(legacy)
+        if str(session_id) not in aliases:
+            return None
         resume_hash = str(data.get("resume_hash") or "")
-        pair_key = "resume:" + resume_hash if resume_hash else ""
-        item = {
+        pair_key = _RESUME_INDEX.get(resume_hash) or ("resume:" + resume_hash if resume_hash else "")
+        existing = _WEB_PAIR.get(pair_key)
+        if existing is None:
+            # Reuse an existing in-process lease regardless of its storage key.
+            # A conflicting/rotated credential must never create a second pair.
+            matching = [(key, item) for key, item in _WEB_PAIR.items()
+                        if str(item.get("lease_id") or "") == str(data.get("lease_id") or lease_id)]
+            if len(matching) > 1:
+                return None
+            if matching:
+                pair_key, existing = matching[0]
+        if existing and str(existing.get("lease_id") or "") != str(data.get("lease_id") or lease_id):
+            return None
+        if existing:
+            # During handoff the in-memory token can already be rotated while
+            # the previous persisted alias record is being replaced.
+            if not secrets.compare_digest(str(existing.get("resume_hash") or ""), resume_hash):
+                return None
+            # Redis confirmed both alias membership and lease identity above.
+            # Reconcile the membership, not the live executor or local grants.
+            existing["paired_session_ids"] = sorted(aliases)
+            existing["paired_session_id"] = legacy if legacy in aliases else next(iter(sorted(aliases)), None)
+        item = existing or {
             "code": "",
             "created_at": now,
             "expires_at": float(data.get("expires_at") or (now + LEASE_TTL_SECONDS)),
             "pair_expires_at": 0,
+            "pair_consumed_at": now,
+            "join_hash": str(data.get("join_hash") or ""),
             "connection": None,
             "connection_id": None,
             "client_id": "",
@@ -1117,11 +1158,12 @@ def _restore_workspace_for_alias(session_id: str) -> Optional[dict[str, Any]]:
         if pair_key:
             _WEB_PAIR[pair_key] = item
             _RESUME_INDEX[resume_hash] = pair_key
+        connection = item.get("connection") if _connection_live(item) else None
         binding = {
             "session_id": str(session_id),
-            "connection": None,
-            "connection_id": None,
-            "client_id": "",
+            "connection": connection,
+            "connection_id": id(connection) if connection is not None else None,
+            "client_id": str(getattr(connection, "client_id", "")) if connection is not None else "",
             "mode": item["mode"],
             "task": item["task"],
             "capabilities": list(item["capabilities"]),
@@ -1151,6 +1193,13 @@ def get_workspace_lease(session_id: str | None) -> Optional[dict[str, Any]]:
     item = _SESSION_WORKSPACE.get(session_id)
     if not item:
         item = _restore_workspace_for_alias(str(session_id))
+        live = get_workspace(session_id) if item else None
+        if live:
+            live.update({
+                "state": "ready", "lease_state": "ready", "connected": True,
+                "transport_state": "online", "executor_online": True, "suspended": False,
+            })
+            return live
     if not item:
         return None
     if float(item.get("reconnect_until") or 0) <= time.time():
