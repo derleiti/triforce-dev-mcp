@@ -53,7 +53,7 @@ httpx2==2.16.2
 hyperframe==6.1.0
 idna==3.19
 impit==0.14.1
-iniconfig==2.3.0
+iniconfig==2.3.1
 jiter==0.16.0
 jsonlines==4.0.0
 jsonpath-python==1.1.6
