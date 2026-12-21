@@ -51,13 +51,9 @@ PUBLIC_PATHS = [
 ]
 
 PUBLIC_EXACT_PATHS = {
-    # Public read-only API documentation. The interactive docs themselves do
-    # not grant API access; protected operations still require their normal
-    # endpoint authentication.
-    "/docs",
-    "/docs/oauth2-redirect",
-    "/redoc",
-    "/openapi.json",
+    # API documentation (/docs, /redoc, /openapi.json) is NOT public:
+    # the full schema maps every endpoint for attackers. It stays behind
+    # the same Bearer auth as /v1 (trusted-internal bypass still applies).
     "/v1/mcp/workspace/pair-ticket",
     "/v1/mcp/workspace/socket-ticket",
     "/v1/mcp/workspace/resume-ticket",
