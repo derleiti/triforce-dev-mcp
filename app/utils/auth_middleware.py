@@ -9,7 +9,10 @@ Port-based authentication:
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import logging
+import os
 from typing import Callable
 
 from fastapi import Request
@@ -114,6 +117,28 @@ ROUTE_JWT_AUTH_PREFIXES = (
 )
 
 
+# Scoped app keys (X-AILinux-App-Key) authenticate inside the client-chat
+# routes with per-app daily budgets; the route fails closed on bad keys.
+# The outer account-auth middleware must not block app-key-only callers
+# (AI Adventure, AILinux Desktop) before the route can validate the key.
+APP_KEY_PATHS = {"/v1/models", "/v1/chat", "/v1/chat/stream"}
+APP_KEY_ENV_PREFIXES = ("AI_ADVENTURE", "AILINUX_WEBSITE", "AILINUX_DESKTOP")
+
+
+def _valid_scoped_app_key(value: str) -> bool:
+    if not value:
+        return False
+    digest = hashlib.sha256(value.encode()).hexdigest()
+    for prefix in APP_KEY_ENV_PREFIXES:
+        expected = (os.getenv(f"{prefix}_APP_KEY_SHA256") or "").strip().lower()
+        if expected and hmac.compare_digest(digest, expected):
+            return True
+        plain = os.getenv(f"{prefix}_APP_KEY") or ""
+        if plain and hmac.compare_digest(
+                digest, hashlib.sha256(plain.encode()).hexdigest()):
+            return True
+    return False
+
 PUBLIC_ASSET_PREFIXES = (
     "/v1/mcp/web/",
     "/v1/mcp/pyodide/",
@@ -166,6 +191,12 @@ class AuthMiddleware(BaseHTTPMiddleware):
         ):
             logger.debug("AUTH_DEFER | Path: %s | Method: route_jwt_dependency", path)
             return await call_next(request)
+
+        if path in APP_KEY_PATHS and request.headers.get("x-ailinux-app-key"):
+            if _valid_scoped_app_key(request.headers["x-ailinux-app-key"]):
+                logger.debug("AUTH_DEFER | Path: %s | Method: scoped_app_key", path)
+                return await call_next(request)
+            return self._unauthorized_response(request, "Invalid app key")
 
         # Skip account auth for explicitly public/capability-authenticated paths.
         if _is_public_path(path):

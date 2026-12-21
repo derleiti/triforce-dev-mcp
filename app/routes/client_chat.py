@@ -419,6 +419,12 @@ APP_KEY_APPS = {
         "daily_default": 500000,
         "per_minute_default": 30,
     },
+    "ailinux-desktop": {
+        "env_prefix": "AILINUX_DESKTOP",
+        "name": "AILinux Desktop",
+        "daily_default": 500000,
+        "per_minute_default": 60,
+    },
 }
 
 
