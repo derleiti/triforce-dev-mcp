@@ -108,21 +108,19 @@ def test_exchange_rejects_foreign_audience_grant():
     assert auth._exchange(code_form(code, resource=auth.RESOURCE)) is None
 
 
-def test_refresh_keeps_audience_and_logs_missing_resource(caplog):
+def test_refresh_keeps_audience_and_missing_resource_rejected(caplog):
+    # Entry 341 hardening: missing resource on refresh is fail-closed
+    # (RFC 8707); token is not consumed and retry with resource works.
     first = auth._exchange(code_form(seed_code(), resource=auth.RESOURCE))
-    with caplog.at_level(logging.INFO, logger="ailinux.oauth"):
-        second = auth._exchange(
-            dict(
-                grant_type="refresh_token",
-                refresh_token=first["refresh_token"],
-                client_id="tf-test",
-            )
-        )
+    with caplog.at_level(logging.WARNING, logger="ailinux.oauth"):
+        rejected = auth._exchange(dict(grant_type="refresh_token", refresh_token=first["refresh_token"], client_id="tf-test"))
+    assert rejected is None
+    assert "reason=resource_missing" in caplog.text
+    second = auth._exchange(dict(grant_type="refresh_token", refresh_token=first["refresh_token"], client_id="tf-test", resource=auth.RESOURCE))
     assert second and second["access_token"] != first["access_token"]
     stored = {kind: data for kind, data in grants() if kind in ("access", "refresh")}
     assert stored["access"]["aud"] == auth.RESOURCE
     assert stored["refresh"]["aud"] == auth.RESOURCE
-    assert "oauth_resource_missing endpoint=token" in caplog.text
 
 
 def test_authenticate_accepts_own_audience():

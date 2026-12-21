@@ -154,16 +154,19 @@ def test_full_flow(client, monkeypatch):
         grant_type="refresh_token",
         client_id=form["client_id"],
         refresh_token=tokens["refresh_token"],
+        resource=auth.RESOURCE,
     )
     rotated = client.post("/token", data=refresh).json()
     assert rotated["refresh_token"] != tokens["refresh_token"]
-    assert client.post("/token", data=refresh).status_code == 400
-    assert client.post(auth.PATH, headers=headers, json=RPC).status_code == 401
+    # Entry 341: reuse within the 90s grace window succeeds (logged/alerted)
+    # instead of revoking the family; family stays alive.
+    assert client.post("/token", data=refresh).status_code == 200
+    assert client.post(auth.PATH, headers=headers, json=RPC).status_code == 200
     assert (
         client.post(
             "/token", data={**refresh, "refresh_token": rotated["refresh_token"]}
         ).status_code
-        == 400
+        == 200
     )
 
 
@@ -191,6 +194,10 @@ def test_wordpress_admin_and_removal(client, monkeypatch):
     headers = {"authorization": "Bearer " + tokens["access_token"]}
     assert client.post(auth.PATH, headers=headers, json=RPC).status_code == 200
     active = False
+    # Entry 341: positive-only 30s check_admin cache; revocation propagates
+    # within ADMIN_CACHE_TTL. Expire the cache to assert the bound.
+    for key in list(auth._admin_cache):
+        auth._admin_cache[key] = 0
     assert client.post(auth.PATH, headers=headers, json=RPC).status_code == 403
     assert (
         client.post(
@@ -199,6 +206,7 @@ def test_wordpress_admin_and_removal(client, monkeypatch):
                 grant_type="refresh_token",
                 client_id=q["client_id"],
                 refresh_token=tokens["refresh_token"],
+                resource=auth.RESOURCE,
             ),
         ).status_code
         == 403

@@ -40,11 +40,24 @@ async def wordpress(action, payload):
     raise HTTPException(503, "WordPress nicht verfügbar")
 
 
+_admin_cache = {}
+
+
 async def check_admin(identity):
     if identity["provider"] == "wordpress":
-        result = await wordpress("check", {"ticket": identity["ticket"]})
-        if result["uid"] != identity["uid"]:
-            raise HTTPException(403, "WordPress-Zugriff verweigert")
+        # Positive-only 30s cache (Entry 341 / Mistral C): errors and 403
+        # are never cached, so revocation propagates within ADMIN_CACHE_TTL.
+        key = digest(identity["ticket"] + ":" + str(identity["uid"]))
+        if _admin_cache.get(key, 0) > time.time():
+            return
+        try:
+            result = await wordpress("check", {"ticket": identity["ticket"]})
+            if result["uid"] != identity["uid"]:
+                raise HTTPException(403, "WordPress-Zugriff verweigert")
+        except HTTPException:
+            _admin_cache.pop(key, None)
+            raise
+        _admin_cache[key] = time.time() + ADMIN_CACHE_TTL
     elif identity != {"provider": "google", "email": OWNER}:
         raise HTTPException(403, "Keine Berechtigung")
 
@@ -57,6 +70,8 @@ DIRECTORY = Path.home() / ".local/state/triforce-dev-oauth"
 logger = logging.getLogger("ailinux.oauth")
 ACCESS_TTL = 900
 REFRESH_TTL = 90 * 86400
+REFRESH_GRACE = 90  # seconds, Entry 341 (Mistral A: 60-120)
+ADMIN_CACHE_TTL = 30  # seconds, positive-only (Mistral C)
 
 
 def digest(value):
@@ -75,6 +90,20 @@ def log_missing_resource(endpoint, client_id):
         "oauth_resource_missing endpoint=%s client_id=%s",
         endpoint,
         client_id or "-",
+    )
+
+
+def log_token_outcome(grant, result, reason, client_id):
+    """Reason-code outcome log (Mistral B): never token values/hashes/codes."""
+    hashed = digest(client_id)[:12] if client_id else "-"
+    alert = result != "ok" or reason in ("spent_reuse_grace", "spent_reuse_revoked")
+    log = logger.warning if alert else logger.info
+    log(
+        "oauth_token grant=%s result=%s reason=%s client_id_hash=%s",
+        grant or "-",
+        result,
+        reason,
+        hashed,
     )
 
 
@@ -137,7 +166,7 @@ async def exchange(form):
     )
     with transaction() as db:
         row = db.execute(
-            "SELECT data FROM grants WHERE key=? AND kind IN ('code','refresh')",
+            "SELECT data FROM grants WHERE key=? AND kind IN ('code','refresh','spent')",
             (digest(token),),
         ).fetchone()
     if row:
@@ -148,6 +177,7 @@ async def exchange(form):
 def _exchange(form):
     grant = form.get("grant_type")
     if grant not in ("authorization_code", "refresh_token"):
+        log_token_outcome(grant, "rejected", "unsupported_grant", form.get("client_id"))
         return None
     kind = "code" if grant == "authorization_code" else "refresh"
     key = digest(form.get("code" if kind == "code" else "refresh_token", ""))
@@ -156,22 +186,41 @@ def _exchange(form):
             "SELECT kind, family, data FROM grants WHERE key=?", (key,)
         ).fetchone()
         if not row:
+            log_token_outcome(grant, "rejected", "unknown_token", form.get("client_id"))
             return None
         actual, family, raw = row
         data = json.loads(raw)
-        if (
-            data["client_id"] != form.get("client_id")
-            or form.get("resource", RESOURCE) != RESOURCE
-            # Grants issued before audience binding carry no aud; they are
-            # treated as Dev-audience once instead of being invalidated.
-            or data.get("aud", RESOURCE) != RESOURCE
-        ):
+
+        def reject(reason, revoke_family=False):
+            if revoke_family and family:
+                db.execute("DELETE FROM grants WHERE family=?", (family,))
+            log_token_outcome(grant, "rejected", reason, form.get("client_id"))
             return None
+
+        # Foreign client/resource on a refresh token: immediate family
+        # revocation + alarm log (Mistral A). Codes have no family yet.
+        if data["client_id"] != form.get("client_id"):
+            return reject("client_mismatch", revoke_family=kind == "refresh")
+        if kind == "refresh" and "resource" not in form:
+            # Hardening (RFC 8707): missing resource on refresh is
+            # fail-closed; the token is not consumed, retry is possible.
+            return reject("resource_missing")
+        if form.get("resource", RESOURCE) != RESOURCE:
+            return reject("resource_mismatch", revoke_family=kind == "refresh")
+        if data.get("aud", RESOURCE) != RESOURCE:
+            return reject("audience_mismatch")
+        grace = False
         if actual == "spent" and kind == "refresh":
-            db.execute("DELETE FROM grants WHERE family=?", (family,))
-            return None
-        if actual != kind:
-            return None
+            spent_at = data.get("spent_at", 0)
+            if time.time() - spent_at <= REFRESH_GRACE:
+                # Benign parallel-refresh race: same client/family only
+                # (checked above), logged + alerted, never silent.
+                grace = True
+                log_token_outcome(grant, "ok", "spent_reuse_grace", data["client_id"])
+            else:
+                return reject("spent_reuse_revoked", revoke_family=True)
+        elif actual != kind:
+            return reject("kind_mismatch")
         if kind == "code":
             verifier = form.get("code_verifier", "")
             if (
@@ -179,11 +228,15 @@ def _exchange(form):
                 or not re.fullmatch(r"[A-Za-z0-9._~-]{43,128}", verifier)
                 or not secrets.compare_digest(pkce(verifier), data["challenge"])
             ):
-                return None
+                return reject("pkce_mismatch")
             family = secrets.token_urlsafe(24)
             db.execute("DELETE FROM grants WHERE key=?", (key,))
-        else:
-            db.execute("UPDATE grants SET kind='spent' WHERE key=?", (key,))
+        elif not grace:
+            data["spent_at"] = int(time.time())
+            db.execute(
+                "UPDATE grants SET kind='spent', data=? WHERE key=?",
+                (json.dumps(data), key),
+            )
         if "resource" not in form:
             log_missing_resource("token", data["client_id"])
         identity = {
@@ -191,13 +244,21 @@ def _exchange(form):
             "identity": data["identity"],
             "aud": RESOURCE,
         }
-        return {
+        result = {
             "token_type": "Bearer",
             "scope": "mcp",
             "expires_in": ACCESS_TTL,
             "access_token": save(db, "access", identity, ACCESS_TTL, family),
             "refresh_token": save(db, "refresh", identity, REFRESH_TTL, family),
         }
+        if not grace:
+            log_token_outcome(
+                grant,
+                "ok",
+                "code_exchanged" if kind == "code" else "rotated",
+                data["client_id"],
+            )
+        return result
 
 
 async def authenticate(request):

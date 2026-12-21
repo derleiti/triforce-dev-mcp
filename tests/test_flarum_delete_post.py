@@ -156,7 +156,7 @@ class FlarumDeletePostTest(unittest.IsolatedAsyncioTestCase):
 
 
 class FlarumDeleteAuthenticatorTest(unittest.IsolatedAsyncioTestCase):
-    async def test_wordpress_admin_rechecked_on_each_request(self):
+    async def test_wordpress_admin_revocation_within_cache_ttl(self):
         identity = {"provider": "wordpress", "email": "moderator@example.invalid",
                     "uid": 11, "ticket": "synthetic-ticket"}
         row = (json.dumps({"identity": identity, "client_id": "test-client"}),)
@@ -178,6 +178,8 @@ class FlarumDeleteAuthenticatorTest(unittest.IsolatedAsyncioTestCase):
             allowed = fresh_request()
             await dev_oauth.authenticate(allowed)
             self.assertIsNotNone(flarum.flarum_delete_post_actor(allowed))
+            for key in list(dev_oauth._admin_cache):
+                dev_oauth._admin_cache[key] = 0
             blocked = fresh_request()
             with self.assertRaises(HTTPException):
                 await dev_oauth.authenticate(blocked)
