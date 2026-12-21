@@ -47,7 +47,7 @@ hpack==4.2.0
 httpcore==1.0.9
 httpcore2==2.16.2
 httplib2==0.32.0
-httptools==0.8.0
+httptools==0.9.0
 httpx==0.28.1
 httpx2==2.16.2
 hyperframe==6.1.0
