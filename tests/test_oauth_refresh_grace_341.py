@@ -88,3 +88,22 @@ def test_admin_cache_positive_only_and_revocation_after_ttl(monkeypatch):
     n=calls["n"]
     with pytest.raises(HTTPException): asyncio.run(auth.check_admin(identity))
     assert calls["n"]==n+1
+
+
+def test_wp_check_failed_logged_grant_not_consumed(caplog, monkeypatch):
+    first=first_tokens()
+    state={"ok":False}
+    async def fake_check_admin(identity):
+        if not state["ok"]: raise HTTPException(403,"WordPress-Zugriff verweigert")
+    monkeypatch.setattr(auth,"check_admin",fake_check_admin)
+    form=dict(grant_type="refresh_token",refresh_token=first["refresh_token"],client_id="tf-test",resource=auth.RESOURCE)
+    with caplog.at_level(logging.WARNING,logger="ailinux.oauth"):
+        with pytest.raises(HTTPException) as exc: asyncio.run(auth.exchange(form))
+    assert exc.value.status_code==403
+    assert "oauth_token grant=refresh_token result=error reason=wp_check_failed" in caplog.text
+    assert "client_id_hash=" in caplog.text and "tf-test" not in caplog.text
+    assert first["refresh_token"] not in caplog.text
+    assert auth.digest(first["refresh_token"]) not in caplog.text
+    # token not consumed: once WP proof is ok again, same grant exchanges
+    state["ok"]=True
+    assert asyncio.run(auth.exchange(form))

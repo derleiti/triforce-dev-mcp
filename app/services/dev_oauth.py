@@ -170,7 +170,21 @@ async def exchange(form):
             (digest(token),),
         ).fetchone()
     if row:
-        await check_admin(json.loads(row[0])["identity"])
+        data = json.loads(row[0])
+        try:
+            await check_admin(data["identity"])
+        except HTTPException:
+            # Entry 341: a valid grant whose WP proof is stale used to
+            # 403 here before any outcome log, hiding which client is
+            # retrying. Log reason-code only (client_id hashed, never
+            # token values/hashes/codes), keep 403, token unconsumed.
+            log_token_outcome(
+                form.get("grant_type"),
+                "error",
+                "wp_check_failed",
+                data.get("client_id") or form.get("client_id"),
+            )
+            raise
     return await run_in_threadpool(_exchange, form)
 
 
