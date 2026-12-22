@@ -403,15 +403,28 @@ def _repo_relative(repo: Path, path: Path) -> str:
     return relative
 
 
-def _head_mode(repo: Path, relative: str) -> str:
-    listing = _run_git(repo, ["ls-tree", "-z", "HEAD", "--", relative], text=False)
+def _head_tree_entries(repo: Path) -> Dict[str, Tuple[str, str, str]]:
+    """Return HEAD entries keyed by path. Git is invoked with constant arguments only."""
+    listing = _run_git(repo, ["ls-tree", "-r", "-z", "HEAD"], text=False)
+    entries: Dict[str, Tuple[str, str, str]] = {}
     if not listing.get("success"):
-        return ""
+        return entries
     raw = listing.get("raw") or b""
-    if not raw:
-        return ""
-    record = raw.split(b"\0", 1)[0].decode("utf-8", "surrogateescape")
-    return record.split(" ", 1)[0]
+    for item in raw.split(b"\0"):
+        if not item or b"\t" not in item:
+            continue
+        meta, name = item.split(b"\t", 1)
+        parts = meta.decode("utf-8", "surrogateescape").split(" ")
+        if len(parts) != 3:
+            continue
+        mode, kind, blob = parts
+        entries[name.decode("utf-8", "surrogateescape")] = (mode, kind, blob)
+    return entries
+
+
+def _head_mode(repo: Path, relative: str) -> str:
+    entry = _head_tree_entries(repo).get(relative)
+    return entry[0] if entry else ""
 
 
 def _working_tree_replaced(path: Path) -> bool:
@@ -450,15 +463,11 @@ def _directory_has_committed_file(path: Path) -> bool:
                 repo = _find_git_repo(current_path)
             except ValueError:
                 continue
-            listing = _run_git(repo, ["ls-tree", "-r", "-z", "--name-only", "HEAD"], text=False)
-            if not listing.get("success"):
-                continue
-            raw = listing.get("raw") or b""
             prefix = os.path.realpath(os.fspath(path))
-            for item in raw.split(b"\0"):
-                if not item:
+            for name, entry in _head_tree_entries(repo).items():
+                if entry[1] != "blob":
                     continue
-                candidate = repo / item.decode("utf-8", "surrogateescape")
+                candidate = repo / name
                 candidate_real = os.path.realpath(os.fspath(candidate))
                 if candidate_real == prefix or candidate_real.startswith(prefix + os.sep):
                     if _committed_regular_file(candidate):
@@ -480,7 +489,13 @@ def _read_committed_bytes(path: Path) -> bytes:
         raise ValueError("path is not a committed regular file")
     repo = _find_git_repo(path)
     relative = _repo_relative(repo, path)
-    result = _run_git(repo, ["show", f"HEAD:./{relative}"], text=False)
+    entry = _head_tree_entries(repo).get(relative)
+    if not entry or entry[1] != "blob" or entry[0] not in {"100644", "100755"}:
+        raise ValueError("path is not a committed regular file")
+    blob = entry[2]
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", blob):
+        raise ValueError("path is not a committed regular file")
+    result = _run_git(repo, ["cat-file", "blob", blob], text=False)
     if not result.get("success"):
         raise ValueError("path is not a committed regular file")
     raw = result.get("raw") or b""
@@ -843,7 +858,7 @@ _GIT_ALLOWED_OPTIONS = frozenset({
     "--verify", "--no-ext-diff", "--no-textconv", "--find-renames", "--name-status",
 })
 _GIT_ALLOWED_COMMANDS = frozenset({
-    "ls-tree", "show", "status", "branch", "log", "rev-parse", "diff",
+    "ls-tree", "show", "cat-file", "status", "branch", "log", "rev-parse", "diff",
 })
 
 
