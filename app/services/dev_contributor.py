@@ -495,11 +495,19 @@ def _read_committed_bytes(path: Path) -> bytes:
     blob = entry[2]
     if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", blob):
         raise ValueError("path is not a committed regular file")
-    result = _run_git(repo, ["cat-file", "blob", blob], text=False)
+    # The object id stays off the command line. Git reads it from stdin.
+    result = _run_git(repo, ["cat-file", "--batch"], text=False, stdin=(blob + "\n").encode("ascii"))
     if not result.get("success"):
         raise ValueError("path is not a committed regular file")
     raw = result.get("raw") or b""
-    return raw if isinstance(raw, bytes) else str(raw).encode("utf-8")
+    if not isinstance(raw, bytes):
+        raw = str(raw).encode("utf-8")
+    header, _, rest = raw.partition(b"\n")
+    parts = header.decode("ascii", "replace").split(" ")
+    if len(parts) != 3 or parts[0] != blob or parts[1] != "blob":
+        raise ValueError("path is not a committed regular file")
+    size = int(parts[2])
+    return rest[:size]
 
 
 def resolve_contributor_path(
@@ -853,7 +861,7 @@ _GIT_SAFE_CONFIG = [
 
 
 _GIT_ALLOWED_OPTIONS = frozenset({
-    "-z", "-M", "-a", "-r", "-20", "-uno", "--",
+    "-z", "-M", "-a", "-r", "-20", "-uno", "--", "--batch",
     "--porcelain", "--branch", "--name-only", "--pretty=format:", "--oneline",
     "--verify", "--no-ext-diff", "--no-textconv", "--find-renames", "--name-status",
 })
@@ -862,7 +870,13 @@ _GIT_ALLOWED_COMMANDS = frozenset({
 })
 
 
-def _run_git(repo: Path, args: Sequence[str], *, text: bool = True) -> Dict[str, Any]:
+def _run_git(
+    repo: Path,
+    args: Sequence[str],
+    *,
+    text: bool = True,
+    stdin: Optional[bytes] = None,
+) -> Dict[str, Any]:
     # Validate every argument in this function before it reaches the process.
     # Contributor paths must not become git options, even with shell=False.
     safe_args: List[str] = []
@@ -887,6 +901,7 @@ def _run_git(repo: Path, args: Sequence[str], *, text: bool = True) -> Dict[str,
             text=text,
             timeout=GIT_TIMEOUT_SECONDS,
             env=_git_env(),
+            input=stdin if not text else (stdin.decode("ascii") if stdin is not None else None),
         )
     except subprocess.TimeoutExpired:
         return {"success": False, "error": "git timed out", "output": "", "raw": b""}
