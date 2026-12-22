@@ -748,6 +748,20 @@ def test_contributor_subdirectory_nested_and_multi_repo_roots(tmp_path, monkeypa
         contributor.resolve_contributor_path("loose.txt")
 
 
+def test_contributor_git_rejects_option_like_arguments(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "README.md").write_text("tracked source\n", encoding="utf-8")
+    _commit_repo(root)
+    monkeypatch.setenv("TRIFORCE_CONTRIBUTOR_PROJECT_ROOTS", str(root))
+    with pytest.raises(ValueError, match="invalid git argument"):
+        contributor._run_git(root, ["status", "--upload-pack=evil"])
+    with pytest.raises(ValueError, match="invalid git argument"):
+        contributor._run_git(root, ["-c", "alias.status=evil"])
+    result = contributor.contributor_git({"path": str(root), "mode": "status"}, "git")
+    assert result["success"] is True
+
+
 def test_dev_token_is_not_full_access_on_workspace_endpoint(client, monkeypatch):
     q, response, _active = _login_wordpress(client, monkeypatch, role="contributor")
     tokens = _tokens(client, q, response)

@@ -837,8 +837,32 @@ _GIT_SAFE_CONFIG = [
 ]
 
 
+_GIT_ALLOWED_OPTIONS = frozenset({
+    "-z", "-M", "-a", "-r", "-20", "-uno", "--",
+    "--porcelain", "--branch", "--name-only", "--pretty=format:", "--oneline",
+    "--verify", "--no-ext-diff", "--no-textconv", "--find-renames", "--name-status",
+})
+_GIT_ALLOWED_COMMANDS = frozenset({
+    "ls-tree", "show", "status", "branch", "log", "rev-parse", "diff",
+})
+
+
 def _run_git(repo: Path, args: Sequence[str], *, text: bool = True) -> Dict[str, Any]:
-    command = ["git", "--no-pager", "-C", str(repo), *_GIT_SAFE_CONFIG, *args]
+    # Validate every argument in this function before it reaches the process.
+    # Contributor paths must not become git options, even with shell=False.
+    safe_args: List[str] = []
+    for index, arg in enumerate(args):
+        if not isinstance(arg, str) or not arg or "\x00" in arg or any(ord(ch) < 32 for ch in arg):
+            raise ValueError("invalid git argument")
+        if index == 0 and arg not in _GIT_ALLOWED_COMMANDS:
+            raise ValueError("invalid git argument")
+        if arg.startswith("-") and arg not in _GIT_ALLOWED_OPTIONS:
+            raise ValueError("invalid git argument")
+        safe_args.append(arg)
+    repo_s = os.path.realpath(str(repo))
+    if not repo_s or "\x00" in repo_s or any(ord(ch) < 32 for ch in repo_s):
+        raise ValueError("invalid git argument")
+    command = ["git", "--no-pager", "-C", repo_s, *_GIT_SAFE_CONFIG, *safe_args]
     try:
         completed = subprocess.run(
             command,
