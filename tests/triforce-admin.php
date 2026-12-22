@@ -4,10 +4,13 @@ define('ABSPATH', __DIR__);
 define('DAY_IN_SECONDS', 86400);
 $routes = [];
 $transients = [];
-$admin = (object) ['ID'=>7, 'roles'=>['administrator'], 'user_email'=>'other@example.org'];
+$admin = (object) ['ID'=>7, 'roles'=>['administrator'], 'user_email'=>'other@example.org', 'caps'=>[]];
 function add_action($name, $handler) { if ($name === 'rest_api_init') $handler(); }
 function register_rest_route($namespace, $path, $spec) { global $routes; $routes[$path] = $spec['callback']; }
-function user_can($user,$cap) { return $cap === 'manage_options'; }
+function user_can($user,$cap) {
+    if ($cap === 'manage_options') return in_array('administrator', (array) $user->roles, true);
+    return !empty($user->caps[$cap]);
+}
 function get_userdata($id) { global $admin; return (int) $id === $admin->ID ? $admin : false; }
 function set_transient($key,$data,$ttl) { global $transients; $transients[$key] = $data; return true; }
 function get_transient($key) { global $transients; $v = $transients[$key] ?? false; return is_int($v) ? (string) $v : $v; } // Redis scalar round-trip
@@ -25,10 +28,10 @@ $key = 'tf_owner_'.hash('sha256',$proof);
 set_transient($key, ['state',7],60);
 $request = new WP_REST_Request(['proof'=>$proof]);
 $result = $routes['/exchange']($request);
-check_result($result->data['uid'] === 7 && $result->data['email'] === 'other@example.org');
+check_result($result->data['uid'] === 7 && $result->data['email'] === 'other@example.org' && $result->data['role'] === 'owner');
 check_result($routes['/exchange']($request) instanceof WP_Error);
 $check = new WP_REST_Request(['ticket'=>$result->data['ticket']]);
-check_result($routes['/check']($check)->data['uid'] === 7);
+check_result($routes['/check']($check)->data['uid'] === 7 && $routes['/check']($check)->data['role'] === 'owner');
 $admin->roles = ['editor'];
 check_result($routes['/check']($check) instanceof WP_Error);
 set_transient($key, ['state',7],60);
@@ -53,3 +56,24 @@ $admin->roles = ['editor'];
 check_result($vault($req) instanceof WP_Error);
 check_result(triforce_vault_proof('PUT', $raw) === '');
 echo "WordPress vault binding, replay, scope and removal checks passed\n";
+
+$admin->roles = ['editor'];
+$admin->caps = [];
+check_result(triforce_dev_role($admin) === '');
+$admin->caps = ['triforce_contributor' => true];
+check_result(triforce_dev_role($admin) === 'contributor');
+$proof = bin2hex(random_bytes(32));
+$key = 'tf_owner_'.hash('sha256',$proof);
+set_transient($key, ['state',7],60);
+$request = new WP_REST_Request(['proof'=>$proof]);
+$result = $routes['/exchange']($request);
+check_result($result->data['role'] === 'contributor' && $result->data['uid'] === 7);
+$check = new WP_REST_Request(['ticket'=>$result->data['ticket']]);
+check_result($routes['/check']($check)->data['role'] === 'contributor');
+check_result(triforce_vault_proof('GET', '') === '');
+$admin->caps = [];
+check_result($routes['/check']($check) instanceof WP_Error);
+$admin->roles = ['administrator'];
+$admin->caps = ['triforce_contributor' => true];
+check_result(triforce_dev_role($admin) === 'owner');
+echo "WordPress contributor capability checks passed\n";

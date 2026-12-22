@@ -1,0 +1,424 @@
+"""Contributor role for TriForce Dev MCP: deny-by-default, no owner upgrade."""
+
+import json
+import re
+import subprocess
+
+import pytest
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
+
+from app.routes import mcp, oauth_service as routes
+from app.services import dev_contributor as contributor
+from app.services import dev_oauth as auth
+from app.utils.auth_middleware import AuthMiddleware
+from app.utils.mcp_security import is_internal_full_request, is_tool_allowed
+
+URI = "https://chatgpt.com/connector_platform_oauth_redirect"
+VERIFIER = "x" * 64
+ORIGIN = {"origin": "https://api.ailinux.me"}
+RPC = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"inventory": "all"}}
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    monkeypatch.setattr(auth, "DIRECTORY", tmp_path / "oauth")
+    monkeypatch.setattr(routes, "ACCOUNTS", tmp_path / "users.json")
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "test-google")
+    monkeypatch.delenv("TRIFORCE_GOOGLE_SUB", raising=False)
+    monkeypatch.delenv("MCP_OAUTH_REDIRECT_URIS", raising=False)
+    auth._admin_cache.clear()
+    app = FastAPI()
+    app.add_middleware(AuthMiddleware)
+    app.include_router(mcp.public_router, prefix="/v1")
+    app.include_router(mcp.router, prefix="/v1")
+    app.include_router(routes.router)
+    return TestClient(
+        app,
+        base_url="https://api.ailinux.me",
+        follow_redirects=False,
+        headers={"X-Forwarded-Port": "9100"},
+    )
+
+
+def _params(client):
+    cid = client.post("/register", json={"redirect_uris": [URI]}).json()["client_id"]
+    return dict(
+        response_type="code",
+        client_id=cid,
+        state="opaque&state",
+        redirect_uri=URI,
+        code_challenge_method="S256",
+        code_challenge=auth.pkce(VERIFIER),
+        resource=auth.RESOURCE,
+    )
+
+
+def _login_wordpress(client, monkeypatch, *, role, email="contrib@example.org", uid=21):
+    q = _params(client)
+    begin = client.get("/authorize", params=q)
+    state = re.search(r"admin-post\.php\?action=triforce_owner&(?:amp;)?state=([^\"]+)", begin.text)[1]
+    active = {"role": role, "ok": True}
+
+    async def wp(action, payload):
+        if not active["ok"]:
+            raise HTTPException(403, "revoked")
+        if action == "exchange":
+            body = dict(uid=uid, email=email, ticket="contrib-ticket", state=state)
+            if active["role"] is not None:
+                body["role"] = active["role"]
+            return body
+        assert action == "check"
+        body = {"uid": uid}
+        if active["role"] is not None:
+            body["role"] = active["role"]
+        return body
+
+    monkeypatch.setattr(auth, "wordpress", wp)
+    response = client.post(
+        "/authorize/wordpress",
+        headers={"origin": "https://ailinux.me"},
+        data={"proof": "sample"},
+    )
+    return q, response, active
+
+
+def _tokens(client, q, response, choice="allow"):
+    csrf = response.text.split('name="csrf" value="')[1].split('"')[0]
+    reply = client.post("/consent", headers=ORIGIN, data={"csrf": csrf, "choice": choice})
+    assert reply.status_code == 303
+    from urllib.parse import parse_qs, urlsplit
+
+    code = parse_qs(urlsplit(reply.headers["location"]).query)["code"][0]
+    tokens = client.post(
+        "/token",
+        data=dict(
+            grant_type="authorization_code",
+            code=code,
+            client_id=q["client_id"],
+            redirect_uri=URI,
+            code_verifier=VERIFIER,
+            resource=auth.RESOURCE,
+        ),
+    ).json()
+    return tokens
+
+
+def _headers(tokens):
+    return {"authorization": "Bearer " + tokens["access_token"]}
+
+
+def _call(client, headers, name, arguments=None, method="tools/call"):
+    if method == "tools/call":
+        payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments or {}}}
+    else:
+        payload = {"jsonrpc": "2.0", "id": 1, "method": name, "params": arguments or {}}
+    return client.post(auth.PATH, headers=headers, json=payload)
+
+
+def test_owner_google_path_unchanged(client, monkeypatch):
+    from tests.test_oauth_consent_pkce import finish, google
+
+    form = finish(client, *google(client, monkeypatch))
+    tokens = client.post("/token", data=form).json()
+    headers = _headers(tokens)
+    listing = client.post(auth.PATH, headers=headers, json=RPC)
+    names = {tool["name"] for tool in listing.json()["result"]["tools"]}
+    assert "shell" in names
+
+
+def test_plain_editor_rejected(client, monkeypatch):
+    q = _params(client)
+    client.get("/authorize", params=q)
+
+    async def wp(action, payload):
+        raise HTTPException(403, "WordPress-Zugriff verweigert")
+
+    monkeypatch.setattr(auth, "wordpress", wp)
+    response = client.post(
+        "/authorize/wordpress",
+        headers={"origin": "https://ailinux.me"},
+        data={"proof": "sample"},
+    )
+    assert response.status_code == 403
+
+
+def test_contributor_sees_only_allowed_tools_and_limited_consent(client, monkeypatch):
+    q, response, _active = _login_wordpress(client, monkeypatch, role="contributor")
+    assert "eingeschränkten Contributor-Zugriff" in response.text
+    assert "Vollzugriff erlauben" not in response.text
+    tokens = _tokens(client, q, response)
+    listing = client.post(auth.PATH, headers=_headers(tokens), json=RPC)
+    names = {tool["name"] for tool in listing.json()["result"]["tools"]}
+    assert names <= contributor.CONTRIBUTOR_TOOL_ALLOWLIST
+    assert "shell" not in names
+    assert "wp_publish_post" not in names
+    assert "wp_delete_post" not in names
+    inventory_names = {
+        item["name"]
+        for group in (listing.json()["result"].get("inventories") or {}).values()
+        for item in group.get("tools") or []
+    }
+    assert inventory_names <= contributor.CONTRIBUTOR_TOOL_ALLOWLIST
+    assert "shell" not in inventory_names
+    assert "vault_add" not in inventory_names
+
+
+@pytest.mark.parametrize(
+    "name,arguments,method",
+    [
+        ("shell", {"command": "id"}, "tools/call"),
+        ("wp_publish_post", {"title": "x", "content": "y"}, "tools/call"),
+        ("wp_delete_post", {"post_id": 1}, "tools/call"),
+        ("execute_mcp_tool", {"tool_name": "shell", "params": {"command": "id"}}, "tools/call"),
+        ("git", {"mode": "commit", "message": "x"}, "tools/call"),
+        ("git_commit", {"message": "x"}, "tools/call"),
+        ("codebase_edit", {"path": "x"}, "codebase_edit"),
+        ("posts_create", {"title": "x"}, "posts_create"),
+    ],
+)
+def test_blocked_tools_fail_on_every_call_path(client, monkeypatch, name, arguments, method):
+    q, response, _active = _login_wordpress(client, monkeypatch, role="contributor")
+    tokens = _tokens(client, q, response)
+    headers = _headers(tokens)
+    reply = _call(client, headers, name, arguments, method=method)
+    body = reply.json()
+    if "error" in body and body["error"].get("code") == -32601:
+        return
+    result = body["result"]
+    assert result["isError"] is True
+
+    batch = client.post(
+        auth.PATH,
+        headers=headers,
+        json=[
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}},
+            {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+        ],
+    )
+    first = batch.json()[0]
+    if "result" in first:
+        assert first["result"]["isError"] is True
+
+    sse = client.post(
+        auth.PATH,
+        headers={**headers, "accept": "text/event-stream"},
+        json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "shell", "arguments": {"command": "id"}}},
+    )
+    assert "MCP_TOOL_FORBIDDEN" in sse.text or '"isError":true' in sse.text.replace(" ", "")
+
+
+def test_legacy_grant_without_role_keeps_owner_access(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(auth, "DIRECTORY", tmp_path / "oauth-legacy")
+    with auth.transaction() as db:
+        token = auth.save(
+            db,
+            "access",
+            {"identity": {"provider": "google", "email": auth.OWNER}, "client_id": "legacy"},
+            60,
+            "fam",
+        )
+    listing = client.post(
+        auth.PATH,
+        headers={"authorization": "Bearer " + token},
+        json=RPC,
+    )
+    assert listing.status_code == 200
+    assert "shell" in {tool["name"] for tool in listing.json()["result"]["tools"]}
+
+
+def test_refresh_keeps_contributor_role_and_promotion_needs_new_login(client, monkeypatch):
+    q, response, active = _login_wordpress(client, monkeypatch, role="contributor")
+    tokens = _tokens(client, q, response)
+    active["role"] = "owner"
+    for key in list(auth._admin_cache):
+        auth._admin_cache[key] = 0
+    refreshed = client.post(
+        "/token",
+        data=dict(
+            grant_type="refresh_token",
+            client_id=q["client_id"],
+            refresh_token=tokens["refresh_token"],
+            resource=auth.RESOURCE,
+        ),
+    ).json()
+    listing = client.post(auth.PATH, headers=_headers(refreshed), json=RPC)
+    names = {tool["name"] for tool in listing.json()["result"]["tools"]}
+    assert "shell" not in names
+    denied = _call(client, _headers(refreshed), "shell", {"command": "id"})
+    assert denied.json()["result"]["isError"] is True
+
+
+def test_capability_removal_takes_effect_within_cache_window(client, monkeypatch):
+    q, response, active = _login_wordpress(client, monkeypatch, role="contributor")
+    tokens = _tokens(client, q, response)
+    headers = _headers(tokens)
+    assert client.post(auth.PATH, headers=headers, json=RPC).status_code == 200
+    active["ok"] = False
+    for key in list(auth._admin_cache):
+        auth._admin_cache[key] = 0
+    assert client.post(auth.PATH, headers=headers, json=RPC).status_code == 403
+
+
+def test_contributor_is_never_internal_full_on_loopback():
+    from starlette.requests import Request
+
+    request = Request({
+        "type": "http",
+        "method": "POST",
+        "path": "/v1/mcp/triforce",
+        "headers": [],
+        "client": ("127.0.0.1", 1234),
+        "server": ("test", 80),
+        "scheme": "http",
+    })
+    request.state.mcp_auth_method = "dev_oauth"
+    request.state.mcp_auth_user = "contrib@example.org"
+    request.state.mcp_auth_role = "contributor"
+    request.state.mcp_auth_full_access = False
+    assert is_internal_full_request(request) is False
+    assert is_tool_allowed("shell", request, {"command": "id"}) is False
+    assert is_tool_allowed("current_time", request, {}) is True
+
+
+def test_path_traversal_symlink_and_secrets_are_blocked(tmp_path, monkeypatch):
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "README.md").write_text("hello contributor\n", encoding="utf-8")
+    secret = root / ".env"
+    secret.write_text("TOKEN=super-secret\n", encoding="utf-8")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("nope\n", encoding="utf-8")
+    (root / "link-out").symlink_to(outside)
+    (root / "link-secret").symlink_to(secret)
+    monkeypatch.setenv("TRIFORCE_CONTRIBUTOR_PROJECT_ROOTS", str(root))
+
+    allowed = contributor.resolve_contributor_path("README.md")
+    assert allowed == (root / "README.md").resolve()
+    with pytest.raises(ValueError):
+        contributor.resolve_contributor_path("../outside.txt")
+    with pytest.raises(ValueError):
+        contributor.resolve_contributor_path(str(root / "link-out"))
+    with pytest.raises(ValueError):
+        contributor.resolve_contributor_path(".env")
+    with pytest.raises(ValueError):
+        contributor.resolve_contributor_path(str(root / "link-secret"))
+
+    tree = contributor._tree(root, 2, 50)
+    dumped = json.dumps(tree)
+    assert "README.md" in dumped
+    assert ".env" not in dumped
+    assert "super-secret" not in dumped
+    search = contributor._search(root, "super-secret", regex=False, glob="*", max_results=20, case_sensitive=True)
+    assert search["count"] == 0
+    grep = contributor._search(root, "hello", regex=False, glob="*", max_results=20, case_sensitive=True)
+    assert grep["count"] == 1
+
+
+def test_unconfigured_roots_deny_file_reads(monkeypatch):
+    monkeypatch.delenv("TRIFORCE_CONTRIBUTOR_PROJECT_ROOTS", raising=False)
+    with pytest.raises(ValueError, match="not configured"):
+        contributor.resolve_contributor_path("README.md")
+
+
+def test_git_read_only_and_secret_diff_redaction(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    root.mkdir()
+    subprocess.run(["git", "init"], cwd=root, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "dev@example.org"], cwd=root, check=True)
+    subprocess.run(["git", "config", "user.name", "Dev"], cwd=root, check=True)
+    (root / "README.md").write_text("one\n", encoding="utf-8")
+    (root / ".env").write_text("TOKEN=leaked\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md", ".env"], cwd=root, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=root, check=True, capture_output=True)
+    (root / "README.md").write_text("two\n", encoding="utf-8")
+    (root / ".env").write_text("TOKEN=changed\n", encoding="utf-8")
+    monkeypatch.setenv("TRIFORCE_CONTRIBUTOR_PROJECT_ROOTS", str(root))
+
+    status = contributor.contributor_git({"path": str(root), "mode": "status"}, "git")
+    assert status["success"] is True
+    diff = contributor.contributor_git({"path": str(root), "mode": "diff"}, "git")
+    assert "TOKEN=changed" not in diff["output"]
+    assert "TOKEN=leaked" not in diff["output"]
+    with pytest.raises(PermissionError):
+        contributor.contributor_git({"path": str(root), "mode": "commit", "message": "x"}, "git")
+    assert contributor.contributor_tool_allowed("git_commit", {"message": "x"}) is False
+
+
+def test_contributor_wordpress_writes_cannot_publish(monkeypatch):
+    async def fake_api(method, endpoint, data=None):
+        if method == "GET" and endpoint.startswith("posts/9"):
+            return {"id": 9, "status": "publish", "type": "post"}
+        if method == "GET" and endpoint.startswith("posts/8"):
+            return {"id": 8, "status": "draft", "type": "post"}
+        if method == "POST" and endpoint == "pages":
+            assert data["status"] == "draft"
+            return {"id": 11, "status": "draft", "link": "https://example.invalid/?page_id=11"}
+        if method == "POST" and endpoint.startswith("posts/8"):
+            assert data.get("status") == "draft"
+            return {"id": 8, "status": "draft", "link": "https://example.invalid/?p=8"}
+        return {"error": "unexpected"}
+
+    monkeypatch.setattr("app.mcp.handlers_wordpress._wp_api", fake_api)
+
+    async def run():
+        with pytest.raises(PermissionError):
+            await contributor._contributor_update_draft({"post_id": 9, "title": "live"})
+        updated = await contributor._contributor_update_draft({"post_id": 8, "title": "draft", "status": "publish"})
+        assert updated["status"] == "draft"
+        created = await contributor.execute_contributor_tool(
+            "wp_create_page", {"title": "Page", "content": "Body", "status": "publish"}, None
+        )
+        assert created["success"] is True
+
+    import asyncio
+
+    asyncio.run(run())
+    assert contributor.contributor_tool_allowed("wp_create_page", {"status": "publish"}) is False
+    assert contributor.contributor_tool_allowed("wp_update_post", {"status": "publish"}) is False
+
+
+def test_contributor_audit_line_omits_arguments(client, monkeypatch, caplog):
+    q, response, _active = _login_wordpress(client, monkeypatch, role="contributor")
+    tokens = _tokens(client, q, response)
+    with caplog.at_level("INFO", logger="ailinux.mcp.contributor"):
+        _call(client, _headers(tokens), "shell", {"command": "id", "secret": "nope"})
+        _call(client, _headers(tokens), "current_time", {})
+    text = caplog.text
+    assert "contributor_tool user=contrib@example.org role=contributor tool=shell result=denied" in text
+    assert "tool=current_time result=allowed" in text
+    assert "command" not in text
+    assert "nope" not in text
+    assert tokens["access_token"] not in text
+
+
+def test_prompts_do_not_expose_data_to_contributors(client, monkeypatch):
+    q, response, _active = _login_wordpress(client, monkeypatch, role="contributor")
+    tokens = _tokens(client, q, response)
+    listed = client.post(
+        auth.PATH,
+        headers=_headers(tokens),
+        json={"jsonrpc": "2.0", "id": 1, "method": "prompts/list", "params": {}},
+    )
+    assert listed.json()["result"] == {"prompts": []}
+    fetched = client.post(
+        auth.PATH,
+        headers=_headers(tokens),
+        json={"jsonrpc": "2.0", "id": 2, "method": "prompts/get", "params": {"name": "x"}},
+    )
+    assert "error" in fetched.json()
+
+
+def test_unknown_stored_role_does_not_lock_owner():
+    assert contributor.resolve_grant_role(None, "owner") == "owner"
+    assert contributor.resolve_grant_role("mystery", "owner") == "owner"
+    assert contributor.resolve_grant_role("contributor", "owner") == "contributor"
+    assert contributor.resolve_grant_role("owner", "contributor") is None
+    assert contributor.resolve_grant_role("mystery", "contributor") is None
+
+
+def test_dev_token_is_not_full_access_on_workspace_endpoint(client, monkeypatch):
+    q, response, _active = _login_wordpress(client, monkeypatch, role="contributor")
+    tokens = _tokens(client, q, response)
+    reply = client.post("/v1/mcp", headers=_headers(tokens), json=RPC)
+    assert reply.status_code == 401

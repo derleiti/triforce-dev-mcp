@@ -424,7 +424,12 @@ def _maybe_block_write_tool(
     requested_tool_name: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """Block tools that are not allowed for the current MCP client."""
-    if request is None or is_tool_allowed(tool_name, request, arguments):
+    if request is not None and getattr(getattr(request, "state", None), "mcp_auth_role", None) == "contributor":
+        from app.services.dev_contributor import contributor_tool_allowed
+        requested = requested_tool_name or tool_name
+        if contributor_tool_allowed(requested, arguments) and is_tool_allowed(tool_name, request, arguments):
+            return None
+    elif request is None or is_tool_allowed(tool_name, request, arguments):
         return None
     payload = {
         "ok": False,
@@ -539,6 +544,13 @@ async def _call_mcp_method_handler(
         handler = MCP_HANDLERS.get(method)
         if handler is None:  # pragma: no cover - allowlist/handlers drift
             raise LookupError(method)
+        if getattr(getattr(request, "state", None), "mcp_auth_role", None) == "contributor":
+            if method in {"prompts/list", "prompts/get"}:
+                from app.services.dev_contributor import audit_contributor_tool
+                audit_contributor_tool(request, method, "denied")
+                if method == "prompts/list":
+                    return {"prompts": []}
+                raise ValueError("Prompts are not available for this MCP client")
         if method in {"initialize", "tools/list", "tools/call"}:
             return await handler(params, request=request)
         return await handler(params)
@@ -575,7 +587,7 @@ def _finish_tools_list(
         except Exception:
             pass
         filtered_tools.append(decorated)
-    if request is not None:
+    if request is not None and getattr(getattr(request, "state", None), "mcp_auth_role", None) != "contributor":
         try:
             from app.services.mcp_workspace_bridge import merge_workspace_tools
             filtered_tools = merge_workspace_tools(filtered_tools, request)
@@ -647,6 +659,14 @@ def _filter_tools_for_client(tools: List[Dict[str, Any]], request: Optional[Requ
     """Apply normal MCP authorization plus the claimed web-worker capability profile."""
     if request is None:
         return tools
+    try:
+        from app.services.dev_contributor import filter_contributor_tools, is_contributor_request
+        if is_contributor_request(request):
+            return filter_contributor_tools(tools)
+    except Exception:
+        state = getattr(request, "state", None)
+        if str(getattr(state, "mcp_auth_role", "") or "") == "contributor":
+            return []
     if is_public_guest(request):
         return filter_tools_for_external(tools, request=request)
     try:
@@ -2290,7 +2310,7 @@ async def handle_tools_list(params: Dict[str, Any], request: Optional[Request] =
     # Check if client wants legacy (v3) tools
     use_legacy = inventory in {"legacy", "v3"} or params.get("legacy", False) or params.get("v3", False)
     
-    if use_legacy and not is_public_guest(request):
+    if use_legacy and not is_public_guest(request) and getattr(getattr(request, "state", None), "mcp_auth_role", None) != "contributor":
         # Return all 134 tools from v3 for backwards compatibility
         tools = registry_v3_get_all_tools()
         for tool in tools:
@@ -2332,6 +2352,8 @@ async def handle_tools_list(params: Dict[str, Any], request: Optional[Request] =
             result["inventories"] = {
                 name: group for name, group in permitted.items() if group["count"]
             }
+        elif getattr(getattr(request, "state", None), "mcp_auth_role", None) == "contributor":
+            result["inventories"] = get_inventory_catalog(result["tools"])
         else:
             result["inventories"] = get_inventory_catalog(canonical_tools)
         result["selected_inventory"] = inventory
@@ -3117,7 +3139,8 @@ async def handle_tools_call(params: Dict[str, Any], request: Optional[Request] =
             is_error=True,
         )
 
-    if request is not None and tool_name:
+    contributor = getattr(getattr(request, "state", None), "mcp_auth_role", None) == "contributor"
+    if request is not None and tool_name and not contributor:
         from app.services.mcp_workspace_bridge import call_workspace_tool, should_route_tool_locally
         if should_route_tool_locally(request, str(tool_name)):
             local_result = await call_workspace_tool(
@@ -3137,7 +3160,42 @@ async def handle_tools_call(params: Dict[str, Any], request: Optional[Request] =
 
     blocked = _maybe_block_write_tool(tool_name, arguments, request, requested_tool_name)
     if blocked is not None:
+        if contributor:
+            from app.services.dev_contributor import audit_contributor_tool
+            audit_contributor_tool(request, str(requested_tool_name or tool_name), "denied")
         return blocked
+    if contributor:
+        from app.services.dev_contributor import (
+            FILE_TOOLS,
+            audit_contributor_tool,
+            canonical_contributor_tool,
+            execute_contributor_tool,
+        )
+        canonical = canonical_contributor_tool(requested_tool_name or tool_name)
+        try:
+            sandboxed = await execute_contributor_tool(
+                str(requested_tool_name or tool_name),
+                arguments if isinstance(arguments, dict) else {},
+                request,
+            )
+            if sandboxed is not None:
+                audit_contributor_tool(request, canonical, "allowed")
+                return _build_tool_result(sandboxed)
+        except PermissionError:
+            audit_contributor_tool(request, canonical, "denied")
+            return _build_tool_result(
+                {"ok": False, "error": "Tool is not allowed for this MCP client", "code": "MCP_TOOL_FORBIDDEN"},
+                is_error=True,
+            )
+        except Exception as exc:
+            audit_contributor_tool(request, canonical, "error")
+            return _build_tool_result({"error": str(exc), "tool_name": canonical}, is_error=True)
+        if canonical in FILE_TOOLS:
+            audit_contributor_tool(request, canonical, "denied")
+            return _build_tool_result(
+                {"ok": False, "error": "Tool is not allowed for this MCP client", "code": "MCP_TOOL_FORBIDDEN"},
+                is_error=True,
+            )
     if is_public_guest(request):
         return await _call_guest_server_tool(canonical_guest_tool(tool_name), arguments, request)
 
@@ -3279,20 +3337,32 @@ async def handle_tools_call(params: Dict[str, Any], request: Optional[Request] =
             else:
                 v4_result = await call_v4_tool(tool_name, arguments)
             if v4_result is not None:
+                if contributor:
+                    from app.services.dev_contributor import audit_contributor_tool
+                    audit_contributor_tool(request, str(tool_name), "allowed")
                 return _build_tool_result(
                     _tag_execution_target(v4_result, tool_name, "server")
                 )
         except Exception as e:
             mcp_logger.error(f"v4 handler failed for {tool_name}: {e}")
+            if contributor:
+                from app.services.dev_contributor import audit_contributor_tool
+                audit_contributor_tool(request, str(tool_name), "error")
             return _build_tool_result(
                 {"error": str(e), "tool_name": tool_name, "source": "v4"},
                 is_error=True,
             )
 
     if not handler:
+        if contributor:
+            from app.services.dev_contributor import audit_contributor_tool
+            audit_contributor_tool(request, str(requested_tool_name or tool_name), "denied")
         raise ValueError(f"Unknown tool: {tool_name}")
 
     result = await _call_tool_handler(handler, arguments, request)
+    if contributor:
+        from app.services.dev_contributor import audit_contributor_tool
+        audit_contributor_tool(request, str(tool_name), "allowed")
     return _build_tool_result(_tag_execution_target(result, tool_name, "server"))
 
 

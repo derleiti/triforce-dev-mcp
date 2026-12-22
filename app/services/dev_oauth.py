@@ -43,23 +43,57 @@ async def wordpress(action, payload):
 _admin_cache = {}
 
 
-async def check_admin(identity):
-    if identity["provider"] == "wordpress":
+def _cached_role(key):
+    cached = _admin_cache.get(key)
+    if isinstance(cached, tuple) and len(cached) == 2:
+        expires, role = cached
+        if expires > time.time() and role in ("owner", "contributor"):
+            return role
+        return None
+    if isinstance(cached, (int, float)) and cached > time.time():
+        return "owner"
+    return None
+
+
+def wordpress_role(result, fallback="owner"):
+    """Old plugins omit role; a successful check then still means owner."""
+    role = result.get("role") if isinstance(result, dict) else None
+    if role in ("owner", "contributor"):
+        return role
+    if role in (None, ""):
+        return fallback
+    raise HTTPException(403, "WordPress-Zugriff verweigert")
+
+
+async def check_access(identity):
+    """Return the live Dev role after the short positive cache window."""
+    if identity.get("provider") == "google":
+        if identity.get("email") == OWNER and set(identity) <= {"provider", "email", "role"}:
+            return "owner"
+        raise HTTPException(403, "Keine Berechtigung")
+    if identity.get("provider") == "wordpress":
         # Positive-only 30s cache (Entry 341 / Mistral C): errors and 403
         # are never cached, so revocation propagates within ADMIN_CACHE_TTL.
         key = digest(identity["ticket"] + ":" + str(identity["uid"]))
-        if _admin_cache.get(key, 0) > time.time():
-            return
+        cached = _cached_role(key)
+        if cached:
+            return cached
         try:
             result = await wordpress("check", {"ticket": identity["ticket"]})
             if result["uid"] != identity["uid"]:
                 raise HTTPException(403, "WordPress-Zugriff verweigert")
+            role = wordpress_role(result)
         except HTTPException:
             _admin_cache.pop(key, None)
             raise
-        _admin_cache[key] = time.time() + ADMIN_CACHE_TTL
-    elif identity != {"provider": "google", "email": OWNER}:
-        raise HTTPException(403, "Keine Berechtigung")
+        _admin_cache[key] = (time.time() + ADMIN_CACHE_TTL, role)
+        return role
+    raise HTTPException(403, "Keine Berechtigung")
+
+
+async def check_admin(identity):
+    if await check_access(identity) != "owner":
+        raise HTTPException(403, "WordPress-Zugriff verweigert")
 
 
 OWNER = "admin@ailinux.me"
@@ -172,7 +206,7 @@ async def exchange(form):
     if row:
         data = json.loads(row[0])
         try:
-            await check_admin(data["identity"])
+            await check_access(data["identity"])
         except HTTPException:
             # Entry 341: a valid grant whose WP proof is stale used to
             # 403 here before any outcome log, hiding which client is
@@ -253,11 +287,14 @@ def _exchange(form):
             )
         if "resource" not in form:
             log_missing_resource("token", data["client_id"])
+        stored_role = data.get("role") or (data.get("identity") or {}).get("role")
         identity = {
             "client_id": data["client_id"],
             "identity": data["identity"],
             "aud": RESOURCE,
         }
+        if stored_role:
+            identity["role"] = stored_role
         result = {
             "token_type": "Bearer",
             "scope": "mcp",
@@ -302,11 +339,18 @@ async def authenticate(request):
                     },
                 )
             identity = grant["identity"]
-            await check_admin(identity)
+            live_role = await check_access(identity)
+            from .dev_contributor import resolve_grant_role
+
+            stored_role = grant.get("role") or identity.get("role")
+            role = resolve_grant_role(stored_role, live_role)
+            if role not in ("owner", "contributor"):
+                raise HTTPException(403, "WordPress-Zugriff verweigert")
             request.state.mcp_auth_user = identity["email"]
             request.state.mcp_auth_method = "dev_oauth"
             request.state.mcp_auth_client_id = grant["client_id"]
-            request.state.mcp_auth_full_access = True
+            request.state.mcp_auth_role = role
+            request.state.mcp_auth_full_access = role == "owner"
             return identity["email"]
     raise HTTPException(
         401,

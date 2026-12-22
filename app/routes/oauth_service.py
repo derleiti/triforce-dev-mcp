@@ -244,7 +244,7 @@ async def authorize(request: Request):
         '<p><a class="action" href="https://ailinux.me/wp-admin/admin-post.php'
         f'?action=triforce_owner&amp;state={nonce}">Mit Google über AILinuX anmelden</a></p>'
         '<p>Google-Anmeldung läuft über WordPress (Site Kit auf ailinux.me). '
-        'Freigegeben wird danach nur ein WordPress-Administrator.</p>'
+        'Freigegeben wird danach ein WordPress-Administrator oder ein Konto mit der Fähigkeit triforce_contributor.</p>'
     )
     return bind(
         page(
@@ -326,25 +326,35 @@ async def login(provider: str, request: Request):
             uid=result["uid"],
             email=result["email"],
             ticket=result["ticket"],
+            role=auth.wordpress_role(result),
         )
     elif provider == "google":
         identity = await run_in_threadpool(
             google_identity, form.get("credential", ""), nonce
         )
+        identity["role"] = "owner"
     else:
         raise HTTPException(400, "Unknown provider")
     csrf = secrets.token_urlsafe(32)
     with auth.transaction() as db:
         cookie = auth.save(
-            db, "consent", dict(**pending, identity=identity, csrf=csrf), 300
+            db, "consent", dict(**pending, identity=identity, csrf=csrf, role=identity.get("role")), 300
         )
+    contributor = identity.get("role") == "contributor"
+    warning = (
+        "Dieser KI-Anbieter erhält eingeschränkten Contributor-Zugriff: Website-Inhalte als Entwürfe, Lesen konfigurierter Projekte sowie Suche, Crawl, Chat und Modelle. Shell, Serververwaltung, Geheimnisse, Veröffentlichung und Löschen bleiben gesperrt. Nur freigeben, wenn du diese Verbindung selbst gestartet hast."
+        if contributor
+        else "Dieser KI-Anbieter erhält erneuerbaren Vollzugriff auf TriForce, einschließlich Shell, Dateien und Serververwaltung. Nur freigeben, wenn du diese Verbindung selbst gestartet hast."
+    )
+    allow_label = "Eingeschränkten Zugriff erlauben" if contributor else "Vollzugriff erlauben"
+    heading = "Contributor-Zugriff erlauben?" if contributor else "Dev-Zugriff erlauben?"
     return bind(
-        page(f"""<small>{escape(identity["email"])}</small><h1>Dev-Zugriff erlauben?</h1>
+        page(f"""<small>{escape(identity["email"])}</small><h1>{heading}</h1>
         <p>Client{(" " + escape(pending["client_name"])) if pending.get("client_name") else ""} <code>{escape(pending["client_id"])}</code></p>
         <p>Empfänger <code>{escape(pending["redirect_uri"])}</code></p>
-        <p>Dieser KI-Anbieter erhält erneuerbaren Vollzugriff auf TriForce, einschließlich Shell, Dateien und Serververwaltung. Nur freigeben, wenn du diese Verbindung selbst gestartet hast.</p>
+        <p>{warning}</p>
         <form method="post" action="/consent"><input type="hidden" name="csrf" value="{csrf}">
-        <button name="choice" value="deny">Ablehnen</button> <button name="choice" value="allow">Vollzugriff erlauben</button></form>"""),
+        <button name="choice" value="deny">Ablehnen</button> <button name="choice" value="allow">{allow_label}</button></form>"""),
         cookie,
     )
 

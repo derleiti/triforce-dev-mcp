@@ -95,7 +95,7 @@ def test_wp_check_failed_logged_grant_not_consumed(caplog, monkeypatch):
     state={"ok":False}
     async def fake_check_admin(identity):
         if not state["ok"]: raise HTTPException(403,"WordPress-Zugriff verweigert")
-    monkeypatch.setattr(auth,"check_admin",fake_check_admin)
+    monkeypatch.setattr(auth,"check_access",fake_check_admin)
     form=dict(grant_type="refresh_token",refresh_token=first["refresh_token"],client_id="tf-test",resource=auth.RESOURCE)
     with caplog.at_level(logging.WARNING,logger="ailinux.oauth"):
         with pytest.raises(HTTPException) as exc: asyncio.run(auth.exchange(form))
