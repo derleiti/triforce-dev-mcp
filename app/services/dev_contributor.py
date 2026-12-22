@@ -7,10 +7,14 @@ project roots and never return secret files.
 """
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import os
 import re
 import subprocess
+import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -55,6 +59,13 @@ GIT_MODE_ALIASES = {
 GIT_WRITE_ALIASES = frozenset({"git_commit"})
 DRAFT_STATUSES = frozenset({"draft", "pending", "auto-draft"})
 CONTRIBUTOR_ROOTS_ENV = "TRIFORCE_CONTRIBUTOR_PROJECT_ROOTS"
+SEARCH_TIMEOUT_SECONDS = 2.0
+SEARCH_MAX_FILES = 400
+SEARCH_MAX_BYTES = 8_000_000
+SEARCH_MAX_QUERY = 200
+SEARCH_MAX_LINE = 4_000
+WALK_TIMEOUT_SECONDS = 3.0
+GIT_TIMEOUT_SECONDS = 15
 
 _TOOL_ALIASES = {
     "codebase_file": "code_read",
@@ -203,6 +214,44 @@ def _blocked_component(part: str) -> bool:
     return False
 
 
+def _checked_user_path(raw: Any, *, field: str) -> str:
+    if not isinstance(raw, str) or not raw:
+        raise ValueError(f"{field} is required")
+    if "\x00" in raw or "\0" in raw or any(ord(char) < 32 for char in raw):
+        raise ValueError(f"invalid {field}")
+    return raw
+
+
+def _root_prefix(root: Path) -> str:
+    root_s = os.path.normpath(str(root))
+    return root_s if root_s.endswith(os.sep) else root_s + os.sep
+
+
+def _contained_normpath(raw: str, roots: Tuple[Path, ...], base: Optional[Path]) -> str:
+    """Return a normalized path that stays inside configured roots.
+
+    ``normpath`` plus a root-prefix check is the sanitizer used before any
+    filesystem access, including ``Path()`` construction.
+    """
+    expanded = os.path.expanduser(raw)
+    normalized = os.path.normpath(expanded)
+    if ".." in Path(normalized).parts:
+        raise ValueError("invalid path")
+    candidates: List[str] = []
+    if os.path.isabs(normalized):
+        candidates.append(normalized)
+    else:
+        bases = (base,) if base is not None else roots
+        for root in bases:
+            candidates.append(os.path.normpath(os.path.join(str(root), normalized)))
+    for candidate in candidates:
+        for root in roots:
+            root_s = os.path.normpath(str(root))
+            if candidate == root_s or candidate.startswith(_root_prefix(root)):
+                return candidate
+    raise ValueError("path is outside contributor project roots")
+
+
 def resolve_contributor_path(
     path_value: Any,
     *,
@@ -216,20 +265,14 @@ def resolve_contributor_path(
         raise ValueError("Contributor project roots are not configured")
     if path_value in (None, ""):
         path_value = "."
-    if not isinstance(path_value, str):
-        raise ValueError("path is required")
-    if "\x00" in path_value or "\0" in path_value:
-        raise ValueError("invalid path")
+    path_value = _checked_user_path(path_value, field="path")
 
     base = None
     if root_value not in (None, ""):
-        if not isinstance(root_value, str) or "\x00" in root_value:
-            raise ValueError("invalid root")
-        root_candidate = Path(root_value).expanduser()
-        if not root_candidate.is_absolute():
-            root_candidate = roots[0] / root_candidate
+        root_value = _checked_user_path(root_value, field="root")
+        contained_root = _contained_normpath(root_value, roots, roots[0] if len(roots) == 1 else None)
         try:
-            base = root_candidate.resolve(strict=True)
+            base = Path(contained_root).resolve(strict=True)
         except (OSError, RuntimeError) as exc:
             raise ValueError("root is not available") from exc
         if not any(_is_relative_to(base, root) for root in roots):
@@ -237,11 +280,14 @@ def resolve_contributor_path(
     elif len(roots) == 1:
         base = roots[0]
 
-    candidate = Path(path_value).expanduser()
-    if not candidate.is_absolute():
-        if base is None:
-            raise ValueError("path must be inside a configured contributor project root")
-        candidate = base / candidate
+    # Path() is constructed only from the already contained normalized string.
+    contained = _contained_normpath(path_value, roots, base)
+    if not any(
+        contained == os.path.normpath(str(root)) or contained.startswith(_root_prefix(root))
+        for root in roots
+    ):
+        raise ValueError("path is outside contributor project roots")
+    candidate = Path(contained)
     try:
         resolved = candidate.resolve(strict=must_exist)
     except FileNotFoundError as exc:
@@ -371,31 +417,108 @@ def _search(
     glob: str,
     max_results: int,
     case_sensitive: bool,
+    deadline: Optional[float] = None,
 ) -> Dict[str, Any]:
+    if not isinstance(query, str) or not query or len(query) > SEARCH_MAX_QUERY:
+        raise ValueError("Invalid search query")
     flags = 0 if case_sensitive else re.IGNORECASE
     expression = query if regex else re.escape(query)
     try:
         pattern = re.compile(expression, flags)
     except re.error as exc:
         raise ValueError("Invalid regex") from exc
-    files = [path] if path.is_file() else list(_iter_safe_files(path))
+    stop_at = deadline if deadline is not None else time.monotonic() + SEARCH_TIMEOUT_SECONDS
+    files = [path] if path.is_file() else _iter_safe_files(path)
     results = []
+    scanned_files = 0
+    scanned_bytes = 0
+    truncated = False
     for source in files:
+        if time.monotonic() >= stop_at or scanned_files >= SEARCH_MAX_FILES or scanned_bytes >= SEARCH_MAX_BYTES:
+            truncated = True
+            break
         if glob and glob != "*" and not Path(source.name).match(glob):
             continue
         try:
-            if source.stat().st_size > 2_000_000:
+            size = source.stat().st_size
+            if size > 2_000_000:
                 continue
+            scanned_files += 1
+            scanned_bytes += size
             lines = source.read_text(encoding="utf-8").splitlines()
         except (OSError, UnicodeDecodeError):
             continue
         for index, line in enumerate(lines, start=1):
-            if not pattern.search(line):
+            if time.monotonic() >= stop_at:
+                truncated = True
+                break
+            sample = line[:SEARCH_MAX_LINE]
+            if not pattern.search(sample):
                 continue
-            results.append({"file": str(source), "line": index, "match": line.strip()})
+            results.append({"file": str(source), "line": index, "match": sample.strip()})
             if len(results) >= max_results:
-                return {"query": query, "results": results, "count": len(results), "truncated": True}
-    return {"query": query, "results": results, "count": len(results), "truncated": False}
+                return {
+                    "query": query,
+                    "results": results,
+                    "count": len(results),
+                    "truncated": True,
+                    "scanned_files": scanned_files,
+                }
+        if truncated:
+            break
+    return {
+        "query": query,
+        "results": results,
+        "count": len(results),
+        "truncated": truncated,
+        "scanned_files": scanned_files,
+    }
+
+
+def run_bounded_search(
+    path: str,
+    query: str,
+    *,
+    regex: bool,
+    glob: str,
+    max_results: int,
+    case_sensitive: bool,
+) -> Dict[str, Any]:
+    """Run contributor search in a subprocess so a bad regex cannot stall the GIL."""
+    payload = {
+        "path": path,
+        "query": query,
+        "regex": regex,
+        "glob": glob,
+        "max_results": max_results,
+        "case_sensitive": case_sensitive,
+        "roots": os.environ.get(CONTRIBUTOR_ROOTS_ENV, ""),
+    }
+    try:
+        completed = subprocess.run(
+            [sys.executable, "-m", "app.services.dev_contributor"],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            timeout=SEARCH_TIMEOUT_SECONDS,
+            check=False,
+            env={**os.environ, "PYTHONPATH": os.pathsep.join(
+                [p for p in [os.environ.get("PYTHONPATH", ""), str(Path(__file__).resolve().parents[2])] if p]
+            )},
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError("contributor search exceeded the time limit") from exc
+    if completed.returncode != 0:
+        raise ValueError("contributor search failed")
+    try:
+        result = json.loads(completed.stdout or "{}")
+    except ValueError as exc:
+        raise ValueError("contributor search failed") from exc
+    if not isinstance(result, dict):
+        raise ValueError("contributor search failed")
+    if result.get("error"):
+        raise ValueError(str(result["error"]))
+    return result
 
 
 def _git_repo(arguments: Dict[str, Any]) -> Path:
@@ -416,55 +539,149 @@ def _git_repo(arguments: Dict[str, Any]) -> Path:
     raise ValueError("git path is not a repository inside contributor roots")
 
 
-def _redact_git_output(output: str) -> str:
-    kept = []
-    skipping = False
-    for line in (output or "").splitlines():
-        lowered = line.lower()
-        if line.startswith("diff --git "):
-            skipping = any(
-                token in lowered
-                for token in ("/.env", "a/.env", "b/.env", ".pem", "credentials", "id_rsa", "id_ed25519", ".git/")
-            )
-        if skipping:
-            continue
-        if any(marker in lowered for marker in ("/.git/config", "wp-config.php")):
-            continue
-        kept.append(line)
-    return "\n".join(kept)
+def _git_env() -> Dict[str, str]:
+    env = os.environ.copy()
+    env.update({
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+        "GIT_ATTR_NOSYSTEM": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_PAGER": "cat",
+        "PAGER": "cat",
+        "GIT_OPTIONAL_LOCKS": "0",
+    })
+    return env
 
 
-def _run_git(repo: Path, args: Sequence[str]) -> Dict[str, Any]:
-    command = ["git", "-C", str(repo), *args]
+_GIT_SAFE_CONFIG = [
+    "-c", "core.pager=cat",
+    "-c", "core.fsmonitor=false",
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "diff.external=",
+    "-c", "interactive.diffFilter=",
+]
+
+
+def _run_git(repo: Path, args: Sequence[str], *, text: bool = True) -> Dict[str, Any]:
+    command = ["git", "--no-pager", "-C", str(repo), *_GIT_SAFE_CONFIG, *args]
     try:
         completed = subprocess.run(
             command,
             shell=False,
             check=False,
             capture_output=True,
-            text=True,
-            timeout=30,
-            env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"},
+            text=text,
+            timeout=GIT_TIMEOUT_SECONDS,
+            env=_git_env(),
         )
     except subprocess.TimeoutExpired:
-        return {"success": False, "error": "git timed out", "output": ""}
-    output = completed.stdout or completed.stderr
+        return {"success": False, "error": "git timed out", "output": "", "raw": b""}
+    stdout = completed.stdout if text else completed.stdout
+    stderr = completed.stderr if text else completed.stderr
+    output = stdout or stderr or ("" if text else b"")
     return {
         "success": completed.returncode == 0,
         "exit_code": completed.returncode,
-        "output": _redact_git_output(output),
+        "output": output if text else (stdout.decode("utf-8", "replace") if isinstance(stdout, bytes) else stdout),
+        "raw": stdout if not text else (stdout.encode("utf-8", "surrogateescape") if isinstance(stdout, str) else stdout),
     }
 
 
-_DIFF_EXCLUDES = [
-    ".",
-    ":(exclude,glob)**/.env",
-    ":(exclude,glob)**/.env.*",
-    ":(exclude,glob)**/*.pem",
-    ":(exclude,glob)**/*.key",
-    ":(exclude,glob)**/credentials*",
-    ":(exclude,glob)**/.git/**",
-]
+def contributor_git_path_blocked(repo: Path, relative: str) -> bool:
+    """Apply the same secret/blocked-component policy used for file reads."""
+    if not isinstance(relative, str) or not relative or "\x00" in relative:
+        return True
+    relative = relative.replace("\\", "/")
+    if relative.startswith("/") or ".." in Path(relative).parts:
+        return True
+    for part in Path(relative).parts:
+        if part in {"/", ""}:
+            continue
+        if _blocked_component(part):
+            return True
+    candidate = repo / relative
+    try:
+        resolved = candidate.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return True
+    roots = contributor_project_roots()
+    if not any(_is_relative_to(resolved, root) or resolved == root for root in roots):
+        return True
+    return is_secret_path(candidate) or is_secret_path(resolved)
+
+
+def _parse_name_status_z(raw: bytes) -> List[Tuple[str, ...]]:
+    if not raw:
+        return []
+    parts = raw.split(b"\0")
+    if parts and parts[-1] == b"":
+        parts = parts[:-1]
+    records: List[Tuple[str, ...]] = []
+    index = 0
+    while index < len(parts):
+        status = parts[index].decode("utf-8", "surrogateescape")
+        if not status:
+            raise ValueError("git path listing could not be parsed")
+        code = status[0]
+        if code in {"R", "C"}:
+            if index + 2 >= len(parts):
+                raise ValueError("git path listing could not be parsed")
+            old = parts[index + 1].decode("utf-8", "surrogateescape")
+            new = parts[index + 2].decode("utf-8", "surrogateescape")
+            records.append((status, old, new))
+            index += 3
+            continue
+        if index + 1 >= len(parts):
+            raise ValueError("git path listing could not be parsed")
+        path = parts[index + 1].decode("utf-8", "surrogateescape")
+        records.append((status, path))
+        index += 2
+    return records
+
+
+def _safe_git_paths(repo: Path, records: List[Tuple[str, ...]]) -> List[str]:
+    allowed: List[str] = []
+    for record in records:
+        paths = record[1:]
+        if any(contributor_git_path_blocked(repo, path) for path in paths):
+            continue
+        allowed.extend(paths)
+    # Preserve order, drop duplicates from rename pairs.
+    seen = set()
+    unique = []
+    for path in allowed:
+        if path not in seen:
+            unique.append(path)
+            seen.add(path)
+    return unique
+
+
+def _filter_porcelain_z(repo: Path, raw: bytes) -> str:
+    kept = []
+    parts = raw.split(b"\0")
+    index = 0
+    while index < len(parts):
+        item = parts[index]
+        index += 1
+        if not item:
+            continue
+        line = item.decode("utf-8", "surrogateescape")
+        if line.startswith("##"):
+            kept.append(line)
+            continue
+        path = line[3:] if len(line) > 3 else line
+        extra = None
+        if line[:1] in {"R", "C"} or (len(line) > 1 and line[1] in {"R", "C"}):
+            if index < len(parts) and parts[index]:
+                extra = parts[index].decode("utf-8", "surrogateescape")
+                index += 1
+        blocked = contributor_git_path_blocked(repo, path)
+        if extra and contributor_git_path_blocked(repo, extra):
+            blocked = True
+        if not blocked:
+            kept.append(line if extra is None else f"{line} -> {extra}")
+    return "\n".join(kept)
 
 
 def contributor_git(arguments: Dict[str, Any], requested_name: str) -> Dict[str, Any]:
@@ -475,15 +692,58 @@ def contributor_git(arguments: Dict[str, Any], requested_name: str) -> Dict[str,
         raise PermissionError("git mode is not allowed for contributors")
     repo = _git_repo(arguments)
     if mode == "status":
-        result = _run_git(repo, ["status", "--short", "--branch"])
+        listing = _run_git(repo, ["status", "--porcelain", "-z", "--branch"], text=False)
+        if not listing.get("success"):
+            result = listing
+        else:
+            result = {
+                "success": True,
+                "exit_code": 0,
+                "output": _filter_porcelain_z(repo, listing.get("raw") or b""),
+            }
     elif mode == "branch":
         result = _run_git(repo, ["branch", "-a"])
     elif mode == "log":
-        result = _run_git(repo, ["log", "--oneline", "-20", "--", *_DIFF_EXCLUDES])
+        listing = _run_git(repo, ["log", "--name-only", "-z", "--pretty=format:", "-20"], text=False)
+        if not listing.get("success"):
+            result = listing
+        else:
+            raw = listing.get("raw") or b""
+            names = [item.decode("utf-8", "surrogateescape") for item in raw.split(b"\0") if item]
+            if any(contributor_git_path_blocked(repo, name) for name in names):
+                safe = [name for name in names if not contributor_git_path_blocked(repo, name)]
+                if not safe:
+                    result = {"success": True, "exit_code": 0, "output": ""}
+                else:
+                    result = _run_git(repo, ["log", "--oneline", "-20", "--", *safe])
+            else:
+                result = _run_git(repo, ["log", "--oneline", "-20"])
     else:
-        result = _run_git(repo, ["diff", "--", *_DIFF_EXCLUDES])
+        listing = _run_git(repo, ["diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z"], text=False)
+        if not listing.get("success"):
+            result = {"success": False, "error": "git diff listing failed", "output": ""}
+        else:
+            try:
+                records = _parse_name_status_z(listing.get("raw") or b"")
+            except ValueError:
+                return {
+                    "mode": mode,
+                    "path": str(repo),
+                    "success": False,
+                    "error": "git diff path listing could not be parsed",
+                    "output": "",
+                }
+            safe_paths = _safe_git_paths(repo, records)
+            if not safe_paths:
+                result = {"success": True, "exit_code": 0, "output": ""}
+            else:
+                result = _run_git(
+                    repo,
+                    ["diff", "--no-ext-diff", "--no-textconv", "--", *safe_paths],
+                )
     result["mode"] = mode
     result["path"] = str(repo)
+    result.pop("raw", None)
     return result
 
 
@@ -503,29 +763,43 @@ async def execute_contributor_tool(
             allow_directory=action in {"list", "find", "size"},
         )
         if canonical == "file_read" and action == "list":
-            return _tree(target, 1, 200)
+            return await asyncio.wait_for(asyncio.to_thread(_tree, target, 1, 200), WALK_TIMEOUT_SECONDS)
         if canonical == "file_read" and action == "find":
             pattern = str(args.get("pattern") or "*")
-            files = [str(path) for path in _iter_safe_files(target if target.is_dir() else target.parent) if path.match(pattern) or Path(path.name).match(pattern)]
-            return {"action": action, "path": str(target), "files": files[:50]}
+
+            def _find() -> Dict[str, Any]:
+                files = [
+                    str(path)
+                    for path in _iter_safe_files(target if target.is_dir() else target.parent)
+                    if path.match(pattern) or Path(path.name).match(pattern)
+                ]
+                return {"action": action, "path": str(target), "files": files[:50]}
+
+            return await asyncio.wait_for(asyncio.to_thread(_find), WALK_TIMEOUT_SECONDS)
         if canonical == "file_read" and action == "size":
-            size = target.stat().st_size if target.is_file() else sum(p.stat().st_size for p in _iter_safe_files(target))
-            return {"action": action, "path": str(target), "size": size}
+            def _size() -> Dict[str, Any]:
+                size = target.stat().st_size if target.is_file() else sum(
+                    p.stat().st_size for p in _iter_safe_files(target)
+                )
+                return {"action": action, "path": str(target), "size": size}
+
+            return await asyncio.wait_for(asyncio.to_thread(_size), WALK_TIMEOUT_SECONDS)
         if not target.is_file():
             raise ValueError("path must be a file")
-        return _read_text_file(target, args.get("start_line"), args.get("end_line"))
+        return await asyncio.to_thread(_read_text_file, target, args.get("start_line"), args.get("end_line"))
     if canonical in {"code_tree", "file_tree"}:
         target = resolve_contributor_path(args.get("path") or ".", root_value=args.get("root"))
         depth = max(1, min(8, int(args.get("depth") or args.get("max_depth") or 3)))
         max_entries = max(1, min(1000, int(args.get("max_entries") or 200)))
-        return _tree(target, depth, max_entries)
+        return await asyncio.wait_for(asyncio.to_thread(_tree, target, depth, max_entries), WALK_TIMEOUT_SECONDS)
     if canonical in {"code_search", "code_grep"}:
         query = args.get("query") or args.get("pattern")
         if not isinstance(query, str) or not query:
             raise ValueError("query is required")
         target = resolve_contributor_path(args.get("path") or ".", root_value=args.get("root"))
-        return _search(
-            target,
+        return await asyncio.to_thread(
+            run_bounded_search,
+            str(target),
             query,
             regex=bool(args.get("regex", canonical == "code_grep")),
             glob=str(args.get("file_pattern") or args.get("glob") or "*"),
@@ -533,7 +807,7 @@ async def execute_contributor_tool(
             case_sensitive=bool(args.get("case_sensitive")),
         )
     if canonical == "git":
-        return contributor_git(args, str(name))
+        return await asyncio.to_thread(contributor_git, args, str(name))
     if canonical == "wp_create_page":
         from app.mcp.handlers_wordpress import handle_wp_create_page
 
@@ -603,3 +877,29 @@ def filter_contributor_tools(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]
         filtered.append(cloned)
         seen.add(canonical)
     return filtered
+
+
+def _search_worker_main() -> int:
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+        roots = str(payload.get("roots") or "")
+        if roots:
+            os.environ[CONTRIBUTOR_ROOTS_ENV] = roots
+        target = resolve_contributor_path(str(payload.get("path") or "."))
+        result = _search(
+            target,
+            str(payload.get("query") or ""),
+            regex=bool(payload.get("regex")),
+            glob=str(payload.get("glob") or "*"),
+            max_results=max(1, min(int(payload.get("max_results") or 50), 100)),
+            case_sensitive=bool(payload.get("case_sensitive")),
+        )
+        json.dump(result, sys.stdout)
+        return 0
+    except Exception as exc:
+        json.dump({"error": str(exc)}, sys.stdout)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(_search_worker_main())

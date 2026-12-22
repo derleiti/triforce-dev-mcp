@@ -23,13 +23,13 @@ Contributor file, code and git reads are denied until roots are configured:
 TRIFORCE_CONTRIBUTOR_PROJECT_ROOTS=/home/zombie/workspace/triforce:/home/zombie/workspace/ai-coder
 ```
 
-Paths are resolved with symlinks and `..`. Secret files such as `.env`, keys, credential stores and `.git` internals stay blocked even inside an allowed root. Search, tree, grep, diff and log skip those files.
+Paths are resolved with symlinks and `..`. User paths are normalized and checked against the configured roots before `Path()` is constructed; a later resolve still rejects symlink escapes. Secret files such as `.env`, `wp-config.php`, keys, credential stores and `.git` internals stay blocked even inside an allowed root. Search, tree, grep, status, diff and log apply that same policy to every path, including renames.
 
 ## Allowed contributor tools
 
 `wp_list_posts`, `wp_list_drafts`, `wp_create_draft`, `wp_create_page`, `wp_update_post`, `code_read`, `code_tree`, `code_search`, `code_grep`, `file_read`, `file_tree`, `git` (status, diff, log, branch listing), `search`, `crawl`, `chat`, `models`, `current_time`.
 
-`wp_create_page` always creates a draft. `wp_update_post` can change only draft or pending posts/pages and cannot publish them. `wp_publish_post` and `wp_delete_post` are denied. Crawl uses the existing SSRF checks and cannot open private networks for contributors.
+`wp_create_page` always creates a draft. `wp_update_post` can change only draft or pending posts/pages and cannot publish them. `wp_publish_post` and `wp_delete_post` are denied. Crawl uses the existing SSRF checks and cannot open private networks for contributors. Contributor search and grep run in a subprocess with a time limit, file/byte budgets and a query-length cap, so a catastrophic regular expression cannot stall the API event loop. Git calls disable pagers, fsmonitor, hooks, external diff and textconv.
 
 ## Deployment order
 

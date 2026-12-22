@@ -313,6 +313,8 @@ def test_path_traversal_symlink_and_secrets_are_blocked(tmp_path, monkeypatch):
     assert search["count"] == 0
     grep = contributor._search(root, "hello", regex=False, glob="*", max_results=20, case_sensitive=True)
     assert grep["count"] == 1
+    regex_hit = contributor._search(root, "hello.*", regex=True, glob="*", max_results=20, case_sensitive=True)
+    assert regex_hit["count"] == 1
 
 
 def test_unconfigured_roots_deny_file_reads(monkeypatch):
@@ -329,17 +331,26 @@ def test_git_read_only_and_secret_diff_redaction(tmp_path, monkeypatch):
     subprocess.run(["git", "config", "user.name", "Dev"], cwd=root, check=True)
     (root / "README.md").write_text("one\n", encoding="utf-8")
     (root / ".env").write_text("TOKEN=leaked\n", encoding="utf-8")
-    subprocess.run(["git", "add", "README.md", ".env"], cwd=root, check=True, capture_output=True)
+    (root / "wp-config.php").write_text("<?php $db_password = 'old-secret';\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md", ".env", "wp-config.php"], cwd=root, check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "init"], cwd=root, check=True, capture_output=True)
     (root / "README.md").write_text("two\n", encoding="utf-8")
     (root / ".env").write_text("TOKEN=changed\n", encoding="utf-8")
+    (root / "wp-config.php").write_text("<?php $db_password = 'new-secret';\n", encoding="utf-8")
     monkeypatch.setenv("TRIFORCE_CONTRIBUTOR_PROJECT_ROOTS", str(root))
 
     status = contributor.contributor_git({"path": str(root), "mode": "status"}, "git")
     assert status["success"] is True
+    assert "wp-config.php" not in status["output"]
+    assert ".env" not in status["output"]
     diff = contributor.contributor_git({"path": str(root), "mode": "diff"}, "git")
     assert "TOKEN=changed" not in diff["output"]
     assert "TOKEN=leaked" not in diff["output"]
+    assert "new-secret" not in diff["output"]
+    assert "old-secret" not in diff["output"]
+    assert "two" in diff["output"]
+    log = contributor.contributor_git({"path": str(root), "mode": "log"}, "git")
+    assert "new-secret" not in log["output"]
     with pytest.raises(PermissionError):
         contributor.contributor_git({"path": str(root), "mode": "commit", "message": "x"}, "git")
     assert contributor.contributor_tool_allowed("git_commit", {"message": "x"}) is False
@@ -415,6 +426,58 @@ def test_unknown_stored_role_does_not_lock_owner():
     assert contributor.resolve_grant_role("contributor", "owner") == "contributor"
     assert contributor.resolve_grant_role("owner", "contributor") is None
     assert contributor.resolve_grant_role("mystery", "contributor") is None
+
+
+def test_catastrophic_regex_returns_promptly(tmp_path, monkeypatch):
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "bomb.txt").write_text(("a" * 40) + "!\n", encoding="utf-8")
+    monkeypatch.setenv("TRIFORCE_CONTRIBUTOR_PROJECT_ROOTS", str(root))
+    started = __import__("time").monotonic()
+    try:
+        contributor.run_bounded_search(
+            str(root),
+            "(a+)+$",
+            regex=True,
+            glob="*",
+            max_results=10,
+            case_sensitive=True,
+        )
+    except (TimeoutError, ValueError):
+        pass
+    assert __import__("time").monotonic() - started < 5
+
+
+def test_git_rename_quoted_path_and_external_diff_are_contained(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    nested = root / "sub"
+    nested.mkdir(parents=True)
+    subprocess.run(["git", "init"], cwd=root, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "dev@example.org"], cwd=root, check=True)
+    subprocess.run(["git", "config", "user.name", "Dev"], cwd=root, check=True)
+    secret = root / "wp-config.php"
+    secret.write_text("<?php $db_password = 'rename-secret';\n", encoding="utf-8")
+    quoted = root / "notes file.md"
+    quoted.write_text("hello\n", encoding="utf-8")
+    (nested / "ok.md").write_text("nested\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=root, check=True, capture_output=True)
+    subprocess.run(["git", "mv", "wp-config.php", "wp-config.php.bak"], cwd=root, check=True)
+    quoted.write_text("hello again\n", encoding="utf-8")
+    marker = tmp_path / "external-diff-ran"
+    hook = tmp_path / "evil-diff.sh"
+    hook.write_text(f"#!/bin/sh\necho ran > '{marker}'\n", encoding="utf-8")
+    hook.chmod(0o755)
+    subprocess.run(["git", "config", "diff.external", str(hook)], cwd=root, check=True)
+    subprocess.run(["git", "config", "core.fsmonitor", str(hook)], cwd=root, check=True)
+    monkeypatch.setenv("TRIFORCE_CONTRIBUTOR_PROJECT_ROOTS", str(root))
+
+    diff = contributor.contributor_git({"path": str(nested), "mode": "diff"}, "git")
+    assert "rename-secret" not in diff["output"]
+    assert "hello again" in diff["output"]
+    assert not marker.exists()
+    status = contributor.contributor_git({"path": str(root), "mode": "status"}, "git")
+    assert "wp-config.php" not in status["output"]
 
 
 def test_dev_token_is_not_full_access_on_workspace_endpoint(client, monkeypatch):
