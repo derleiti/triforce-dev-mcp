@@ -891,7 +891,9 @@ def _run_git(
     repo_s = os.path.realpath(str(repo))
     if not repo_s or "\x00" in repo_s or any(ord(ch) < 32 for ch in repo_s):
         raise ValueError("invalid git argument")
-    command = ["git", "--no-pager", "-C", repo_s, *_GIT_SAFE_CONFIG, *safe_args]
+    # Keep the repository path off the command line. Git runs with that
+    # directory as cwd, and every argv entry is a constant or a checked option.
+    command = ["git", "--no-pager", *_GIT_SAFE_CONFIG, *safe_args]
     try:
         completed = subprocess.run(
             command,
@@ -901,6 +903,7 @@ def _run_git(
             text=text,
             timeout=GIT_TIMEOUT_SECONDS,
             env=_git_env(),
+            cwd=repo_s,
             input=stdin if not text else (stdin.decode("ascii") if stdin is not None else None),
         )
     except subprocess.TimeoutExpired:
@@ -1048,6 +1051,33 @@ def _filter_porcelain_z(repo: Path, raw: bytes) -> str:
     return "\n".join(kept)
 
 
+def _filter_diff_output(output: str, safe_paths: set, all_paths: set) -> str:
+    kept: List[str] = []
+    current: List[str] = []
+    include = False
+    blocked_paths = all_paths - safe_paths
+
+    def mentioned(line: str, path: str) -> bool:
+        return f"a/{path}" in line or f"b/{path}" in line or f'"a/{path}"' in line or f'"b/{path}"' in line
+
+    def flush() -> None:
+        if include and current:
+            kept.extend(current)
+
+    for line in output.splitlines():
+        if line.startswith("diff --git "):
+            flush()
+            current = [line]
+            include = any(mentioned(line, path) for path in safe_paths) and not any(
+                mentioned(line, path) for path in blocked_paths
+            )
+            continue
+        if current:
+            current.append(line)
+    flush()
+    return "\n".join(kept)
+
+
 def contributor_git(arguments: Dict[str, Any], requested_name: str) -> Dict[str, Any]:
     mode = str(arguments.get("mode") or GIT_MODE_ALIASES.get(requested_name) or "status").lower()
     if requested_name in GIT_MODE_ALIASES:
@@ -1076,11 +1106,7 @@ def contributor_git(arguments: Dict[str, Any], requested_name: str) -> Dict[str,
             names = [item.decode("utf-8", "surrogateescape") for item in raw.split(b"\0") if item]
             renamed_blocked = _status_rename_blocked_paths(repo)
             if any(_git_path_blocked(repo, name, renamed_blocked) for name in names):
-                safe = [name for name in names if not _git_path_blocked(repo, name, renamed_blocked)]
-                if not safe:
-                    result = {"success": True, "exit_code": 0, "output": ""}
-                else:
-                    result = _run_git(repo, ["log", "--oneline", "-20", "--", *safe])
+                result = {"success": True, "exit_code": 0, "output": ""}
             else:
                 result = _run_git(repo, ["log", "--oneline", "-20"])
     else:
@@ -1107,14 +1133,20 @@ def contributor_git(arguments: Dict[str, Any], requested_name: str) -> Dict[str,
                     "output": "",
                 }
             renamed_blocked = _status_rename_blocked_paths(repo)
-            safe_paths = _safe_git_paths(repo, records, renamed_blocked)
+            safe_paths = set(_safe_git_paths(repo, records, renamed_blocked))
+            all_paths = {path for record in records for path in record[1:]}
             if not safe_paths:
                 result = {"success": True, "exit_code": 0, "output": ""}
             else:
-                result = _run_git(
-                    repo,
-                    [*diff_args, "--no-ext-diff", "--no-textconv", "--", *safe_paths],
-                )
+                full = _run_git(repo, [*diff_args, "--no-ext-diff", "--no-textconv"])
+                if not full.get("success"):
+                    result = full
+                else:
+                    result = {
+                        "success": True,
+                        "exit_code": 0,
+                        "output": _filter_diff_output(str(full.get("output") or ""), safe_paths, all_paths),
+                    }
     result["mode"] = mode
     result["path"] = str(repo)
     result.pop("raw", None)
