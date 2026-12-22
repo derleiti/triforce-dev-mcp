@@ -480,6 +480,147 @@ def test_git_rename_quoted_path_and_external_diff_are_contained(tmp_path, monkey
     assert "wp-config.php" not in status["output"]
 
 
+BACKUP_SECRET_NAMES = (
+    "wp-config.php.bak",
+    "wp-config.php~",
+    "wp-config-backup.php",
+    "config.php",
+    "env.txt",
+    "db.sql",
+    "WP-CONFIG.PHP.BAK",
+    "wp-config.php.old",
+    "#wp-config.php#",
+)
+
+
+def test_contributor_backup_secret_names_are_blocked_by_policy():
+    from app.utils.secret_paths import is_secret_path
+
+    for name in BACKUP_SECRET_NAMES:
+        assert contributor.contributor_path_blocked(f"/srv/wordpress/{name}") is True
+    # Shared owner/guest policy stays unchanged for these backup names.
+    assert is_secret_path("/srv/wordpress/wp-config.php.bak") is False
+    assert is_secret_path("/srv/wordpress/config.php") is False
+    assert contributor.contributor_path_blocked("/srv/wordpress/.env.example") is False
+    assert contributor.contributor_path_blocked("/srv/wordpress/wp-config-sample.php") is False
+    assert contributor.contributor_path_blocked("/srv/wordpress/migrations/001_init.sql") is False
+    assert contributor.contributor_path_blocked("/srv/wordpress/README.md") is False
+    assert contributor.contributor_path_blocked("/srv/wordpress/schema.sql") is False
+
+
+def test_contributor_cannot_read_backup_or_dump_copies(tmp_path, monkeypatch):
+    root = tmp_path / "wordpress"
+    root.mkdir()
+    (root / "README.md").write_text("public readme\n", encoding="utf-8")
+    (root / ".env.example").write_text("TOKEN=placeholder\n", encoding="utf-8")
+    (root / "wp-config-sample.php").write_text("<?php // sample\n", encoding="utf-8")
+    migrations = root / "migrations"
+    migrations.mkdir()
+    (migrations / "001_init.sql").write_text("CREATE TABLE posts (id INT);\n", encoding="utf-8")
+    marker = "-".join(["backup", "fixture", "marker"])
+    for name in BACKUP_SECRET_NAMES:
+        (root / name).write_text(f"secret {marker} in {name}\n", encoding="utf-8")
+    (root / "database.sqlite").write_bytes(b"SQLite format 3\x00" + marker.encode())
+    monkeypatch.setenv("TRIFORCE_CONTRIBUTOR_PROJECT_ROOTS", str(root))
+
+    assert contributor.resolve_contributor_path("README.md").name == "README.md"
+    assert contributor.resolve_contributor_path(".env.example").name == ".env.example"
+    assert contributor.resolve_contributor_path("wp-config-sample.php").name == "wp-config-sample.php"
+    assert contributor.resolve_contributor_path("migrations/001_init.sql").name == "001_init.sql"
+
+    for name in (*BACKUP_SECRET_NAMES, "database.sqlite"):
+        with pytest.raises(ValueError):
+            contributor.resolve_contributor_path(name)
+
+    tree = json.dumps(contributor._tree(root, 3, 200))
+    search = contributor._search(root, marker, regex=False, glob="*", max_results=20, case_sensitive=True)
+    grep = contributor._search(root, marker, regex=True, glob="*", max_results=20, case_sensitive=True)
+    found = [
+        path.name
+        for path in contributor._iter_safe_files(root)
+    ]
+    assert marker not in tree
+    assert search["count"] == 0
+    assert grep["count"] == 0
+    assert "README.md" in found
+    assert "001_init.sql" in found
+    for name in BACKUP_SECRET_NAMES:
+        assert name not in tree
+        assert name not in found
+
+    async def run():
+        for name in BACKUP_SECRET_NAMES:
+            with pytest.raises(ValueError):
+                await contributor.execute_contributor_tool("code_read", {"path": name}, None)
+            with pytest.raises(ValueError):
+                await contributor.execute_contributor_tool(
+                    "file_read", {"path": name, "action": "read"}, None
+                )
+            with pytest.raises(ValueError):
+                await contributor.execute_contributor_tool(
+                    "file_read", {"path": name, "action": "size"}, None
+                )
+        listed = await contributor.execute_contributor_tool(
+            "file_read", {"path": ".", "action": "list"}, None
+        )
+        found_files = await contributor.execute_contributor_tool(
+            "file_read", {"path": ".", "action": "find", "pattern": "*"}, None
+        )
+        blob = json.dumps(listed) + json.dumps(found_files)
+        assert marker not in blob
+        assert "wp-config.php.bak" not in blob
+        readable = await contributor.execute_contributor_tool(
+            "code_read", {"path": "README.md"}, None
+        )
+        assert "public readme" in readable["content"]
+
+    import asyncio
+
+    asyncio.run(run())
+
+
+def test_git_hides_tracked_backup_secret_copies(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    root.mkdir()
+    subprocess.run(["git", "init"], cwd=root, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "dev@example.org"], cwd=root, check=True)
+    subprocess.run(["git", "config", "user.name", "Dev"], cwd=root, check=True)
+    markers = {
+        "bak-old": "-".join(["bak", "fixture", "old"]),
+        "bak-new": "-".join(["bak", "fixture", "new"]),
+        "config-old": "-".join(["config", "fixture", "old"]),
+        "config-new": "-".join(["config", "fixture", "new"]),
+        "dump-old": "-".join(["dump", "fixture", "old"]),
+        "dump-new": "-".join(["dump", "fixture", "new"]),
+    }
+    (root / "README.md").write_text("one\n", encoding="utf-8")
+    (root / "wp-config.php.bak").write_text("fixture " + markers["bak-old"] + "\n", encoding="utf-8")
+    (root / "config.php").write_text("fixture " + markers["config-old"] + "\n", encoding="utf-8")
+    (root / "db.sql").write_text("INSERT INTO users VALUES ('" + markers["dump-old"] + "');\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=root, check=True, capture_output=True)
+    (root / "README.md").write_text("two\n", encoding="utf-8")
+    (root / "wp-config.php.bak").write_text("fixture " + markers["bak-new"] + "\n", encoding="utf-8")
+    (root / "config.php").write_text("fixture " + markers["config-new"] + "\n", encoding="utf-8")
+    (root / "db.sql").write_text("INSERT INTO users VALUES ('" + markers["dump-new"] + "');\n", encoding="utf-8")
+    subprocess.run(["git", "mv", "wp-config.php.bak", "notes-from-backup.txt"], cwd=root, check=True)
+    monkeypatch.setenv("TRIFORCE_CONTRIBUTOR_PROJECT_ROOTS", str(root))
+
+    status = contributor.contributor_git({"path": str(root), "mode": "status"}, "git")
+    diff = contributor.contributor_git({"path": str(root), "mode": "diff"}, "git")
+    log = contributor.contributor_git({"path": str(root), "mode": "log"}, "git")
+    blob = "\n".join([status["output"], diff["output"], log["output"]])
+    for leaked in (
+        *markers.values(),
+        "wp-config.php.bak",
+        "config.php",
+        "db.sql",
+        "notes-from-backup.txt",
+    ):
+        assert leaked not in blob
+    assert "two" in diff["output"]
+
+
 def test_dev_token_is_not_full_access_on_workspace_endpoint(client, monkeypatch):
     q, response, _active = _login_wordpress(client, monkeypatch, role="contributor")
     tokens = _tokens(client, q, response)

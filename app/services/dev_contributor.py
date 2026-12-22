@@ -214,6 +214,112 @@ def _blocked_component(part: str) -> bool:
     return False
 
 
+# Contributor-only copies of credential files. The shared owner/guest denylist
+# stays unchanged; this policy is applied on every contributor read path.
+_CONTRIBUTOR_PLACEHOLDER_NAMES = frozenset({
+    ".env.example", ".env.sample", ".env.template",
+    "wp-config-sample.php", "wp-config.php.example", "wp-config.php.sample",
+    "config.example.php", "config.sample.php", "config.php.example", "config.php.sample",
+})
+_CONTRIBUTOR_COPY_SUFFIXES = (
+    ".tar.gz", ".tar.bz2", ".tar.xz",
+    ".bak", ".backup", ".old", ".orig", ".save", ".swp", ".swo", ".tmp", ".temp", ".bk",
+    ".zip", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".7z", ".rar",
+)
+_CONTRIBUTOR_CONFIG_NAMES = frozenset({
+    "wp-config.php", "config.php", "config.inc.php", "configuration.php",
+    "settings.php", "local-config.php", "database.php", "db.php", "db-config.php",
+    "env", "env.txt", "env.local", "dotenv",
+})
+_CONTRIBUTOR_DB_SUFFIXES = frozenset({
+    ".sqlite", ".sqlite3", ".db", ".db3", ".mdb", ".sqlitedb", ".dump",
+})
+_CONTRIBUTOR_SQL_DUMP_NAMES = frozenset({
+    "db.sql", "database.sql", "dump.sql", "backup.sql", "wordpress.sql",
+    "mysql.sql", "db_backup.sql", "db-backup.sql",
+})
+_CONTRIBUTOR_BLOCKED_DIRS = frozenset({
+    "backup", "backups", "backup-db", "db-backup", "db_backup",
+    "updraft", "ai1wm-backups", "wpvividbackups",
+})
+
+
+def _strip_contributor_copy_name(name: str) -> str:
+    stripped = name.casefold()
+    changed = True
+    while stripped and changed:
+        changed = False
+        if stripped.startswith("#") and stripped.endswith("#") and len(stripped) > 2:
+            stripped = stripped[1:-1]
+            changed = True
+            continue
+        if stripped.endswith("~"):
+            stripped = stripped[:-1]
+            changed = True
+            continue
+        for suffix in _CONTRIBUTOR_COPY_SUFFIXES:
+            if stripped.endswith(suffix) and len(stripped) > len(suffix):
+                stripped = stripped[: -len(suffix)]
+                changed = True
+                break
+    return stripped
+
+
+def _contributor_name_blocked(name: str) -> bool:
+    lower = name.casefold()
+    if lower in _CONTRIBUTOR_PLACEHOLDER_NAMES:
+        return False
+    stripped = _strip_contributor_copy_name(lower)
+    if stripped in _CONTRIBUTOR_PLACEHOLDER_NAMES:
+        return False
+    if lower in _CONTRIBUTOR_CONFIG_NAMES or stripped in _CONTRIBUTOR_CONFIG_NAMES:
+        return True
+    if "wp-config" in lower or "wp-config" in stripped:
+        return True
+    if Path(lower).suffix in _CONTRIBUTOR_DB_SUFFIXES or Path(stripped).suffix in _CONTRIBUTOR_DB_SUFFIXES:
+        return True
+    if lower.endswith((".sql.gz", ".sql.bz2", ".sql.zip", ".sql.xz", ".sql.bak")):
+        return True
+    sql_name = stripped if stripped.endswith(".sql") else lower
+    if sql_name.endswith(".sql"):
+        stem = Path(sql_name).stem
+        if sql_name in _CONTRIBUTOR_SQL_DUMP_NAMES or any(
+            token in stem for token in ("dump", "backup", "export")
+        ):
+            return True
+    if lower in {"env.txt", "environment.txt"} or stripped in {"env", "env.txt", "dotenv"}:
+        return True
+    return False
+
+
+def contributor_path_blocked(path: Any, *, directory: bool = False) -> bool:
+    """Return True when a contributor must not read or list this path.
+
+    The check is name-based and case-insensitive. It covers the shared secret
+    denylist plus backup, editor-swap, archive and database-dump copies.
+    """
+    try:
+        parts = [part for part in Path(str(path)).parts if part not in ("/", "")]
+    except Exception:
+        return True
+    if not parts:
+        return True
+    for part in parts:
+        if _blocked_component(part) or part.casefold() in _CONTRIBUTOR_BLOCKED_DIRS:
+            return True
+    name = parts[-1]
+    if name.casefold() in _CONTRIBUTOR_PLACEHOLDER_NAMES:
+        return is_secret_path(path, word_patterns=not directory)
+    if _contributor_name_blocked(name):
+        return True
+    stripped = _strip_contributor_copy_name(name)
+    if stripped and stripped != name.casefold():
+        stripped_path = str(Path(str(path)).with_name(stripped))
+        if is_secret_path(stripped_path, word_patterns=not directory):
+            return True
+    return is_secret_path(path, word_patterns=not directory)
+
+
 def _checked_user_path(raw: Any, *, field: str) -> str:
     if not isinstance(raw, str) or not raw:
         raise ValueError(f"{field} is required")
@@ -314,13 +420,8 @@ def resolve_contributor_path(
         if safe != base_real and not safe.startswith(base_real + os.sep):
             raise ValueError("path is outside requested project root")
 
-    for part in resolved.parts:
-        if part in {"/", ""}:
-            continue
-        if _blocked_component(part):
-            raise ValueError("path is blocked")
     exists = os.path.exists(safe)
-    if is_secret_path(safe, word_patterns=(os.path.isfile(safe) if exists else True)):
+    if contributor_path_blocked(safe, directory=exists and os.path.isdir(safe)):
         raise ValueError("path is blocked")
     if not allow_directory and exists and not os.path.isfile(safe):
         raise ValueError("path must be a file")
@@ -346,7 +447,7 @@ def _iter_safe_files(root: Path) -> Iterable[Path]:
                 continue
             if child.is_symlink() or not any(_is_relative_to(resolved, allowed) for allowed in roots):
                 continue
-            if _blocked_component(name) or is_secret_path(resolved, word_patterns=False):
+            if contributor_path_blocked(resolved, directory=True):
                 continue
             kept_dirs.append(name)
         dirnames[:] = kept_dirs
@@ -360,7 +461,7 @@ def _iter_safe_files(root: Path) -> Iterable[Path]:
                 continue
             if not any(_is_relative_to(resolved, allowed) for allowed in roots):
                 continue
-            if _blocked_component(name) or is_secret_path(resolved):
+            if contributor_path_blocked(resolved):
                 continue
             if resolved.is_file():
                 yield resolved
@@ -424,9 +525,7 @@ def _tree(path: Path, depth: int, max_entries: int) -> Dict[str, Any]:
                 continue
             if not any(_is_relative_to(resolved, root) for root in roots):
                 continue
-            if _blocked_component(child.name) or is_secret_path(
-                resolved, word_patterns=resolved.is_file()
-            ):
+            if contributor_path_blocked(resolved, directory=resolved.is_dir()):
                 continue
             entries.append({
                 "path": str(resolved),
@@ -643,11 +742,8 @@ def contributor_git_path_blocked(repo: Path, relative: str) -> bool:
     relative = relative.replace("\\", "/")
     if relative.startswith("/") or ".." in Path(relative).parts:
         return True
-    for part in Path(relative).parts:
-        if part in {"/", ""}:
-            continue
-        if _blocked_component(part):
-            return True
+    if contributor_path_blocked(relative):
+        return True
     candidate = repo / relative
     try:
         resolved = candidate.resolve(strict=False)
@@ -656,7 +752,7 @@ def contributor_git_path_blocked(repo: Path, relative: str) -> bool:
     roots = contributor_project_roots()
     if not any(_is_relative_to(resolved, root) or resolved == root for root in roots):
         return True
-    return is_secret_path(candidate) or is_secret_path(resolved)
+    return contributor_path_blocked(candidate) or contributor_path_blocked(resolved)
 
 
 def _parse_name_status_z(raw: bytes) -> List[Tuple[str, ...]]:
@@ -688,11 +784,46 @@ def _parse_name_status_z(raw: bytes) -> List[Tuple[str, ...]]:
     return records
 
 
-def _safe_git_paths(repo: Path, records: List[Tuple[str, ...]]) -> List[str]:
+def _status_rename_blocked_paths(repo: Path) -> set:
+    """Return current paths that git status still ties to a blocked rename source."""
+    listing = _run_git(repo, ["status", "--porcelain", "-z", "-M"], text=False)
+    blocked = set()
+    if not listing.get("success"):
+        return blocked
+    parts = (listing.get("raw") or b"").split(b"\0")
+    index = 0
+    while index < len(parts):
+        item = parts[index]
+        index += 1
+        if not item:
+            continue
+        line = item.decode("utf-8", "surrogateescape")
+        if line.startswith("##"):
+            continue
+        path = line[3:] if len(line) > 3 else line
+        extra = None
+        if line[:1] in {"R", "C"} or (len(line) > 1 and line[1] in {"R", "C"}):
+            if index < len(parts) and parts[index]:
+                extra = parts[index].decode("utf-8", "surrogateescape")
+                index += 1
+        if extra and (
+            contributor_git_path_blocked(repo, path) or contributor_git_path_blocked(repo, extra)
+        ):
+            blocked.add(path)
+            blocked.add(extra)
+    return blocked
+
+
+def _git_path_blocked(repo: Path, path: str, renamed_blocked: set) -> bool:
+    return path in renamed_blocked or contributor_git_path_blocked(repo, path)
+
+
+def _safe_git_paths(repo: Path, records: List[Tuple[str, ...]], renamed_blocked: set | None = None) -> List[str]:
+    renamed_blocked = renamed_blocked or set()
     allowed: List[str] = []
     for record in records:
         paths = record[1:]
-        if any(contributor_git_path_blocked(repo, path) for path in paths):
+        if any(_git_path_blocked(repo, path, renamed_blocked) for path in paths):
             continue
         allowed.extend(paths)
     # Preserve order, drop duplicates from rename pairs.
@@ -758,8 +889,9 @@ def contributor_git(arguments: Dict[str, Any], requested_name: str) -> Dict[str,
         else:
             raw = listing.get("raw") or b""
             names = [item.decode("utf-8", "surrogateescape") for item in raw.split(b"\0") if item]
-            if any(contributor_git_path_blocked(repo, name) for name in names):
-                safe = [name for name in names if not contributor_git_path_blocked(repo, name)]
+            renamed_blocked = _status_rename_blocked_paths(repo)
+            if any(_git_path_blocked(repo, name, renamed_blocked) for name in names):
+                safe = [name for name in names if not _git_path_blocked(repo, name, renamed_blocked)]
                 if not safe:
                     result = {"success": True, "exit_code": 0, "output": ""}
                 else:
@@ -767,7 +899,15 @@ def contributor_git(arguments: Dict[str, Any], requested_name: str) -> Dict[str,
             else:
                 result = _run_git(repo, ["log", "--oneline", "-20"])
     else:
-        listing = _run_git(repo, ["diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z"], text=False)
+        # Compare against HEAD so a staged rename of a secret cannot reappear
+        # under an innocuous working-tree name in the unstaged diff alone.
+        has_head = _run_git(repo, ["rev-parse", "--verify", "HEAD"]).get("success")
+        diff_args = ["diff", "HEAD"] if has_head else ["diff"]
+        listing = _run_git(
+            repo,
+            [*diff_args, "--no-ext-diff", "--no-textconv", "--find-renames", "--name-status", "-z"],
+            text=False,
+        )
         if not listing.get("success"):
             result = {"success": False, "error": "git diff listing failed", "output": ""}
         else:
@@ -781,13 +921,14 @@ def contributor_git(arguments: Dict[str, Any], requested_name: str) -> Dict[str,
                     "error": "git diff path listing could not be parsed",
                     "output": "",
                 }
-            safe_paths = _safe_git_paths(repo, records)
+            renamed_blocked = _status_rename_blocked_paths(repo)
+            safe_paths = _safe_git_paths(repo, records, renamed_blocked)
             if not safe_paths:
                 result = {"success": True, "exit_code": 0, "output": ""}
             else:
                 result = _run_git(
                     repo,
-                    ["diff", "--no-ext-diff", "--no-textconv", "--", *safe_paths],
+                    [*diff_args, "--no-ext-diff", "--no-textconv", "--", *safe_paths],
                 )
     result["mode"] = mode
     result["path"] = str(repo)

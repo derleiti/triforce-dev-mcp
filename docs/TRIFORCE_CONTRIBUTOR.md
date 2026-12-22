@@ -25,6 +25,18 @@ TRIFORCE_CONTRIBUTOR_PROJECT_ROOTS=/home/zombie/workspace/triforce:/home/zombie/
 
 Paths are resolved with symlinks and `..`. User paths are normalized and checked against the configured roots before `Path()` is constructed; a later resolve still rejects symlink escapes. Secret files such as `.env`, `wp-config.php`, keys, credential stores and `.git` internals stay blocked even inside an allowed root. Search, tree, grep, status, diff and log apply that same policy to every path, including renames.
 
+Contributor reads use one extra name policy, `contributor_path_blocked`, on `code_read`, `file_read` (read/list/find/size), tree, search/grep and git status/diff/log. The shared owner/guest denylist is unchanged. The contributor policy is case-insensitive and also blocks:
+
+- backup and editor copies such as `wp-config.php.bak`, `wp-config.php~`, `wp-config.php.old`, `#wp-config.php#` and `wp-config-backup.php`
+- generic credential configs named `config.php`, `configuration.php`, `settings.php`, `database.php` and `db.php`, including their backup copies
+- env copies such as `env.txt`
+- database files and dumps such as `db.sql`, `dump.sql`, `*.sql.gz` and `*.sqlite`
+- backup directories such as `backup`, `backups` and `backup-db`
+
+`.env.example`, `wp-config-sample.php`, ordinary source files, `schema.sql` and SQL files under `migrations/` stay readable. Blocking every file named `config.php` is deliberate: a live WordPress or PHP tree inside an allowed root often stores database credentials there, and a contributor should not receive that file. The cost is that a non-secret `config.php` is also hidden from contributors.
+
+Contributor `git diff` compares against `HEAD`, including staged changes, and follows rename pairs from `git status`. If either side of a still-visible rename matches the policy, both sides stay hidden. Name checks cannot see a secret that was copied or committed under an unrelated filename such as `notes.txt`, and they do not inspect archive or dump contents.
+
 ## Allowed contributor tools
 
 `wp_list_posts`, `wp_list_drafts`, `wp_create_draft`, `wp_create_page`, `wp_update_post`, `code_read`, `code_tree`, `code_search`, `code_grep`, `file_read`, `file_tree`, `git` (status, diff, log, branch listing), `search`, `crawl`, `chat`, `models`, `current_time`.
