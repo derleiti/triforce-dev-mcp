@@ -25,17 +25,22 @@ TRIFORCE_CONTRIBUTOR_PROJECT_ROOTS=/home/zombie/workspace/triforce:/home/zombie/
 
 Paths are resolved with symlinks and `..`. User paths are normalized and checked against the configured roots before `Path()` is constructed; a later resolve still rejects symlink escapes. Secret files such as `.env`, `wp-config.php`, keys, credential stores and `.git` internals stay blocked even inside an allowed root. Search, tree, grep, status, diff and log apply that same policy to every path, including renames.
 
-Contributor reads use one extra name policy, `contributor_path_blocked`, on `code_read`, `file_read` (read/list/find/size), tree, search/grep and git status/diff/log. The shared owner/guest denylist is unchanged. The contributor policy is case-insensitive and also blocks:
+Contributor file, code, tree and search reads return only content that is committed in the git repository for that path. Untracked and ignored files are invisible to `code_read`, `file_read` (including list/find/size), tree, search/grep and git status. A configured root without a git repository is denied. If the root is a subdirectory of a repository, tracking is decided by that repository. If the root contains several repositories, each file is checked against its own repository, including nested repositories and submodules. Linked worktrees are accepted when their `.git` file resolves to a repository. A tracked path is refused when the working tree has replaced it with a symlink or a directory.
+
+Content reads return the committed `HEAD` blob, not uncommitted working-tree edits. That is the safer default: a local edit can put a secret into a tracked file before anyone commits it. `git diff` still shows working-tree changes, but only for paths that remain tracked regular files and pass the name policy. Untracked and ignored files stay out of status and diff.
+
+The name policy `contributor_path_blocked` remains a second layer on every contributor read path. The shared owner/guest denylist is unchanged. The contributor policy is case-insensitive and also blocks:
 
 - backup and editor copies such as `wp-config.php.bak`, `wp-config.php~`, `wp-config.php.old`, `#wp-config.php#` and `wp-config-backup.php`
 - generic credential configs named `config.php`, `configuration.php`, `settings.php`, `database.php` and `db.php`, including their backup copies
-- env copies such as `env.txt`
+- env copies such as `env.txt`, and every `*.env` or `*.env.*` name except `.env.example`, `.env.sample`, `.env.template` and the same suffixes on another basename, for example `triforce.env.example`
+- `wpconfig.php` as well as `wp-config.php`
 - database files and dumps such as `db.sql`, `dump.sql`, `*.sql.gz` and `*.sqlite`
 - backup directories such as `backup`, `backups` and `backup-db`
 
 `.env.example`, `wp-config-sample.php`, ordinary source files, `schema.sql` and SQL files under `migrations/` stay readable. Blocking every file named `config.php` is deliberate: a live WordPress or PHP tree inside an allowed root often stores database credentials there, and a contributor should not receive that file. The cost is that a non-secret `config.php` is also hidden from contributors.
 
-Contributor `git diff` compares against `HEAD`, including staged changes, and follows rename pairs from `git status`. If either side of a still-visible rename matches the policy, both sides stay hidden. Name checks cannot see a secret that was copied or committed under an unrelated filename such as `notes.txt`, and they do not inspect archive or dump contents.
+Contributor `git diff` compares against `HEAD`, including staged changes, and follows rename pairs from `git status`. If either side of a still-visible rename matches the policy, both sides stay hidden. Name checks cannot see a secret that was committed under an unrelated filename such as `notes.txt`, and they do not inspect archive or dump contents. Untracked secrets are hidden by the git-tracking rule even when the name policy would miss them.
 
 ## Allowed contributor tools
 

@@ -281,10 +281,19 @@ def test_contributor_is_never_internal_full_on_loopback():
     assert is_tool_allowed("current_time", request, {}) is True
 
 
+def _commit_repo(root):
+    subprocess.run(["git", "init"], cwd=root, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "dev@example.org"], cwd=root, check=True)
+    subprocess.run(["git", "config", "user.name", "Dev"], cwd=root, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=root, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=root, check=True, capture_output=True)
+
+
 def test_path_traversal_symlink_and_secrets_are_blocked(tmp_path, monkeypatch):
     root = tmp_path / "project"
     root.mkdir()
     (root / "README.md").write_text("hello contributor\n", encoding="utf-8")
+    _commit_repo(root)
     secret = root / ".env"
     secret.write_text("TOKEN=super-secret\n", encoding="utf-8")
     outside = tmp_path / "outside.txt"
@@ -432,6 +441,7 @@ def test_catastrophic_regex_returns_promptly(tmp_path, monkeypatch):
     root = tmp_path / "project"
     root.mkdir()
     (root / "bomb.txt").write_text(("a" * 40) + "!\n", encoding="utf-8")
+    _commit_repo(root)
     monkeypatch.setenv("TRIFORCE_CONTRIBUTOR_PROJECT_ROOTS", str(root))
     started = __import__("time").monotonic()
     try:
@@ -506,6 +516,10 @@ def test_contributor_backup_secret_names_are_blocked_by_policy():
     assert contributor.contributor_path_blocked("/srv/wordpress/migrations/001_init.sql") is False
     assert contributor.contributor_path_blocked("/srv/wordpress/README.md") is False
     assert contributor.contributor_path_blocked("/srv/wordpress/schema.sql") is False
+    assert contributor.contributor_path_blocked("/srv/wordpress/triforce.env") is True
+    assert contributor.contributor_path_blocked("/srv/wordpress/prod.env") is True
+    assert contributor.contributor_path_blocked("/srv/wordpress/wpconfig.php") is True
+    assert contributor.contributor_path_blocked("/srv/wordpress/config/triforce.env.example") is False
 
 
 def test_contributor_cannot_read_backup_or_dump_copies(tmp_path, monkeypatch):
@@ -517,6 +531,7 @@ def test_contributor_cannot_read_backup_or_dump_copies(tmp_path, monkeypatch):
     migrations = root / "migrations"
     migrations.mkdir()
     (migrations / "001_init.sql").write_text("CREATE TABLE posts (id INT);\n", encoding="utf-8")
+    _commit_repo(root)
     marker = "-".join(["backup", "fixture", "marker"])
     for name in BACKUP_SECRET_NAMES:
         (root / name).write_text(f"secret {marker} in {name}\n", encoding="utf-8")
@@ -619,6 +634,118 @@ def test_git_hides_tracked_backup_secret_copies(tmp_path, monkeypatch):
     ):
         assert leaked not in blob
     assert "two" in diff["output"]
+
+
+def test_contributor_reads_only_committed_tracked_files(tmp_path, monkeypatch):
+    root = tmp_path / "project"
+    config = root / "config"
+    config.mkdir(parents=True)
+    (root / "README.md").write_text("tracked source\n", encoding="utf-8")
+    (root / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+    (config / "triforce.env.example").write_text("EXAMPLE=1\n", encoding="utf-8")
+    (root / ".gitignore").write_text(
+        "config/triforce.env\nconfig/users.json\nlemonsqueezy.php\ndebug.log\npostfix-accounts.cf\n",
+        encoding="utf-8",
+    )
+    _commit_repo(root)
+    hidden = {
+        "config/triforce.env": "ignored-env-marker",
+        "config/users.json": "ignored-users-marker",
+        "notes-untracked.txt": "untracked-innocent-marker",
+        "lemonsqueezy.php": "ignored-shop-marker",
+        "debug.log": "ignored-log-marker",
+        "postfix-accounts.cf": "ignored-mail-marker",
+        "prod.env": "tracked-looking-env-marker",
+        "wpconfig.php": "wpconfig-marker",
+        "bundle.zip": "archive-marker",
+    }
+    for relative, marker in hidden.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(marker + "\n", encoding="utf-8")
+    (root / "README.md").write_text("working tree edit\n", encoding="utf-8")
+    monkeypatch.setenv("TRIFORCE_CONTRIBUTOR_PROJECT_ROOTS", str(root))
+
+    readable = contributor._read_text_file(contributor.resolve_contributor_path("README.md"))
+    assert "tracked source" in readable["content"]
+    assert "working tree edit" not in readable["content"]
+    assert contributor.resolve_contributor_path("docker-compose.yml").name == "docker-compose.yml"
+    assert contributor.resolve_contributor_path("config/triforce.env.example").name == "triforce.env.example"
+
+    tree = json.dumps(contributor._tree(root, 3, 200))
+    status = contributor.contributor_git({"path": str(root), "mode": "status"}, "git")
+    diff = contributor.contributor_git({"path": str(root), "mode": "diff"}, "git")
+    for relative, marker in hidden.items():
+        with pytest.raises(ValueError):
+            contributor.resolve_contributor_path(relative)
+        search = contributor._search(root, marker, regex=False, glob="*", max_results=10, case_sensitive=True)
+        assert search["count"] == 0
+        assert marker not in tree
+        assert f"/{relative}\"" not in tree
+        assert marker not in status["output"]
+        assert marker not in diff["output"]
+    assert "README.md" in tree
+    assert "working tree edit" in diff["output"]
+
+
+def test_contributor_rejects_replaced_tracked_file_and_root_without_git(tmp_path, monkeypatch):
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "README.md").write_text("tracked source\n", encoding="utf-8")
+    _commit_repo(root)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside-marker\n", encoding="utf-8")
+    (root / "README.md").unlink()
+    (root / "README.md").symlink_to(outside)
+    monkeypatch.setenv("TRIFORCE_CONTRIBUTOR_PROJECT_ROOTS", str(root))
+    with pytest.raises(ValueError):
+        contributor.resolve_contributor_path("README.md")
+
+    (root / "README.md").unlink()
+    (root / "README.md").mkdir()
+    with pytest.raises(ValueError):
+        contributor.resolve_contributor_path("README.md")
+
+    bare = tmp_path / "no-git"
+    bare.mkdir()
+    (bare / "README.md").write_text("no git\n", encoding="utf-8")
+    monkeypatch.setenv("TRIFORCE_CONTRIBUTOR_PROJECT_ROOTS", str(bare))
+    with pytest.raises(ValueError):
+        contributor.resolve_contributor_path("README.md")
+
+
+def test_contributor_subdirectory_nested_and_multi_repo_roots(tmp_path, monkeypatch):
+    parent = tmp_path / "parent"
+    nested = parent / "nested"
+    nested.mkdir(parents=True)
+    (parent / "README.md").write_text("parent tracked\n", encoding="utf-8")
+    _commit_repo(parent)
+    (nested / "notes.md").write_text("nested tracked\n", encoding="utf-8")
+    _commit_repo(nested)
+    (nested / "secret-local.txt").write_text("nested-untracked-marker\n", encoding="utf-8")
+
+    monkeypatch.setenv("TRIFORCE_CONTRIBUTOR_PROJECT_ROOTS", str(parent / "nested"))
+    assert "nested tracked" in contributor._read_text_file(
+        contributor.resolve_contributor_path("notes.md")
+    )["content"]
+    with pytest.raises(ValueError):
+        contributor.resolve_contributor_path("secret-local.txt")
+
+    other = tmp_path / "multi"
+    repo_a = other / "a"
+    repo_b = other / "b"
+    repo_a.mkdir(parents=True)
+    repo_b.mkdir()
+    (repo_a / "a.md").write_text("repo a\n", encoding="utf-8")
+    (repo_b / "b.md").write_text("repo b\n", encoding="utf-8")
+    _commit_repo(repo_a)
+    _commit_repo(repo_b)
+    (other / "loose.txt").write_text("loose-marker\n", encoding="utf-8")
+    monkeypatch.setenv("TRIFORCE_CONTRIBUTOR_PROJECT_ROOTS", str(other))
+    assert contributor.resolve_contributor_path("a/a.md").name == "a.md"
+    assert contributor.resolve_contributor_path("b/b.md").name == "b.md"
+    with pytest.raises(ValueError):
+        contributor.resolve_contributor_path("loose.txt")
 
 
 def test_dev_token_is_not_full_access_on_workspace_endpoint(client, monkeypatch):

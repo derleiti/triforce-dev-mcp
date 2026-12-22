@@ -265,16 +265,32 @@ def _strip_contributor_copy_name(name: str) -> str:
     return stripped
 
 
+def _is_example_env_name(name: str) -> bool:
+    lower = name.casefold()
+    return lower in {".env.example", ".env.sample", ".env.template"} or lower.endswith(
+        (".env.example", ".env.sample", ".env.template")
+    )
+
+
+def _is_env_secret_name(name: str) -> bool:
+    lower = name.casefold()
+    if _is_example_env_name(lower):
+        return False
+    return lower == ".env" or lower.endswith(".env") or ".env." in lower
+
+
 def _contributor_name_blocked(name: str) -> bool:
     lower = name.casefold()
-    if lower in _CONTRIBUTOR_PLACEHOLDER_NAMES:
+    if lower in _CONTRIBUTOR_PLACEHOLDER_NAMES or _is_example_env_name(lower):
         return False
     stripped = _strip_contributor_copy_name(lower)
     if stripped in _CONTRIBUTOR_PLACEHOLDER_NAMES:
         return False
     if lower in _CONTRIBUTOR_CONFIG_NAMES or stripped in _CONTRIBUTOR_CONFIG_NAMES:
         return True
-    if "wp-config" in lower or "wp-config" in stripped:
+    if "wp-config" in lower or "wp-config" in stripped or "wpconfig" in lower or "wpconfig" in stripped:
+        return True
+    if _is_env_secret_name(lower) or _is_env_secret_name(stripped):
         return True
     if Path(lower).suffix in _CONTRIBUTOR_DB_SUFFIXES or Path(stripped).suffix in _CONTRIBUTOR_DB_SUFFIXES:
         return True
@@ -308,7 +324,7 @@ def contributor_path_blocked(path: Any, *, directory: bool = False) -> bool:
         if _blocked_component(part) or part.casefold() in _CONTRIBUTOR_BLOCKED_DIRS:
             return True
     name = parts[-1]
-    if name.casefold() in _CONTRIBUTOR_PLACEHOLDER_NAMES:
+    if name.casefold() in _CONTRIBUTOR_PLACEHOLDER_NAMES or _is_example_env_name(name):
         return is_secret_path(path, word_patterns=not directory)
     if _contributor_name_blocked(name):
         return True
@@ -365,6 +381,110 @@ def _contained_normpath(raw: str, roots: Tuple[Path, ...], base: Optional[Path])
             if candidate == root_s or candidate.startswith(_root_prefix(root)):
                 return candidate
     raise ValueError("path is outside contributor project roots")
+
+
+def _find_git_repo(path: Path) -> Path:
+    current = Path(os.path.realpath(os.fspath(path)))
+    if not current.is_dir():
+        current = current.parent
+    while True:
+        if (current / ".git").exists():
+            return current
+        if current.parent == current:
+            raise ValueError("contributor path is not inside a git repository")
+        current = current.parent
+
+
+def _repo_relative(repo: Path, path: Path) -> str:
+    relative = os.path.relpath(os.path.realpath(os.fspath(path)), os.path.realpath(os.fspath(repo)))
+    relative = relative.replace(os.sep, "/")
+    if relative in {".", ""} or relative.startswith("../") or relative == "..":
+        raise ValueError("path is outside contributor project roots")
+    return relative
+
+
+def _head_mode(repo: Path, relative: str) -> str:
+    listing = _run_git(repo, ["ls-tree", "-z", "HEAD", "--", relative], text=False)
+    if not listing.get("success"):
+        return ""
+    raw = listing.get("raw") or b""
+    if not raw:
+        return ""
+    record = raw.split(b"\0", 1)[0].decode("utf-8", "surrogateescape")
+    return record.split(" ", 1)[0]
+
+
+def _working_tree_replaced(path: Path) -> bool:
+    if not os.path.lexists(path):
+        return True
+    return os.path.islink(path) or not os.path.isfile(path)
+
+
+def _committed_regular_file(path: Path) -> bool:
+    try:
+        if contributor_path_blocked(path):
+            return False
+        if _working_tree_replaced(path):
+            return False
+        repo = _find_git_repo(path)
+        relative = _repo_relative(repo, path)
+        return _head_mode(repo, relative) in {"100644", "100755"}
+    except (OSError, ValueError):
+        return False
+
+
+def _directory_has_committed_file(path: Path) -> bool:
+    try:
+        _find_git_repo(path)
+    except ValueError:
+        # A configured root may contain several repositories.
+        pass
+    for current, dirnames, _filenames in os.walk(path, followlinks=False):
+        current_path = Path(current)
+        dirnames[:] = [
+            name for name in dirnames
+            if not (current_path / name).is_symlink() and name != ".git"
+        ]
+        if (current_path / ".git").exists() or current_path == path:
+            try:
+                repo = _find_git_repo(current_path)
+            except ValueError:
+                continue
+            listing = _run_git(repo, ["ls-tree", "-r", "-z", "--name-only", "HEAD"], text=False)
+            if not listing.get("success"):
+                continue
+            raw = listing.get("raw") or b""
+            prefix = os.path.realpath(os.fspath(path))
+            for item in raw.split(b"\0"):
+                if not item:
+                    continue
+                candidate = repo / item.decode("utf-8", "surrogateescape")
+                candidate_real = os.path.realpath(os.fspath(candidate))
+                if candidate_real == prefix or candidate_real.startswith(prefix + os.sep):
+                    if _committed_regular_file(candidate):
+                        return True
+    return False
+
+
+def _require_contributor_git_visibility(path: Path, *, expect_file: bool) -> None:
+    if expect_file:
+        if not _committed_regular_file(path):
+            raise ValueError("path is not a committed regular file")
+        return
+    if not _directory_has_committed_file(path):
+        raise ValueError("contributor path is not inside a git repository")
+
+
+def _read_committed_bytes(path: Path) -> bytes:
+    if not _committed_regular_file(path):
+        raise ValueError("path is not a committed regular file")
+    repo = _find_git_repo(path)
+    relative = _repo_relative(repo, path)
+    result = _run_git(repo, ["show", f"HEAD:./{relative}"], text=False)
+    if not result.get("success"):
+        raise ValueError("path is not a committed regular file")
+    raw = result.get("raw") or b""
+    return raw if isinstance(raw, bytes) else str(raw).encode("utf-8")
 
 
 def resolve_contributor_path(
@@ -425,6 +545,7 @@ def resolve_contributor_path(
         raise ValueError("path is blocked")
     if not allow_directory and exists and not os.path.isfile(safe):
         raise ValueError("path must be a file")
+    _require_contributor_git_visibility(Path(safe), expect_file=not allow_directory or (exists and os.path.isfile(safe)))
     return resolved
 
 
@@ -463,7 +584,7 @@ def _iter_safe_files(root: Path) -> Iterable[Path]:
                 continue
             if contributor_path_blocked(resolved):
                 continue
-            if resolved.is_file():
+            if resolved.is_file() and _committed_regular_file(resolved):
                 yield resolved
 
 
@@ -475,10 +596,11 @@ def _read_text_file(path: Path, start_line: Any = None, end_line: Any = None) ->
     if matched != os.sep and safe != matched and not safe.startswith(matched + os.sep):
         raise ValueError("path is outside contributor project roots")
     path = Path(safe)
-    if path.stat().st_size > 500_000:
+    raw = _read_committed_bytes(path)
+    if len(raw) > 500_000:
         raise ValueError("File too large (max 500KB)")
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        lines = raw.decode("utf-8").splitlines()
     except UnicodeDecodeError as exc:
         raise ValueError("File is not valid UTF-8 text") from exc
     start = max(1, int(start_line or 1))
@@ -489,7 +611,7 @@ def _read_text_file(path: Path, start_line: Any = None, end_line: Any = None) ->
     return {
         "path": str(path),
         "content": content,
-        "size": path.stat().st_size,
+        "size": len(raw),
         "lines": len(lines),
         "start_line": start,
         "end_line": end,
@@ -526,6 +648,10 @@ def _tree(path: Path, depth: int, max_entries: int) -> Dict[str, Any]:
             if not any(_is_relative_to(resolved, root) for root in roots):
                 continue
             if contributor_path_blocked(resolved, directory=resolved.is_dir()):
+                continue
+            if resolved.is_file() and not _committed_regular_file(resolved):
+                continue
+            if resolved.is_dir() and not _directory_has_committed_file(resolved):
                 continue
             entries.append({
                 "path": str(resolved),
@@ -580,13 +706,14 @@ def _search(
         if glob and glob != "*" and not Path(source.name).match(glob):
             continue
         try:
-            size = source.stat().st_size
+            raw = _read_committed_bytes(source)
+            size = len(raw)
             if size > 2_000_000:
                 continue
             scanned_files += 1
             scanned_bytes += size
-            lines = source.read_text(encoding="utf-8").splitlines()
-        except (OSError, UnicodeDecodeError):
+            lines = raw.decode("utf-8").splitlines()
+        except (OSError, UnicodeDecodeError, ValueError):
             continue
         for index, line in enumerate(lines, start=1):
             if time.monotonic() >= stop_at:
@@ -752,7 +879,11 @@ def contributor_git_path_blocked(repo: Path, relative: str) -> bool:
     roots = contributor_project_roots()
     if not any(_is_relative_to(resolved, root) or resolved == root for root in roots):
         return True
-    return contributor_path_blocked(candidate) or contributor_path_blocked(resolved)
+    if contributor_path_blocked(candidate) or contributor_path_blocked(resolved):
+        return True
+    if os.path.lexists(candidate) and (os.path.islink(candidate) or os.path.isdir(candidate)):
+        return True
+    return False
 
 
 def _parse_name_status_z(raw: bytes) -> List[Tuple[str, ...]]:
@@ -871,7 +1002,7 @@ def contributor_git(arguments: Dict[str, Any], requested_name: str) -> Dict[str,
         raise PermissionError("git mode is not allowed for contributors")
     repo = _git_repo(arguments)
     if mode == "status":
-        listing = _run_git(repo, ["status", "--porcelain", "-z", "--branch"], text=False)
+        listing = _run_git(repo, ["status", "--porcelain", "-z", "--branch", "-uno"], text=False)
         if not listing.get("success"):
             result = listing
         else:
@@ -978,8 +1109,8 @@ async def execute_contributor_tool(
             return await asyncio.wait_for(asyncio.to_thread(_find), WALK_TIMEOUT_SECONDS)
         if canonical == "file_read" and action == "size":
             def _size() -> Dict[str, Any]:
-                size = target.stat().st_size if target.is_file() else sum(
-                    p.stat().st_size for p in _iter_safe_files(target)
+                size = len(_read_committed_bytes(target)) if target.is_file() else sum(
+                    len(_read_committed_bytes(p)) for p in _iter_safe_files(target)
                 )
                 return {"action": action, "path": str(target), "size": size}
 
