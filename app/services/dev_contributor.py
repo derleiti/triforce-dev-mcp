@@ -227,17 +227,12 @@ def _root_prefix(root: Path) -> str:
     return root_s if root_s.endswith(os.sep) else root_s + os.sep
 
 
-def _guard_under_roots(raw_path: str, roots: Tuple[Path, ...]) -> str:
-    """Normalize with realpath and require the result to stay under a configured root.
-
-    This is the CodeQL-recognized sanitizer pattern: realpath, then a root
-    prefix check, before any filesystem access.
-    """
-    real = os.path.realpath(raw_path)
+def _matched_contributor_root(safe: str, roots: Tuple[Path, ...]) -> str:
+    """Return the configured root that contains ``safe``, or raise."""
     for root in roots:
         root_real = os.path.realpath(str(root))
-        if real == root_real or real.startswith(_root_prefix(root)):
-            return real
+        if safe == root_real or safe.startswith(_root_prefix(root)):
+            return root_real
     raise ValueError("path is outside contributor project roots")
 
 
@@ -285,25 +280,30 @@ def resolve_contributor_path(
     if root_value not in (None, ""):
         root_value = _checked_user_path(root_value, field="root")
         contained_root = _contained_normpath(root_value, roots, roots[0] if len(roots) == 1 else None)
-        safe_root = _guard_under_roots(contained_root, roots)
+        safe_root = os.path.realpath(contained_root)
+        matched_root = _matched_contributor_root(safe_root, roots)
+        if not safe_root.startswith(matched_root):
+            raise ValueError("root is outside contributor project roots")
+        if (
+            matched_root != os.sep
+            and safe_root != matched_root
+            and not safe_root.startswith(matched_root + os.sep)
+        ):
+            raise ValueError("root is outside contributor project roots")
         if not os.path.exists(safe_root):
             raise ValueError("root is not available")
         base = Path(safe_root)
-        if not any(_is_relative_to(base, Path(os.path.realpath(str(root)))) for root in roots):
-            raise ValueError("root is outside contributor project roots")
     elif len(roots) == 1:
         base = roots[0]
 
     contained = _contained_normpath(path_value, roots, base)
-    # realpath + startswith is applied in this function immediately before Path().
     safe = os.path.realpath(contained)
-    allowed = False
-    for root in roots:
-        root_real = os.path.realpath(str(root))
-        if safe == root_real or safe.startswith(root_real + os.sep):
-            allowed = True
-            break
-    if not allowed:
+    matched = _matched_contributor_root(safe, roots)
+    # SafeAccessCheck only sanitizes the true branch of startswith, and only
+    # after normalization. Keep both checks in this function before any sink.
+    if not safe.startswith(matched):
+        raise ValueError("path is outside contributor project roots")
+    if matched != os.sep and safe != matched and not safe.startswith(matched + os.sep):
         raise ValueError("path is outside contributor project roots")
     if must_exist and not os.path.exists(safe):
         raise ValueError("path not found")
@@ -329,7 +329,13 @@ def resolve_contributor_path(
 
 def _iter_safe_files(root: Path) -> Iterable[Path]:
     roots = contributor_project_roots()
-    for current, dirnames, filenames in os.walk(root, followlinks=False):
+    safe_root = os.path.realpath(os.fspath(root))
+    matched = _matched_contributor_root(safe_root, roots)
+    if not safe_root.startswith(matched):
+        raise ValueError("path is outside contributor project roots")
+    if matched != os.sep and safe_root != matched and not safe_root.startswith(matched + os.sep):
+        raise ValueError("path is outside contributor project roots")
+    for current, dirnames, filenames in os.walk(safe_root, followlinks=False):
         current_path = Path(current)
         kept_dirs = []
         for name in dirnames:
@@ -361,6 +367,13 @@ def _iter_safe_files(root: Path) -> Iterable[Path]:
 
 
 def _read_text_file(path: Path, start_line: Any = None, end_line: Any = None) -> Dict[str, Any]:
+    safe = os.path.realpath(os.fspath(path))
+    matched = _matched_contributor_root(safe, contributor_project_roots())
+    if not safe.startswith(matched):
+        raise ValueError("path is outside contributor project roots")
+    if matched != os.sep and safe != matched and not safe.startswith(matched + os.sep):
+        raise ValueError("path is outside contributor project roots")
+    path = Path(safe)
     if path.stat().st_size > 500_000:
         raise ValueError("File too large (max 500KB)")
     try:
@@ -385,6 +398,13 @@ def _read_text_file(path: Path, start_line: Any = None, end_line: Any = None) ->
 def _tree(path: Path, depth: int, max_entries: int) -> Dict[str, Any]:
     entries: List[Dict[str, Any]] = []
     roots = contributor_project_roots()
+    safe = os.path.realpath(os.fspath(path))
+    matched = _matched_contributor_root(safe, roots)
+    if not safe.startswith(matched):
+        raise ValueError("path is outside contributor project roots")
+    if matched != os.sep and safe != matched and not safe.startswith(matched + os.sep):
+        raise ValueError("path is outside contributor project roots")
+    path = Path(safe)
 
     def walk(current: Path, remaining: int) -> None:
         if len(entries) >= max_entries or remaining < 0:
@@ -442,6 +462,13 @@ def _search(
     except re.error as exc:
         raise ValueError("Invalid regex") from exc
     stop_at = deadline if deadline is not None else time.monotonic() + SEARCH_TIMEOUT_SECONDS
+    safe = os.path.realpath(os.fspath(path))
+    matched = _matched_contributor_root(safe, contributor_project_roots())
+    if not safe.startswith(matched):
+        raise ValueError("path is outside contributor project roots")
+    if matched != os.sep and safe != matched and not safe.startswith(matched + os.sep):
+        raise ValueError("path is outside contributor project roots")
+    path = Path(safe)
     files = [path] if path.is_file() else _iter_safe_files(path)
     results = []
     scanned_files = 0
@@ -538,7 +565,13 @@ def run_bounded_search(
 def _git_repo(arguments: Dict[str, Any]) -> Path:
     path_value = arguments.get("path") or arguments.get("root") or "."
     repo = resolve_contributor_path(path_value, root_value=arguments.get("root"), allow_directory=True)
-    repo = Path(_guard_under_roots(str(repo), contributor_project_roots()))
+    safe_repo = os.path.realpath(str(repo))
+    matched = _matched_contributor_root(safe_repo, contributor_project_roots())
+    if not safe_repo.startswith(matched):
+        raise ValueError("path is outside contributor project roots")
+    if matched != os.sep and safe_repo != matched and not safe_repo.startswith(matched + os.sep):
+        raise ValueError("path is outside contributor project roots")
+    repo = Path(safe_repo)
     if repo.is_file():
         repo = repo.parent
     roots = contributor_project_roots()
@@ -777,7 +810,17 @@ async def execute_contributor_tool(
             root_value=args.get("root"),
             allow_directory=action in {"list", "find", "size"},
         )
-        target = Path(_guard_under_roots(str(target), contributor_project_roots()))
+        safe_target = os.path.realpath(str(target))
+        matched = _matched_contributor_root(safe_target, contributor_project_roots())
+        if not safe_target.startswith(matched):
+            raise ValueError("path is outside contributor project roots")
+        if (
+            matched != os.sep
+            and safe_target != matched
+            and not safe_target.startswith(matched + os.sep)
+        ):
+            raise ValueError("path is outside contributor project roots")
+        target = Path(safe_target)
         if canonical == "file_read" and action == "list":
             return await asyncio.wait_for(asyncio.to_thread(_tree, target, 1, 200), WALK_TIMEOUT_SECONDS)
         if canonical == "file_read" and action == "find":
@@ -805,7 +848,17 @@ async def execute_contributor_tool(
         return await asyncio.to_thread(_read_text_file, target, args.get("start_line"), args.get("end_line"))
     if canonical in {"code_tree", "file_tree"}:
         target = resolve_contributor_path(args.get("path") or ".", root_value=args.get("root"))
-        target = Path(_guard_under_roots(str(target), contributor_project_roots()))
+        safe_target = os.path.realpath(str(target))
+        matched = _matched_contributor_root(safe_target, contributor_project_roots())
+        if not safe_target.startswith(matched):
+            raise ValueError("path is outside contributor project roots")
+        if (
+            matched != os.sep
+            and safe_target != matched
+            and not safe_target.startswith(matched + os.sep)
+        ):
+            raise ValueError("path is outside contributor project roots")
+        target = Path(safe_target)
         depth = max(1, min(8, int(args.get("depth") or args.get("max_depth") or 3)))
         max_entries = max(1, min(1000, int(args.get("max_entries") or 200)))
         return await asyncio.wait_for(asyncio.to_thread(_tree, target, depth, max_entries), WALK_TIMEOUT_SECONDS)
@@ -814,7 +867,17 @@ async def execute_contributor_tool(
         if not isinstance(query, str) or not query:
             raise ValueError("query is required")
         target = resolve_contributor_path(args.get("path") or ".", root_value=args.get("root"))
-        target = Path(_guard_under_roots(str(target), contributor_project_roots()))
+        safe_target = os.path.realpath(str(target))
+        matched = _matched_contributor_root(safe_target, contributor_project_roots())
+        if not safe_target.startswith(matched):
+            raise ValueError("path is outside contributor project roots")
+        if (
+            matched != os.sep
+            and safe_target != matched
+            and not safe_target.startswith(matched + os.sep)
+        ):
+            raise ValueError("path is outside contributor project roots")
+        target = Path(safe_target)
         return await asyncio.to_thread(
             run_bounded_search,
             str(target),
@@ -904,7 +967,17 @@ def _search_worker_main() -> int:
         if roots:
             os.environ[CONTRIBUTOR_ROOTS_ENV] = roots
         target = resolve_contributor_path(str(payload.get("path") or "."))
-        target = Path(_guard_under_roots(str(target), contributor_project_roots()))
+        safe_target = os.path.realpath(str(target))
+        matched = _matched_contributor_root(safe_target, contributor_project_roots())
+        if not safe_target.startswith(matched):
+            raise ValueError("path is outside contributor project roots")
+        if (
+            matched != os.sep
+            and safe_target != matched
+            and not safe_target.startswith(matched + os.sep)
+        ):
+            raise ValueError("path is outside contributor project roots")
+        target = Path(safe_target)
         result = _search(
             target,
             str(payload.get("query") or ""),
