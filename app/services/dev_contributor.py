@@ -223,8 +223,22 @@ def _checked_user_path(raw: Any, *, field: str) -> str:
 
 
 def _root_prefix(root: Path) -> str:
-    root_s = os.path.normpath(str(root))
+    root_s = os.path.realpath(str(root))
     return root_s if root_s.endswith(os.sep) else root_s + os.sep
+
+
+def _guard_under_roots(raw_path: str, roots: Tuple[Path, ...]) -> str:
+    """Normalize with realpath and require the result to stay under a configured root.
+
+    This is the CodeQL-recognized sanitizer pattern: realpath, then a root
+    prefix check, before any filesystem access.
+    """
+    real = os.path.realpath(raw_path)
+    for root in roots:
+        root_real = os.path.realpath(str(root))
+        if real == root_real or real.startswith(_root_prefix(root)):
+            return real
+    raise ValueError("path is outside contributor project roots")
 
 
 def _contained_normpath(raw: str, roots: Tuple[Path, ...], base: Optional[Path]) -> str:
@@ -271,44 +285,44 @@ def resolve_contributor_path(
     if root_value not in (None, ""):
         root_value = _checked_user_path(root_value, field="root")
         contained_root = _contained_normpath(root_value, roots, roots[0] if len(roots) == 1 else None)
-        try:
-            base = Path(contained_root).resolve(strict=True)
-        except (OSError, RuntimeError) as exc:
-            raise ValueError("root is not available") from exc
-        if not any(_is_relative_to(base, root) for root in roots):
+        safe_root = _guard_under_roots(contained_root, roots)
+        if not os.path.exists(safe_root):
+            raise ValueError("root is not available")
+        base = Path(safe_root)
+        if not any(_is_relative_to(base, Path(os.path.realpath(str(root)))) for root in roots):
             raise ValueError("root is outside contributor project roots")
     elif len(roots) == 1:
         base = roots[0]
 
-    # Path() is constructed only from the already contained normalized string.
     contained = _contained_normpath(path_value, roots, base)
-    if not any(
-        contained == os.path.normpath(str(root)) or contained.startswith(_root_prefix(root))
-        for root in roots
-    ):
+    # realpath + startswith is applied in this function immediately before Path().
+    safe = os.path.realpath(contained)
+    allowed = False
+    for root in roots:
+        root_real = os.path.realpath(str(root))
+        if safe == root_real or safe.startswith(root_real + os.sep):
+            allowed = True
+            break
+    if not allowed:
         raise ValueError("path is outside contributor project roots")
-    candidate = Path(contained)
-    try:
-        resolved = candidate.resolve(strict=must_exist)
-    except FileNotFoundError as exc:
-        raise ValueError("path not found") from exc
-    except (OSError, RuntimeError) as exc:
-        raise ValueError("invalid path") from exc
+    if must_exist and not os.path.exists(safe):
+        raise ValueError("path not found")
+    resolved = Path(safe)
 
-    if not any(_is_relative_to(resolved, root) for root in roots):
-        raise ValueError("path is outside contributor project roots")
-    if base is not None and resolved != base and base not in resolved.parents:
-        raise ValueError("path is outside requested project root")
+    if base is not None:
+        base_real = os.path.realpath(str(base))
+        if safe != base_real and not safe.startswith(base_real + os.sep):
+            raise ValueError("path is outside requested project root")
 
     for part in resolved.parts:
         if part in {"/", ""}:
             continue
         if _blocked_component(part):
             raise ValueError("path is blocked")
-    exists = resolved.exists()
-    if is_secret_path(resolved, word_patterns=(resolved.is_file() if exists else True)):
+    exists = os.path.exists(safe)
+    if is_secret_path(safe, word_patterns=(os.path.isfile(safe) if exists else True)):
         raise ValueError("path is blocked")
-    if not allow_directory and exists and not resolved.is_file():
+    if not allow_directory and exists and not os.path.isfile(safe):
         raise ValueError("path must be a file")
     return resolved
 
@@ -524,6 +538,7 @@ def run_bounded_search(
 def _git_repo(arguments: Dict[str, Any]) -> Path:
     path_value = arguments.get("path") or arguments.get("root") or "."
     repo = resolve_contributor_path(path_value, root_value=arguments.get("root"), allow_directory=True)
+    repo = Path(_guard_under_roots(str(repo), contributor_project_roots()))
     if repo.is_file():
         repo = repo.parent
     roots = contributor_project_roots()
@@ -762,6 +777,7 @@ async def execute_contributor_tool(
             root_value=args.get("root"),
             allow_directory=action in {"list", "find", "size"},
         )
+        target = Path(_guard_under_roots(str(target), contributor_project_roots()))
         if canonical == "file_read" and action == "list":
             return await asyncio.wait_for(asyncio.to_thread(_tree, target, 1, 200), WALK_TIMEOUT_SECONDS)
         if canonical == "file_read" and action == "find":
@@ -789,6 +805,7 @@ async def execute_contributor_tool(
         return await asyncio.to_thread(_read_text_file, target, args.get("start_line"), args.get("end_line"))
     if canonical in {"code_tree", "file_tree"}:
         target = resolve_contributor_path(args.get("path") or ".", root_value=args.get("root"))
+        target = Path(_guard_under_roots(str(target), contributor_project_roots()))
         depth = max(1, min(8, int(args.get("depth") or args.get("max_depth") or 3)))
         max_entries = max(1, min(1000, int(args.get("max_entries") or 200)))
         return await asyncio.wait_for(asyncio.to_thread(_tree, target, depth, max_entries), WALK_TIMEOUT_SECONDS)
@@ -797,6 +814,7 @@ async def execute_contributor_tool(
         if not isinstance(query, str) or not query:
             raise ValueError("query is required")
         target = resolve_contributor_path(args.get("path") or ".", root_value=args.get("root"))
+        target = Path(_guard_under_roots(str(target), contributor_project_roots()))
         return await asyncio.to_thread(
             run_bounded_search,
             str(target),
@@ -886,6 +904,7 @@ def _search_worker_main() -> int:
         if roots:
             os.environ[CONTRIBUTOR_ROOTS_ENV] = roots
         target = resolve_contributor_path(str(payload.get("path") or "."))
+        target = Path(_guard_under_roots(str(target), contributor_project_roots()))
         result = _search(
             target,
             str(payload.get("query") or ""),
