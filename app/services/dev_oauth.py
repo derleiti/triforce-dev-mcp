@@ -47,21 +47,25 @@ def _cached_role(key):
     cached = _admin_cache.get(key)
     if isinstance(cached, tuple) and len(cached) == 2:
         expires, role = cached
-        if expires > time.time() and role in ("owner", "contributor"):
-            return role
+        if expires > time.time() and role in ("owner", "contributor", "superadmin", "admin"):
+            from .dev_contributor import normalize_role
+            return normalize_role(role)
         return None
     if isinstance(cached, (int, float)) and cached > time.time():
-        return "owner"
+        return "superadmin"
     return None
 
 
-def wordpress_role(result, fallback="owner"):
-    """Old plugins omit role; a successful check then still means owner."""
+def wordpress_role(result, fallback="superadmin"):
+    """Old plugins omit role; a successful check then still means superadmin."""
+    from .dev_contributor import normalize_role
+
     role = result.get("role") if isinstance(result, dict) else None
-    if role in ("owner", "contributor"):
-        return role
+    normalized = normalize_role(role)
+    if normalized:
+        return normalized
     if role in (None, ""):
-        return fallback
+        return normalize_role(fallback) or "superadmin"
     raise HTTPException(403, "WordPress-Zugriff verweigert")
 
 
@@ -69,7 +73,7 @@ async def check_access(identity):
     """Return the live Dev role after the short positive cache window."""
     if identity.get("provider") == "google":
         if identity.get("email") == OWNER and set(identity) <= {"provider", "email", "role"}:
-            return "owner"
+            return "superadmin"
         raise HTTPException(403, "Keine Berechtigung")
     if identity.get("provider") == "wordpress":
         # Positive-only 30s cache (Entry 341 / Mistral C): errors and 403
@@ -92,7 +96,7 @@ async def check_access(identity):
 
 
 async def check_admin(identity):
-    if await check_access(identity) != "owner":
+    if await check_access(identity) != "superadmin":
         raise HTTPException(403, "WordPress-Zugriff verweigert")
 
 
@@ -344,13 +348,13 @@ async def authenticate(request):
 
             stored_role = grant.get("role") or identity.get("role")
             role = resolve_grant_role(stored_role, live_role)
-            if role not in ("owner", "contributor"):
+            if role not in ("superadmin", "admin"):
                 raise HTTPException(403, "WordPress-Zugriff verweigert")
             request.state.mcp_auth_user = identity["email"]
             request.state.mcp_auth_method = "dev_oauth"
             request.state.mcp_auth_client_id = grant["client_id"]
             request.state.mcp_auth_role = role
-            request.state.mcp_auth_full_access = role == "owner"
+            request.state.mcp_auth_full_access = role == "superadmin"
             return identity["email"]
     raise HTTPException(
         401,

@@ -1,9 +1,10 @@
-"""Restricted TriForce Dev MCP role: deny-by-default contributor access.
+"""Restricted TriForce Dev MCP role: deny-by-default admin access.
 
-The owner/admin path is unchanged. Contributors authenticate through the same
-OAuth resource, but every tool listing and execution path consults this
-positive allowlist. File, code and git reads stay inside explicitly configured
-project roots and never return secret files.
+Superadmin (owner) access is unchanged. The admin role authenticates through
+the same OAuth resource, but every tool listing and execution path consults
+this positive allowlist. File, code and git access stays inside explicitly
+configured project roots and never returns secret files. Direct or indirect
+access to zombie-pc stays superadmin-only.
 """
 from __future__ import annotations
 
@@ -22,39 +23,70 @@ from app.utils.secret_paths import is_secret_path
 
 logger = logging.getLogger("ailinux.mcp.contributor")
 
-ROLE_OWNER = "owner"
-ROLE_CONTRIBUTOR = "contributor"
+ROLE_OWNER = "superadmin"
+ROLE_CONTRIBUTOR = "admin"
+ROLE_OWNER_ALIASES = frozenset({"superadmin", "owner"})
+ROLE_ADMIN_ALIASES = frozenset({"admin", "contributor"})
 KNOWN_ROLES = frozenset({ROLE_OWNER, ROLE_CONTRIBUTOR})
 
 CONTRIBUTOR_TOOL_ALLOWLIST = frozenset({
-    "wp_list_posts",
-    "wp_list_drafts",
-    "wp_create_draft",
-    "wp_create_page",
-    "wp_update_post",
     "code_read",
     "code_tree",
     "code_search",
     "code_grep",
+    "code_edit",
     "file_read",
     "file_tree",
+    "file_ops",
+    "file_edit",
+    "directory_create",
     "git",
     "search",
     "crawl",
     "chat",
     "models",
     "current_time",
+    "status",
+    "log_viewer",
+    "mcp_analytics",
+    "feature_experience_store",
+    "future_labs_review",
+    "group_chat_list",
+    "group_chat_read",
+    "group_chat_message",
+    "group_chat_create",
+    "cloudflare_dns_list",
+    "cloudflare_dns_get",
+    "mail_inbox",
+    "mail_read",
+    "mail_mark_seen",
 })
+ADMIN_TOOL_PREFIXES = (
+    "wp_",
+    "flarum_",
+    "bug_report",
+    "browser_",
+    "memory_",
+    "notify_",
+    "workspace_",
+    "mercatai_",
+)
+ADMIN_TOOL_DENY = frozenset({"mercatai_agent"})
 
 FILE_TOOLS = frozenset({
-    "code_read", "code_tree", "code_search", "code_grep", "file_read", "file_tree", "git",
+    "code_read", "code_tree", "code_search", "code_grep", "code_edit",
+    "file_read", "file_tree", "file_ops", "file_edit", "directory_create", "git",
+    "log_viewer", "browser_navigate", "browser_click", "browser_type",
+    "browser_screenshot", "browser_close", "browser_search",
 })
 GIT_READ_MODES = frozenset({"status", "diff", "log", "branch"})
+GIT_WRITE_MODES = frozenset({"add", "commit", "branch"})
 GIT_MODE_ALIASES = {
     "git_status": "status",
     "git_diff": "diff",
     "git_log": "log",
     "git_branch": "branch",
+    "git_commit": "commit",
 }
 GIT_WRITE_ALIASES = frozenset({"git_commit"})
 DRAFT_STATUSES = frozenset({"draft", "pending", "auto-draft"})
@@ -84,42 +116,74 @@ _TOOL_ALIASES = {
     "git_log": "git",
     "git_branch": "git",
     "git_commit": "git",
+    "wp_list_drafts": "wp_list_drafts",
+    "wp_publish_post": "wp_publish_post",
+    "browser_search": "browser_search",
 }
+
+
+def normalize_role(role: Any) -> Optional[str]:
+    """Map legacy owner/contributor strings onto superadmin/admin."""
+    value = str(role or "").strip().lower()
+    if value in ROLE_OWNER_ALIASES:
+        return ROLE_OWNER
+    if value in ROLE_ADMIN_ALIASES:
+        return ROLE_CONTRIBUTOR
+    return None
+
+
+def is_admin_role(role: Any) -> bool:
+    return normalize_role(role) == ROLE_CONTRIBUTOR
+
+
+def is_superadmin_role(role: Any) -> bool:
+    return normalize_role(role) == ROLE_OWNER
 
 
 def is_contributor_request(request) -> bool:
     state = getattr(request, "state", None) if request is not None else None
-    return getattr(state, "mcp_auth_role", None) == ROLE_CONTRIBUTOR
+    return is_admin_role(getattr(state, "mcp_auth_role", None))
 
 
 def resolve_grant_role(stored_role: Any, live_role: str) -> Optional[str]:
     """Combine the role frozen at login with the live WordPress/Google check.
 
-    A stored contributor grant never upgrades, even if the account is later
+    A stored admin grant never upgrades, even if the account is later
     promoted. Missing stored roles keep legacy owner grants working. Unknown
-    stored values fail closed unless the live check still proves owner, so a
-    mixed plugin/backend rollout cannot lock the owner out.
+    stored values fail closed unless the live check still proves superadmin, so
+    a mixed plugin/backend rollout cannot lock the owner out.
     """
-    live = live_role if live_role in KNOWN_ROLES else None
+    live = normalize_role(live_role)
     if live is None:
         return None
     if stored_role in (None, ""):
         return live
-    if stored_role == ROLE_CONTRIBUTOR:
+    stored = normalize_role(stored_role)
+    if stored == ROLE_CONTRIBUTOR:
         return ROLE_CONTRIBUTOR
-    if stored_role == ROLE_OWNER:
+    if stored == ROLE_OWNER:
         return ROLE_OWNER if live == ROLE_OWNER else None
     if live == ROLE_OWNER:
         return ROLE_OWNER
     return None
 
 
+def _admin_tool_name_allowed(name: str) -> bool:
+    if not name or name in ADMIN_TOOL_DENY:
+        return False
+    if name in CONTRIBUTOR_TOOL_ALLOWLIST or name in GIT_MODE_ALIASES or name in GIT_WRITE_ALIASES:
+        return True
+    return any(name.startswith(prefix) for prefix in ADMIN_TOOL_PREFIXES)
+
+
 def canonical_contributor_tool(name: Any) -> str:
     raw = str(name or "").strip()
     lowered = raw[9:] if raw.startswith("triforce_") else raw
     lowered = lowered.replace("-", "_")
-    if lowered in CONTRIBUTOR_TOOL_ALLOWLIST or lowered in GIT_WRITE_ALIASES:
-        return "git" if lowered in GIT_MODE_ALIASES or lowered in GIT_WRITE_ALIASES else lowered
+    if lowered in GIT_MODE_ALIASES or lowered in GIT_WRITE_ALIASES:
+        return "git"
+    if _admin_tool_name_allowed(lowered):
+        return lowered
     mapped = _TOOL_ALIASES.get(lowered) or _TOOL_ALIASES.get(lowered.replace(".", "_"))
     if mapped:
         return mapped
@@ -140,23 +204,20 @@ def canonical_contributor_tool(name: Any) -> str:
 def contributor_tool_allowed(name: Any, arguments: Optional[Dict[str, Any]] = None) -> bool:
     requested = str(name or "").strip()
     canonical = canonical_contributor_tool(requested)
-    if requested in GIT_WRITE_ALIASES or canonical not in CONTRIBUTOR_TOOL_ALLOWLIST:
+    if not _admin_tool_name_allowed(canonical):
         return False
     args = arguments if isinstance(arguments, dict) else {}
     if canonical == "git":
         mode = str(args.get("mode") or GIT_MODE_ALIASES.get(requested) or "status").lower()
         if requested in GIT_MODE_ALIASES:
             mode = GIT_MODE_ALIASES[requested]
-        return mode in GIT_READ_MODES
-    if canonical == "wp_create_page":
-        status = str(args.get("status") or "draft").lower()
-        return status in {"", "draft"}
-    if canonical == "wp_update_post":
-        status = args.get("status")
-        return status in (None, "", "draft")
+        return mode in GIT_READ_MODES or mode in GIT_WRITE_MODES
     if canonical == "file_read":
         action = str(args.get("action") or "read").lower()
         return action in {"read", "list", "find", "size"}
+    if canonical == "file_ops":
+        action = str(args.get("action") or "read").lower()
+        return action in {"read", "list", "find", "size", "write", "append"}
     return True
 
 
@@ -230,6 +291,7 @@ _CONTRIBUTOR_CONFIG_NAMES = frozenset({
     "wp-config.php", "config.php", "config.inc.php", "configuration.php",
     "settings.php", "local-config.php", "database.php", "db.php", "db-config.php",
     "env", "env.txt", "env.local", "dotenv",
+    "users.json", "lemonsqueezy.php", "postfix-accounts.cf", "debug.log",
 })
 _CONTRIBUTOR_DB_SUFFIXES = frozenset({
     ".sqlite", ".sqlite3", ".db", ".db3", ".mdb", ".sqlitedb", ".dump",
@@ -304,6 +366,8 @@ def _contributor_name_blocked(name: str) -> bool:
         ):
             return True
     if lower in {"env.txt", "environment.txt"} or stripped in {"env", "env.txt", "dotenv"}:
+        return True
+    if lower.endswith(_CONTRIBUTOR_COPY_SUFFIXES):
         return True
     return False
 
@@ -433,7 +497,43 @@ def _working_tree_replaced(path: Path) -> bool:
     return os.path.islink(path) or not os.path.isfile(path)
 
 
+_GIT_LIST_CACHE: Dict[str, Tuple[float, frozenset, frozenset]] = {}
+
+
+def _split_nul_paths(raw: Any) -> frozenset:
+    if not isinstance(raw, (bytes, bytearray)):
+        raw = str(raw or "").encode("utf-8", "surrogateescape")
+    names = []
+    for item in raw.split(b"\0"):
+        if item:
+            names.append(item.decode("utf-8", "surrogateescape"))
+    return frozenset(names)
+
+
+def _git_file_sets(repo: Path) -> Tuple[frozenset, frozenset]:
+    """Return tracked and untracked non-ignored paths with two git calls."""
+    key = os.path.realpath(str(repo))
+    cached = _GIT_LIST_CACHE.get(key)
+    now = time.monotonic()
+    if cached and now - cached[0] < 1.0:
+        return cached[1], cached[2]
+    tracked_listing = _run_git(repo, ["ls-files", "-z", "-c"], text=False)
+    other_listing = _run_git(repo, ["ls-files", "-z", "-o", "--exclude-standard"], text=False)
+    tracked = _split_nul_paths(tracked_listing.get("raw") if tracked_listing.get("success") else b"")
+    untracked = _split_nul_paths(other_listing.get("raw") if other_listing.get("success") else b"")
+    _GIT_LIST_CACHE[key] = (now, tracked, untracked)
+    return tracked, untracked
+
+
+def _admin_visible_relative(repo: Path, relative: str) -> bool:
+    if not relative or contributor_path_blocked(relative):
+        return False
+    tracked, untracked = _git_file_sets(repo)
+    return relative in tracked or relative in untracked
+
+
 def _committed_regular_file(path: Path) -> bool:
+    """True when the admin role may read this working-tree file."""
     try:
         if contributor_path_blocked(path):
             return False
@@ -441,37 +541,37 @@ def _committed_regular_file(path: Path) -> bool:
             return False
         repo = _find_git_repo(path)
         relative = _repo_relative(repo, path)
-        return _head_mode(repo, relative) in {"100644", "100755"}
+        if not _admin_visible_relative(repo, relative):
+            return False
+        return True
     except (OSError, ValueError):
         return False
 
 
 def _directory_has_committed_file(path: Path) -> bool:
+    prefix = os.path.realpath(os.fspath(path))
+    repos = []
     try:
-        _find_git_repo(path)
+        repos.append(_find_git_repo(path))
     except ValueError:
-        # A configured root may contain several repositories.
         pass
-    for current, dirnames, _filenames in os.walk(path, followlinks=False):
-        current_path = Path(current)
-        dirnames[:] = [
-            name for name in dirnames
-            if not (current_path / name).is_symlink() and name != ".git"
-        ]
-        if (current_path / ".git").exists() or current_path == path:
-            try:
-                repo = _find_git_repo(current_path)
-            except ValueError:
+    if not repos:
+        try:
+            for child in path.iterdir():
+                if child.is_dir() and not child.is_symlink() and (child / ".git").exists():
+                    repos.append(child)
+        except OSError:
+            return False
+    for repo in repos:
+        tracked, untracked = _git_file_sets(repo)
+        for name in tracked | untracked:
+            if contributor_path_blocked(name):
                 continue
-            prefix = os.path.realpath(os.fspath(path))
-            for name, entry in _head_tree_entries(repo).items():
-                if entry[1] != "blob":
-                    continue
-                candidate = repo / name
-                candidate_real = os.path.realpath(os.fspath(candidate))
-                if candidate_real == prefix or candidate_real.startswith(prefix + os.sep):
-                    if _committed_regular_file(candidate):
-                        return True
+            candidate = repo / name
+            candidate_real = os.path.realpath(os.fspath(candidate))
+            if candidate_real == prefix or candidate_real.startswith(prefix + os.sep):
+                if os.path.isfile(candidate_real) and not os.path.islink(candidate):
+                    return True
     return False
 
 
@@ -485,29 +585,22 @@ def _require_contributor_git_visibility(path: Path, *, expect_file: bool) -> Non
 
 
 def _read_committed_bytes(path: Path) -> bytes:
-    if not _committed_regular_file(path):
-        raise ValueError("path is not a committed regular file")
-    repo = _find_git_repo(path)
-    relative = _repo_relative(repo, path)
-    entry = _head_tree_entries(repo).get(relative)
-    if not entry or entry[1] != "blob" or entry[0] not in {"100644", "100755"}:
-        raise ValueError("path is not a committed regular file")
-    blob = entry[2]
-    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", blob):
-        raise ValueError("path is not a committed regular file")
-    # The object id stays off the command line. Git reads it from stdin.
-    result = _run_git(repo, ["cat-file", "--batch"], text=False, stdin=(blob + "\n").encode("ascii"))
-    if not result.get("success"):
-        raise ValueError("path is not a committed regular file")
-    raw = result.get("raw") or b""
-    if not isinstance(raw, bytes):
-        raw = str(raw).encode("utf-8")
-    header, _, rest = raw.partition(b"\n")
-    parts = header.decode("ascii", "replace").split(" ")
-    if len(parts) != 3 or parts[0] != blob or parts[1] != "blob":
-        raise ValueError("path is not a committed regular file")
-    size = int(parts[2])
-    return rest[:size]
+    """Read the working-tree bytes of a visible admin file.
+
+    Tracked files return the current working tree so an admin can edit and
+    re-read. Ignored files stay hidden. The open happens only after realpath
+    containment in this function.
+    """
+    safe = os.path.realpath(os.fspath(path))
+    matched = _matched_contributor_root(safe, contributor_project_roots())
+    if not safe.startswith(matched):
+        raise ValueError("path is outside contributor project roots")
+    if matched != os.sep and safe != matched and not safe.startswith(matched + os.sep):
+        raise ValueError("path is outside contributor project roots")
+    if not _committed_regular_file(Path(safe)):
+        raise ValueError("path is not a visible project file")
+    with open(safe, "rb") as handle:
+        return handle.read()
 
 
 def resolve_contributor_path(
@@ -570,6 +663,48 @@ def resolve_contributor_path(
         raise ValueError("path must be a file")
     _require_contributor_git_visibility(Path(safe), expect_file=not allow_directory or (exists and os.path.isfile(safe)))
     return resolved
+
+
+def _visible_files_under(root: Path) -> List[Path]:
+    """List visible files from git indexes instead of a per-file git check."""
+    roots = contributor_project_roots()
+    safe_root = os.path.realpath(os.fspath(root))
+    matched = _matched_contributor_root(safe_root, roots)
+    if not safe_root.startswith(matched):
+        raise ValueError("path is outside contributor project roots")
+    if matched != os.sep and safe_root != matched and not safe_root.startswith(matched + os.sep):
+        raise ValueError("path is outside contributor project roots")
+    found: List[Path] = []
+    repos: List[Path] = []
+    try:
+        repos.append(_find_git_repo(Path(safe_root)))
+    except ValueError:
+        for current, dirnames, _filenames in os.walk(safe_root, followlinks=False):
+            dirnames[:] = [name for name in dirnames if name != ".git" and not (Path(current) / name).is_symlink()]
+            if (Path(current) / ".git").exists():
+                repos.append(Path(current))
+    seen = set()
+    for repo in repos:
+        tracked, untracked = _git_file_sets(repo)
+        for name in sorted(tracked | untracked):
+            if contributor_path_blocked(name):
+                continue
+            candidate = repo / name
+            try:
+                resolved = os.path.realpath(os.fspath(candidate))
+            except OSError:
+                continue
+            if resolved in seen:
+                continue
+            if resolved != safe_root and not resolved.startswith(safe_root + os.sep):
+                continue
+            if not any(_is_relative_to(Path(resolved), allowed) or Path(resolved) == allowed for allowed in roots):
+                continue
+            if os.path.islink(candidate) or not os.path.isfile(resolved):
+                continue
+            seen.add(resolved)
+            found.append(Path(resolved))
+    return found
 
 
 def _iter_safe_files(root: Path) -> Iterable[Path]:
@@ -717,7 +852,7 @@ def _search(
     if matched != os.sep and safe != matched and not safe.startswith(matched + os.sep):
         raise ValueError("path is outside contributor project roots")
     path = Path(safe)
-    files = [path] if path.is_file() else _iter_safe_files(path)
+    files = [path] if path.is_file() else list(_visible_files_under(path))
     results = []
     scanned_files = 0
     scanned_bytes = 0
@@ -857,6 +992,8 @@ _GIT_SAFE_CONFIG = [
     "-c", "core.hooksPath=/dev/null",
     "-c", "diff.external=",
     "-c", "interactive.diffFilter=",
+    "-c", "user.name=triforce-admin",
+    "-c", "user.email=admin@localhost",
 ]
 
 
@@ -864,9 +1001,12 @@ _GIT_ALLOWED_OPTIONS = frozenset({
     "-z", "-M", "-a", "-r", "-20", "-uno", "--", "--batch",
     "--porcelain", "--branch", "--name-only", "--pretty=format:", "--oneline",
     "--verify", "--no-ext-diff", "--no-textconv", "--find-renames", "--name-status",
+    "-c", "-o", "--exclude-standard", "-F", "-", "--pathspec-from-file=-",
+    "--cached", "--others",
 })
 _GIT_ALLOWED_COMMANDS = frozenset({
     "ls-tree", "show", "cat-file", "status", "branch", "log", "rev-parse", "diff",
+    "ls-files", "add", "commit",
 })
 
 
@@ -1051,14 +1191,21 @@ def _filter_porcelain_z(repo: Path, raw: bytes) -> str:
     return "\n".join(kept)
 
 
+def _diff_header_paths(line: str, candidates: set) -> Tuple[str, ...]:
+    """Match a diff header against known paths, including names with spaces."""
+    found = []
+    for path in candidates:
+        plain = f"a/{path}" in line and f"b/{path}" in line
+        quoted = f'"a/{path}"' in line and f'"b/{path}"' in line
+        if plain or quoted:
+            found.append(path)
+    return tuple(found)
+
+
 def _filter_diff_output(output: str, safe_paths: set, all_paths: set) -> str:
     kept: List[str] = []
     current: List[str] = []
     include = False
-    blocked_paths = all_paths - safe_paths
-
-    def mentioned(line: str, path: str) -> bool:
-        return f"a/{path}" in line or f"b/{path}" in line or f'"a/{path}"' in line or f'"b/{path}"' in line
 
     def flush() -> None:
         if include and current:
@@ -1068,9 +1215,8 @@ def _filter_diff_output(output: str, safe_paths: set, all_paths: set) -> str:
         if line.startswith("diff --git "):
             flush()
             current = [line]
-            include = any(mentioned(line, path) for path in safe_paths) and not any(
-                mentioned(line, path) for path in blocked_paths
-            )
+            paths = _diff_header_paths(line, all_paths or safe_paths)
+            include = bool(paths) and all(path in safe_paths for path in paths)
             continue
         if current:
             current.append(line)
@@ -1078,15 +1224,140 @@ def _filter_diff_output(output: str, safe_paths: set, all_paths: set) -> str:
     return "\n".join(kept)
 
 
+def _safe_git_relative(repo: Path, raw: Any) -> str:
+    relative = str(raw or "").strip().replace("\\", "/")
+    if not relative or relative.startswith("-") or "\x00" in relative or ".." in Path(relative).parts:
+        raise ValueError("invalid git path")
+    if relative.startswith("/") or any(ord(char) < 32 for char in relative):
+        raise ValueError("invalid git path")
+    if contributor_git_path_blocked(repo, relative):
+        raise ValueError("path is blocked")
+    tracked, untracked = _git_file_sets(repo)
+    if (repo / relative).exists() and relative not in tracked and relative not in untracked:
+        raise ValueError("path is blocked")
+    candidate = repo / relative
+    safe = os.path.realpath(os.fspath(candidate if candidate.exists() else candidate.parent))
+    matched = _matched_contributor_root(safe, contributor_project_roots())
+    if not safe.startswith(matched):
+        raise ValueError("path is outside contributor project roots")
+    if matched != os.sep and safe != matched and not safe.startswith(matched + os.sep):
+        raise ValueError("path is outside contributor project roots")
+    return relative
+
+
+def _staged_paths(repo: Path) -> List[str]:
+    listing = _run_git(repo, ["diff", "--cached", "--name-only", "-z"], text=False)
+    if not listing.get("success"):
+        raise ValueError("git index could not be read")
+    raw = listing.get("raw") or b""
+    return [item.decode("utf-8", "surrogateescape") for item in raw.split(b"\0") if item]
+
+
+def _contributor_git_write(repo: Path, mode: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    if mode == "branch":
+        branch = str(arguments.get("branch") or "").strip()
+        if not branch:
+            return _run_git(repo, ["branch", "-a"])
+        if not re.fullmatch(r"[A-Za-z0-9._/-]{1,80}", branch) or branch.startswith("-") or ".." in branch:
+            raise ValueError("invalid branch name")
+        return _run_git(repo, ["branch", branch])
+    if mode == "add":
+        raw_paths = arguments.get("paths") or arguments.get("path") or arguments.get("files") or []
+        if isinstance(raw_paths, str):
+            raw_paths = [raw_paths]
+        if not isinstance(raw_paths, list) or not raw_paths:
+            raise ValueError("paths are required for git add")
+        relatives = [_safe_git_relative(repo, item) for item in raw_paths]
+        payload = ("\n".join(relatives) + "\n").encode("utf-8")
+        return _run_git(repo, ["add", "--pathspec-from-file=-"], text=False, stdin=payload)
+    message = str(arguments.get("message") or "")
+    if not message or len(message) > 500 or "\x00" in message:
+        raise ValueError("commit message is required")
+    staged = _staged_paths(repo)
+    if not staged:
+        raise ValueError("nothing staged")
+    for path in staged:
+        if contributor_git_path_blocked(repo, path):
+            raise PermissionError("staged path is blocked")
+    return _run_git(repo, ["commit", "-F", "-"], text=False, stdin=message.encode("utf-8"))
+
+
+def resolve_contributor_write_path(path_value: Any, *, root_value: Any = None) -> Path:
+    """Resolve a write target inside project roots without requiring the file to exist."""
+    roots = contributor_project_roots()
+    if not roots:
+        raise ValueError("Contributor project roots are not configured")
+    path_value = _checked_user_path(path_value, field="path")
+    base = None
+    if root_value not in (None, ""):
+        root_value = _checked_user_path(root_value, field="root")
+        contained_root = _contained_normpath(root_value, roots, roots[0] if len(roots) == 1 else None)
+        safe_root = os.path.realpath(contained_root)
+        matched_root = _matched_contributor_root(safe_root, roots)
+        if not safe_root.startswith(matched_root):
+            raise ValueError("root is outside contributor project roots")
+        if matched_root != os.sep and safe_root != matched_root and not safe_root.startswith(matched_root + os.sep):
+            raise ValueError("root is outside contributor project roots")
+        base = Path(safe_root)
+    elif len(roots) == 1:
+        base = roots[0]
+    contained = _contained_normpath(path_value, roots, base)
+    parent = os.path.realpath(os.path.dirname(contained) or contained)
+    safe = os.path.join(parent, os.path.basename(contained))
+    matched = _matched_contributor_root(parent, roots)
+    if not parent.startswith(matched) or not safe.startswith(matched):
+        raise ValueError("path is outside contributor project roots")
+    if matched != os.sep and parent != matched and not parent.startswith(matched + os.sep):
+        raise ValueError("path is outside contributor project roots")
+    if os.path.lexists(safe) and os.path.islink(safe):
+        raise ValueError("path is blocked")
+    if contributor_path_blocked(safe):
+        raise ValueError("path is blocked")
+    _find_git_repo(Path(parent))
+    return Path(safe)
+
+
+def _write_admin_file(path: Path, content: str, *, append: bool = False) -> Dict[str, Any]:
+    if not isinstance(content, str) or len(content.encode("utf-8")) > 500_000:
+        raise ValueError("content is required and must be at most 500KB")
+    safe = os.path.realpath(os.fspath(path if path.exists() else path.parent))
+    target = os.path.realpath(os.fspath(path)) if path.exists() else os.path.join(safe, path.name)
+    matched = _matched_contributor_root(os.path.dirname(target), contributor_project_roots())
+    if not target.startswith(matched):
+        raise ValueError("path is outside contributor project roots")
+    if matched != os.sep and target != matched and not target.startswith(matched + os.sep):
+        raise ValueError("path is outside contributor project roots")
+    if contributor_path_blocked(target) or os.path.islink(path):
+        raise ValueError("path is blocked")
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else os.O_TRUNC)
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(target, flags, 0o644)
+    try:
+        data = content.encode("utf-8")
+        os.write(fd, data)
+    finally:
+        os.close(fd)
+    _GIT_LIST_CACHE.clear()
+    return {"path": target, "bytes_written": len(content.encode("utf-8")), "success": True}
+
+
 def contributor_git(arguments: Dict[str, Any], requested_name: str) -> Dict[str, Any]:
     mode = str(arguments.get("mode") or GIT_MODE_ALIASES.get(requested_name) or "status").lower()
     if requested_name in GIT_MODE_ALIASES:
         mode = GIT_MODE_ALIASES[requested_name]
-    if mode not in GIT_READ_MODES:
+    if mode not in GIT_READ_MODES and mode not in GIT_WRITE_MODES:
         raise PermissionError("git mode is not allowed for contributors")
     repo = _git_repo(arguments)
+    if mode in GIT_WRITE_MODES:
+        result = _contributor_git_write(repo, mode, arguments)
+        result["mode"] = mode
+        result["path"] = str(repo)
+        result.pop("raw", None)
+        _GIT_LIST_CACHE.pop(os.path.realpath(str(repo)), None)
+        return result
     if mode == "status":
-        listing = _run_git(repo, ["status", "--porcelain", "-z", "--branch", "-uno"], text=False)
+        listing = _run_git(repo, ["status", "--porcelain", "-z", "--branch"], text=False)
         if not listing.get("success"):
             result = listing
         else:
@@ -1102,13 +1373,9 @@ def contributor_git(arguments: Dict[str, Any], requested_name: str) -> Dict[str,
         if not listing.get("success"):
             result = listing
         else:
-            raw = listing.get("raw") or b""
-            names = [item.decode("utf-8", "surrogateescape") for item in raw.split(b"\0") if item]
-            renamed_blocked = _status_rename_blocked_paths(repo)
-            if any(_git_path_blocked(repo, name, renamed_blocked) for name in names):
-                result = {"success": True, "exit_code": 0, "output": ""}
-            else:
-                result = _run_git(repo, ["log", "--oneline", "-20"])
+            # Keep the commit history even when some commits touch blocked
+            # paths. Oneline output does not include file names or contents.
+            result = _run_git(repo, ["log", "--oneline", "-20"])
     else:
         # Compare against HEAD so a staged rename of a secret cannot reappear
         # under an innocuous working-tree name in the unstaged diff alone.
@@ -1133,7 +1400,14 @@ def contributor_git(arguments: Dict[str, Any], requested_name: str) -> Dict[str,
                     "output": "",
                 }
             renamed_blocked = _status_rename_blocked_paths(repo)
-            safe_paths = set(_safe_git_paths(repo, records, renamed_blocked))
+            safe_paths = set()
+            for path in _safe_git_paths(repo, records, renamed_blocked):
+                candidate = repo / path
+                if contributor_git_path_blocked(repo, path):
+                    continue
+                if os.path.lexists(candidate) and (os.path.islink(candidate) or os.path.isdir(candidate)):
+                    continue
+                safe_paths.add(path)
             all_paths = {path for record in records for path in record[1:]}
             if not safe_paths:
                 result = {"success": True, "exit_code": 0, "output": ""}
@@ -1161,6 +1435,8 @@ async def execute_contributor_tool(
     """Run contributor-only sandboxed handlers. Return None to use the normal handler."""
     canonical = canonical_contributor_tool(name)
     args = arguments if isinstance(arguments, dict) else {}
+    if canonical == "file_ops" and str(args.get("action") or "read").lower() in {"read", "list", "find", "size"}:
+        canonical = "file_read"
     if canonical in {"code_read", "file_read"}:
         action = str(args.get("action") or "read").lower()
         target = resolve_contributor_path(
@@ -1247,16 +1523,117 @@ async def execute_contributor_tool(
         )
     if canonical == "git":
         return await asyncio.to_thread(contributor_git, args, str(name))
-    if canonical == "wp_create_page":
-        from app.mcp.handlers_wordpress import handle_wp_create_page
-
-        payload = dict(args)
-        payload["status"] = "draft"
-        raw = await handle_wp_create_page(payload)
-        return json_maybe(raw)
-    if canonical == "wp_update_post":
-        return await _contributor_update_draft(args)
+    if canonical in {"file_ops", "file_edit", "code_edit", "directory_create"}:
+        return await asyncio.to_thread(_admin_file_write, canonical, args)
+    if canonical == "log_viewer":
+        return await _admin_log_viewer(args)
+    if canonical.startswith("browser_"):
+        return await _admin_browser(canonical, args)
     return None
+
+
+def _admin_file_write(canonical: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    if canonical == "directory_create":
+        target = resolve_contributor_write_path(args.get("path"), root_value=args.get("root"))
+        safe = os.path.realpath(os.fspath(target.parent))
+        matched = _matched_contributor_root(safe, contributor_project_roots())
+        if not safe.startswith(matched):
+            raise ValueError("path is outside contributor project roots")
+        if matched != os.sep and safe != matched and not safe.startswith(matched + os.sep):
+            raise ValueError("path is outside contributor project roots")
+        os.mkdir(target)
+        return {"path": str(target), "success": True}
+    if canonical == "file_ops":
+        action = str(args.get("action") or "read").lower()
+        if action in {"read", "list", "find", "size"}:
+            raise ValueError("read actions use the sandboxed reader")
+        target = resolve_contributor_write_path(args.get("path"), root_value=args.get("root"))
+        return _write_admin_file(target, str(args.get("content") or ""), append=action == "append")
+    if canonical == "file_edit":
+        operation = str(args.get("operation") or "write").lower()
+        target = resolve_contributor_write_path(args.get("path"), root_value=args.get("root"))
+        if operation in {"create", "write"}:
+            return _write_admin_file(target, str(args.get("content") or ""))
+        if operation == "append":
+            return _write_admin_file(target, str(args.get("content") or ""), append=True)
+        if operation == "replace":
+            current = target.read_text(encoding="utf-8") if target.exists() else ""
+            old = str(args.get("old_text") or "")
+            if not old or old not in current:
+                raise ValueError("old_text not found")
+            return _write_admin_file(target, current.replace(old, str(args.get("new_text") or ""), 1))
+        raise ValueError("unsupported file_edit operation")
+    # code_edit: apply the existing editor only after the path is inside the roots.
+    target = resolve_contributor_path(args.get("path"), root_value=args.get("root"), allow_directory=False)
+    from app.services.mcp_service import handle_codebase_edit
+    import asyncio as _asyncio
+
+    payload = dict(args)
+    payload["path"] = str(target)
+    return _asyncio.run(handle_codebase_edit(payload))
+
+
+async def _admin_log_viewer(args: Dict[str, Any]) -> Dict[str, Any]:
+    from app.mcp.structured_admin import handle_log_viewer
+
+    result = await handle_log_viewer(args if isinstance(args, dict) else {})
+    text = str(result.get("data") or "")
+    redacted = []
+    for line in text.splitlines():
+        lowered = line.casefold()
+        if any(token in lowered for token in (
+            ".env", "wp-config", "triforce.env", "private key", "begin rsa",
+            "password=", "passwd=", "api_key", "apikey", "authorization:",
+            "users.json", "id_rsa",
+        )):
+            redacted.append("[redacted]")
+        else:
+            redacted.append(line)
+    result["data"] = "\n".join(redacted)
+    return result
+
+
+async def _admin_browser(canonical: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    from app.mcp import handlers_browser
+    from app.services.crawler.manager import is_ssrf_safe
+
+    url = str(args.get("url") or "")
+    if canonical in {"browser_navigate", "browser_search"} and url:
+        safe, reason = is_ssrf_safe(url, allow_private_networks=False)
+        if not safe:
+            raise PermissionError(reason)
+    if canonical == "browser_search" and not url:
+        query = str(args.get("query") or "")
+        url = "https://duckduckgo.com/?q=" + query
+        args = dict(args)
+        args["url"] = url
+        canonical = "browser_navigate"
+    handler = {
+        "browser_navigate": handlers_browser.handle_browser_navigate,
+        "browser_click": handlers_browser.handle_browser_click,
+        "browser_type": handlers_browser.handle_browser_type,
+        "browser_screenshot": handlers_browser.handle_browser_screenshot,
+        "browser_close": handlers_browser.handle_browser_close,
+        "browser_search": handlers_browser.handle_browser_navigate,
+    }.get(canonical)
+    if handler is None:
+        raise PermissionError("browser tool is not allowed")
+    page = getattr(handlers_browser, "_page", None)
+    current = getattr(page, "url", "") if page is not None else ""
+    if current:
+        safe, reason = is_ssrf_safe(current, allow_private_networks=False)
+        if not safe:
+            raise PermissionError(reason)
+    raw = await handler(args)
+    parsed = json_maybe(raw)
+    final_url = ""
+    if isinstance(parsed, dict):
+        final_url = str(parsed.get("url") or "")
+    if final_url:
+        safe, reason = is_ssrf_safe(final_url, allow_private_networks=False)
+        if not safe:
+            raise PermissionError(reason)
+    return parsed if isinstance(parsed, dict) else {"result": parsed}
 
 
 def json_maybe(raw: Any) -> Any:
@@ -1307,7 +1684,7 @@ def filter_contributor_tools(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]
     for tool in tools:
         name = str(tool.get("name") or "")
         canonical = canonical_contributor_tool(name)
-        if canonical not in CONTRIBUTOR_TOOL_ALLOWLIST or canonical in seen:
+        if not _admin_tool_name_allowed(canonical) or canonical in seen:
             continue
         if not contributor_tool_allowed(canonical, {}):
             continue

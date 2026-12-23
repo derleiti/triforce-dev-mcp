@@ -332,7 +332,7 @@ async def login(provider: str, request: Request):
         identity = await run_in_threadpool(
             google_identity, form.get("credential", ""), nonce
         )
-        identity["role"] = "owner"
+        identity["role"] = "superadmin"
     else:
         raise HTTPException(400, "Unknown provider")
     csrf = secrets.token_urlsafe(32)
@@ -340,14 +340,16 @@ async def login(provider: str, request: Request):
         cookie = auth.save(
             db, "consent", dict(**pending, identity=identity, csrf=csrf, role=identity.get("role")), 300
         )
-    contributor = identity.get("role") == "contributor"
+    from app.services.dev_contributor import is_admin_role
+
+    contributor = is_admin_role(identity.get("role"))
     warning = (
-        "Dieser KI-Anbieter erhält eingeschränkten Contributor-Zugriff: Website-Inhalte als Entwürfe, Lesen konfigurierter Projekte sowie Suche, Crawl, Chat und Modelle. Shell, Serververwaltung, Geheimnisse, Veröffentlichung und Löschen bleiben gesperrt. Nur freigeben, wenn du diese Verbindung selbst gestartet hast."
+        "Dieser KI-Anbieter erhält Admin-Zugriff auf den Hetzner-Server: WordPress, Flarum, konfigurierte Projekte sowie freigegebene Server-Tools. Zugriff auf zombie-pc, Shell, Vault und Host-Steuerung bleibt Superadmin vorbehalten. Nur freigeben, wenn du diese Verbindung selbst gestartet hast."
         if contributor
-        else "Dieser KI-Anbieter erhält erneuerbaren Vollzugriff auf TriForce, einschließlich Shell, Dateien und Serververwaltung. Nur freigeben, wenn du diese Verbindung selbst gestartet hast."
+        else "Dieser KI-Anbieter erhält erneuerbaren Superadmin-Vollzugriff auf TriForce, einschließlich Shell, Dateien, Serververwaltung und zombie-pc. Nur freigeben, wenn du diese Verbindung selbst gestartet hast."
     )
     allow_label = "Eingeschränkten Zugriff erlauben" if contributor else "Vollzugriff erlauben"
-    heading = "Contributor-Zugriff erlauben?" if contributor else "Dev-Zugriff erlauben?"
+    heading = "Admin-Zugriff erlauben?" if contributor else "Dev-Zugriff erlauben?"
     return bind(
         page(f"""<small>{escape(identity["email"])}</small><h1>{heading}</h1>
         <p>Client{(" " + escape(pending["client_name"])) if pending.get("client_name") else ""} <code>{escape(pending["client_id"])}</code></p>

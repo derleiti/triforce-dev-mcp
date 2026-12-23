@@ -11,15 +11,16 @@ function triforce_is_admin($user) {
 }
 
 function triforce_is_contributor($user) {
-    return $user && !triforce_is_admin($user) && user_can($user, 'triforce_contributor');
+    return $user && !triforce_is_admin($user)
+        && (user_can($user, 'triforce_contributor') || user_can($user, 'triforce_admin'));
 }
 
 function triforce_dev_role($user) {
     if (triforce_is_admin($user)) {
-        return 'owner';
+        return 'superadmin';
     }
     if (triforce_is_contributor($user)) {
-        return 'contributor';
+        return 'admin';
     }
     return '';
 }

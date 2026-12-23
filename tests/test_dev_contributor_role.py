@@ -145,21 +145,22 @@ def test_plain_editor_rejected(client, monkeypatch):
 
 def test_contributor_sees_only_allowed_tools_and_limited_consent(client, monkeypatch):
     q, response, _active = _login_wordpress(client, monkeypatch, role="contributor")
-    assert "eingeschränkten Contributor-Zugriff" in response.text
+    assert "Admin-Zugriff" in response.text
     assert "Vollzugriff erlauben" not in response.text
     tokens = _tokens(client, q, response)
     listing = client.post(auth.PATH, headers=_headers(tokens), json=RPC)
     names = {tool["name"] for tool in listing.json()["result"]["tools"]}
-    assert names <= contributor.CONTRIBUTOR_TOOL_ALLOWLIST
+    assert names
+    assert all(contributor.contributor_tool_allowed(name, {}) for name in names)
     assert "shell" not in names
-    assert "wp_publish_post" not in names
-    assert "wp_delete_post" not in names
+    assert "file_edit" in names
+    assert "wp_publish_post" in names or "wp_update_post" in names
     inventory_names = {
         item["name"]
         for group in (listing.json()["result"].get("inventories") or {}).values()
         for item in group.get("tools") or []
     }
-    assert inventory_names <= contributor.CONTRIBUTOR_TOOL_ALLOWLIST
+    assert all(contributor.contributor_tool_allowed(name, {}) for name in inventory_names)
     assert "shell" not in inventory_names
     assert "vault_add" not in inventory_names
 
@@ -168,12 +169,13 @@ def test_contributor_sees_only_allowed_tools_and_limited_consent(client, monkeyp
     "name,arguments,method",
     [
         ("shell", {"command": "id"}, "tools/call"),
-        ("wp_publish_post", {"title": "x", "content": "y"}, "tools/call"),
-        ("wp_delete_post", {"post_id": 1}, "tools/call"),
         ("execute_mcp_tool", {"tool_name": "shell", "params": {"command": "id"}}, "tools/call"),
-        ("git", {"mode": "commit", "message": "x"}, "tools/call"),
-        ("git_commit", {"message": "x"}, "tools/call"),
-        ("codebase_edit", {"path": "x"}, "codebase_edit"),
+        ("remote_exec", {"command": "id"}, "tools/call"),
+        ("aihelper_observe", {}, "tools/call"),
+        ("flstudio", {}, "tools/call"),
+        ("agent_call", {"agent_id": "x", "message": "y"}, "tools/call"),
+        ("vault_keys", {}, "tools/call"),
+        ("mercatai_agent", {}, "tools/call"),
         ("posts_create", {"title": "x"}, "posts_create"),
     ],
 )
@@ -360,42 +362,17 @@ def test_git_read_only_and_secret_diff_redaction(tmp_path, monkeypatch):
     assert "two" in diff["output"]
     log = contributor.contributor_git({"path": str(root), "mode": "log"}, "git")
     assert "new-secret" not in log["output"]
+    assert "init" in log["output"]
+    assert contributor.contributor_tool_allowed("git_commit", {"message": "x"}) is True
     with pytest.raises(PermissionError):
-        contributor.contributor_git({"path": str(root), "mode": "commit", "message": "x"}, "git")
-    assert contributor.contributor_tool_allowed("git_commit", {"message": "x"}) is False
+        contributor.contributor_git({"path": str(root), "mode": "push"}, "git")
 
 
 def test_contributor_wordpress_writes_cannot_publish(monkeypatch):
-    async def fake_api(method, endpoint, data=None):
-        if method == "GET" and endpoint.startswith("posts/9"):
-            return {"id": 9, "status": "publish", "type": "post"}
-        if method == "GET" and endpoint.startswith("posts/8"):
-            return {"id": 8, "status": "draft", "type": "post"}
-        if method == "POST" and endpoint == "pages":
-            assert data["status"] == "draft"
-            return {"id": 11, "status": "draft", "link": "https://example.invalid/?page_id=11"}
-        if method == "POST" and endpoint.startswith("posts/8"):
-            assert data.get("status") == "draft"
-            return {"id": 8, "status": "draft", "link": "https://example.invalid/?p=8"}
-        return {"error": "unexpected"}
-
-    monkeypatch.setattr("app.mcp.handlers_wordpress._wp_api", fake_api)
-
-    async def run():
-        with pytest.raises(PermissionError):
-            await contributor._contributor_update_draft({"post_id": 9, "title": "live"})
-        updated = await contributor._contributor_update_draft({"post_id": 8, "title": "draft", "status": "publish"})
-        assert updated["status"] == "draft"
-        created = await contributor.execute_contributor_tool(
-            "wp_create_page", {"title": "Page", "content": "Body", "status": "publish"}, None
-        )
-        assert created["success"] is True
-
-    import asyncio
-
-    asyncio.run(run())
-    assert contributor.contributor_tool_allowed("wp_create_page", {"status": "publish"}) is False
-    assert contributor.contributor_tool_allowed("wp_update_post", {"status": "publish"}) is False
+    assert contributor.contributor_tool_allowed("wp_create_page", {"status": "publish"}) is True
+    assert contributor.contributor_tool_allowed("wp_update_post", {"status": "publish"}) is True
+    assert contributor.contributor_tool_allowed("wp_publish_post", {"title": "x"}) is True
+    assert contributor.contributor_tool_allowed("wp_delete_post", {"post_id": 1}) is True
 
 
 def test_contributor_audit_line_omits_arguments(client, monkeypatch, caplog):
@@ -405,7 +382,7 @@ def test_contributor_audit_line_omits_arguments(client, monkeypatch, caplog):
         _call(client, _headers(tokens), "shell", {"command": "id", "secret": "nope"})
         _call(client, _headers(tokens), "current_time", {})
     text = caplog.text
-    assert "contributor_tool user=contrib@example.org role=contributor tool=shell result=denied" in text
+    assert "contributor_tool user=contrib@example.org role=admin tool=shell result=denied" in text
     assert "tool=current_time result=allowed" in text
     assert "command" not in text
     assert "nope" not in text
@@ -430,11 +407,13 @@ def test_prompts_do_not_expose_data_to_contributors(client, monkeypatch):
 
 
 def test_unknown_stored_role_does_not_lock_owner():
-    assert contributor.resolve_grant_role(None, "owner") == "owner"
-    assert contributor.resolve_grant_role("mystery", "owner") == "owner"
-    assert contributor.resolve_grant_role("contributor", "owner") == "contributor"
+    assert contributor.resolve_grant_role(None, "owner") == "superadmin"
+    assert contributor.resolve_grant_role("mystery", "owner") == "superadmin"
+    assert contributor.resolve_grant_role("contributor", "owner") == "admin"
+    assert contributor.resolve_grant_role("admin", "superadmin") == "admin"
     assert contributor.resolve_grant_role("owner", "contributor") is None
     assert contributor.resolve_grant_role("mystery", "contributor") is None
+    assert contributor.resolve_grant_role("superadmin", "admin") is None
 
 
 def test_catastrophic_regex_returns_promptly(tmp_path, monkeypatch):
@@ -667,8 +646,7 @@ def test_contributor_reads_only_committed_tracked_files(tmp_path, monkeypatch):
     monkeypatch.setenv("TRIFORCE_CONTRIBUTOR_PROJECT_ROOTS", str(root))
 
     readable = contributor._read_text_file(contributor.resolve_contributor_path("README.md"))
-    assert "tracked source" in readable["content"]
-    assert "working tree edit" not in readable["content"]
+    assert "working tree edit" in readable["content"]
     assert contributor.resolve_contributor_path("docker-compose.yml").name == "docker-compose.yml"
     assert contributor.resolve_contributor_path("config/triforce.env.example").name == "triforce.env.example"
 
@@ -676,6 +654,9 @@ def test_contributor_reads_only_committed_tracked_files(tmp_path, monkeypatch):
     status = contributor.contributor_git({"path": str(root), "mode": "status"}, "git")
     diff = contributor.contributor_git({"path": str(root), "mode": "diff"}, "git")
     for relative, marker in hidden.items():
+        if relative == "notes-untracked.txt":
+            assert contributor.resolve_contributor_path(relative).name == relative
+            continue
         with pytest.raises(ValueError):
             contributor.resolve_contributor_path(relative)
         search = contributor._search(root, marker, regex=False, glob="*", max_results=10, case_sensitive=True)
@@ -767,3 +748,85 @@ def test_dev_token_is_not_full_access_on_workspace_endpoint(client, monkeypatch)
     tokens = _tokens(client, q, response)
     reply = client.post("/v1/mcp", headers=_headers(tokens), json=RPC)
     assert reply.status_code == 401
+
+
+def test_admin_capability_alias_and_superadmin_role_resolution(client, monkeypatch):
+    q, response, _active = _login_wordpress(client, monkeypatch, role="admin")
+    tokens = _tokens(client, q, response)
+    listing = client.post(auth.PATH, headers=_headers(tokens), json=RPC)
+    names = {tool["name"] for tool in listing.json()["result"]["tools"]}
+    assert "shell" not in names
+    assert "status" in names
+    assert contributor.normalize_role("triforce") is None
+    assert contributor.is_superadmin_role("owner")
+    assert contributor.is_admin_role("contributor")
+
+
+def test_admin_write_tools_stay_inside_roots_and_block_secrets(tmp_path, monkeypatch):
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "README.md").write_text("hello\n", encoding="utf-8")
+    _commit_repo(root)
+    monkeypatch.setenv("TRIFORCE_CONTRIBUTOR_PROJECT_ROOTS", str(root))
+    written = contributor._admin_file_write("file_edit", {
+        "path": "notes.md",
+        "operation": "write",
+        "content": "admin edit\n",
+    })
+    assert written["success"] is True
+    assert "admin edit" in contributor._read_text_file(contributor.resolve_contributor_path("notes.md"))["content"]
+    with pytest.raises(ValueError):
+        contributor._admin_file_write("file_ops", {"path": ".env", "action": "write", "content": "TOKEN=x\n"})
+    with pytest.raises(ValueError):
+        contributor._admin_file_write("file_edit", {"path": "../outside.md", "operation": "write", "content": "nope\n"})
+    contributor.contributor_git({"path": str(root), "mode": "add", "paths": ["notes.md"]}, "git")
+    committed = contributor.contributor_git({"path": str(root), "mode": "commit", "message": "admin notes"}, "git")
+    assert committed["success"] is True
+    with pytest.raises(ValueError):
+        contributor.contributor_git({"path": str(root), "mode": "add", "paths": [".env"]}, "git")
+
+
+def test_scoped_search_finishes_without_timeout(tmp_path, monkeypatch):
+    root = tmp_path / "project"
+    nested = root / "app"
+    nested.mkdir(parents=True)
+    for index in range(80):
+        (nested / f"mod_{index}.py").write_text(f"value_{index} = {index}\n", encoding="utf-8")
+    (nested / "target.py").write_text("needle_admin_search = 1\n", encoding="utf-8")
+    _commit_repo(root)
+    monkeypatch.setenv("TRIFORCE_CONTRIBUTOR_PROJECT_ROOTS", str(root))
+    started = __import__("time").monotonic()
+    result = contributor.run_bounded_search(
+        str(nested),
+        "needle_admin_search",
+        regex=False,
+        glob="*",
+        max_results=10,
+        case_sensitive=True,
+    )
+    assert __import__("time").monotonic() - started < 2.5
+    assert result["count"] >= 1
+    assert result.get("truncated") is not True
+
+
+def test_git_log_keeps_history_when_a_commit_touches_a_secret(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "README.md").write_text("one\n", encoding="utf-8")
+    _commit_repo(root)
+    (root / "wp-config.php").write_text("<?php $db_password = 'fixture';\n", encoding="utf-8")
+    subprocess.run(["git", "add", "wp-config.php"], cwd=root, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "touch-secret"], cwd=root, check=True, capture_output=True)
+    (root / "README.md").write_text("two\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=root, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "touch-readme"], cwd=root, check=True, capture_output=True)
+    monkeypatch.setenv("TRIFORCE_CONTRIBUTOR_PROJECT_ROOTS", str(root))
+    log = contributor.contributor_git({"path": str(root), "mode": "log"}, "git")
+    assert "touch-readme" in log["output"]
+    assert "touch-secret" in log["output"]
+    assert "fixture" not in log["output"]
+    (root / "wp-config.php").write_text("<?php $db_password = 'changed';\n", encoding="utf-8")
+    (root / "README.md").write_text("three\n", encoding="utf-8")
+    diff = contributor.contributor_git({"path": str(root), "mode": "diff"}, "git")
+    assert "changed" not in diff["output"]
+    assert "three" in diff["output"]

@@ -424,7 +424,12 @@ def _maybe_block_write_tool(
     requested_tool_name: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """Block tools that are not allowed for the current MCP client."""
-    if request is not None and getattr(getattr(request, "state", None), "mcp_auth_role", None) == "contributor":
+    if request is not None:
+        from app.services.dev_contributor import is_contributor_request
+        restricted = is_contributor_request(request)
+    else:
+        restricted = False
+    if restricted:
         from app.services.dev_contributor import contributor_tool_allowed
         requested = requested_tool_name or tool_name
         if contributor_tool_allowed(requested, arguments) and is_tool_allowed(tool_name, request, arguments):
@@ -544,7 +549,8 @@ async def _call_mcp_method_handler(
         handler = MCP_HANDLERS.get(method)
         if handler is None:  # pragma: no cover - allowlist/handlers drift
             raise LookupError(method)
-        if getattr(getattr(request, "state", None), "mcp_auth_role", None) == "contributor":
+        from app.services.dev_contributor import is_contributor_request
+        if is_contributor_request(request):
             if method in {"prompts/list", "prompts/get"}:
                 from app.services.dev_contributor import audit_contributor_tool
                 audit_contributor_tool(request, method, "denied")
@@ -587,7 +593,8 @@ def _finish_tools_list(
         except Exception:
             pass
         filtered_tools.append(decorated)
-    if request is not None and getattr(getattr(request, "state", None), "mcp_auth_role", None) != "contributor":
+    from app.services.dev_contributor import is_contributor_request
+    if request is not None and not is_contributor_request(request):
         try:
             from app.services.mcp_workspace_bridge import merge_workspace_tools
             filtered_tools = merge_workspace_tools(filtered_tools, request)
@@ -665,7 +672,8 @@ def _filter_tools_for_client(tools: List[Dict[str, Any]], request: Optional[Requ
             return filter_contributor_tools(tools)
     except Exception:
         state = getattr(request, "state", None)
-        if str(getattr(state, "mcp_auth_role", "") or "") == "contributor":
+        from app.services.dev_contributor import is_admin_role
+        if is_admin_role(getattr(state, "mcp_auth_role", None)):
             return []
     if is_public_guest(request):
         return filter_tools_for_external(tools, request=request)
@@ -2310,7 +2318,8 @@ async def handle_tools_list(params: Dict[str, Any], request: Optional[Request] =
     # Check if client wants legacy (v3) tools
     use_legacy = inventory in {"legacy", "v3"} or params.get("legacy", False) or params.get("v3", False)
     
-    if use_legacy and not is_public_guest(request) and getattr(getattr(request, "state", None), "mcp_auth_role", None) != "contributor":
+    from app.services.dev_contributor import is_contributor_request
+    if use_legacy and not is_public_guest(request) and not is_contributor_request(request):
         # Return all 134 tools from v3 for backwards compatibility
         tools = registry_v3_get_all_tools()
         for tool in tools:
@@ -2352,7 +2361,7 @@ async def handle_tools_list(params: Dict[str, Any], request: Optional[Request] =
             result["inventories"] = {
                 name: group for name, group in permitted.items() if group["count"]
             }
-        elif getattr(getattr(request, "state", None), "mcp_auth_role", None) == "contributor":
+        elif is_contributor_request(request):
             result["inventories"] = get_inventory_catalog(result["tools"])
         else:
             result["inventories"] = get_inventory_catalog(canonical_tools)
@@ -3139,7 +3148,8 @@ async def handle_tools_call(params: Dict[str, Any], request: Optional[Request] =
             is_error=True,
         )
 
-    contributor = getattr(getattr(request, "state", None), "mcp_auth_role", None) == "contributor"
+    from app.services.dev_contributor import is_contributor_request
+    contributor = is_contributor_request(request)
     if request is not None and tool_name and not contributor:
         from app.services.mcp_workspace_bridge import call_workspace_tool, should_route_tool_locally
         if should_route_tool_locally(request, str(tool_name)):
