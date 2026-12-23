@@ -189,6 +189,10 @@ class Settings(BaseSettings):
         default=None,
         validation_alias="MCP_DEV_ALLOWED_ROOTS",
     )
+    triforce_contributor_project_roots: Optional[str] = Field(
+        default=None,
+        validation_alias="TRIFORCE_CONTRIBUTOR_PROJECT_ROOTS",
+    )
 
     # MCP Mesh WebSocket
     mcp_ws_enabled: bool = Field(default=False, validation_alias="MCP_WS_ENABLED")

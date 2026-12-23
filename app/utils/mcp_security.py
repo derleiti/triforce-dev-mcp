@@ -379,6 +379,14 @@ def is_internal_full_request(request) -> bool:
     """
     if request is None:
         return False
+    try:
+        from app.services.dev_contributor import is_contributor_request
+        if is_contributor_request(request):
+            return False
+    except Exception:
+        state = getattr(request, "state", None)
+        if str(getattr(state, "mcp_auth_role", "") or "") in {"contributor", "admin"}:
+            return False
     # Public guest transports never receive internal-full, regardless of
     # any other signal on the request. Keep this dependency-light: this
     # module is also loaded standalone by the ai-coder contract tests.
@@ -554,6 +562,13 @@ def is_tool_allowed(tool_name: str, request, arguments: Optional[Dict[str, Any]]
         from app.mcp.guest_policy import GUEST_TOOLS, canonical_guest_tool
 
         return canonical_guest_tool(name) in GUEST_TOOLS
+    try:
+        from app.services.dev_contributor import contributor_tool_allowed, is_contributor_request
+        if is_contributor_request(request):
+            return contributor_tool_allowed(tool_name, arguments)
+    except Exception:
+        if str(getattr(state, "mcp_auth_role", "") or "") in {"contributor", "admin"}:
+            return False
     internal_full = is_internal_full_request(request)
     if internal_full:
         return True

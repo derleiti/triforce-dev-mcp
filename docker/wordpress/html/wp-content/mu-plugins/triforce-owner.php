@@ -10,6 +10,21 @@ function triforce_is_admin($user) {
         && user_can($user, 'manage_options');
 }
 
+function triforce_is_contributor($user) {
+    return $user && !triforce_is_admin($user)
+        && (user_can($user, 'triforce_contributor') || user_can($user, 'triforce_admin'));
+}
+
+function triforce_dev_role($user) {
+    if (triforce_is_admin($user)) {
+        return 'superadmin';
+    }
+    if (triforce_is_contributor($user)) {
+        return 'admin';
+    }
+    return '';
+}
+
 function triforce_owner_login() {
     $state = $_GET['state'] ?? '';
     if (!is_string($state) || !preg_match('/^[A-Za-z0-9_-]{43}$/D', $state)) {
@@ -20,7 +35,7 @@ function triforce_owner_login() {
         exit;
     }
     $user = wp_get_current_user();
-    if (!triforce_is_admin($user)) {
+    if (!triforce_dev_role($user)) {
         wp_die('Keine Berechtigung', '', ['response' => 403]);
     }
     $proof = bin2hex(random_bytes(32));
@@ -79,8 +94,9 @@ add_action('rest_api_init', function () {
                 $key = 'tf_admin_' . hash('sha256', $ticket);
                 // Object-cache transients may return scalar IDs as strings.
                 $uid = (int) get_transient($key);
-                if ($uid > 0 && triforce_is_admin(get_userdata($uid))) {
-                    return new WP_REST_Response(['uid' => $uid], 200, ['Cache-Control' => 'no-store']);
+                $role = $uid > 0 ? triforce_dev_role(get_userdata($uid)) : '';
+                if ($uid > 0 && $role) {
+                    return new WP_REST_Response(['uid' => $uid, 'role' => $role], 200, ['Cache-Control' => 'no-store']);
                 }
                 delete_transient($key);
             }
@@ -97,11 +113,12 @@ add_action('rest_api_init', function () {
                 $state = get_transient($key);
                 if ($state && delete_transient($key)) {
                     $user = get_userdata($state[1]);
-                    if (triforce_is_admin($user)) {
+                    $role = triforce_dev_role($user);
+                    if ($role) {
                         $ticket = bin2hex(random_bytes(32));
                         if (set_transient('tf_admin_' . hash('sha256', $ticket), $user->ID, 90 * DAY_IN_SECONDS)) {
                             return new WP_REST_Response(['state' => $state[0], 'email' => $user->user_email,
-                                'uid' => $user->ID, 'ticket' => $ticket], 200, ['Cache-Control' => 'no-store']);
+                                'uid' => $user->ID, 'ticket' => $ticket, 'role' => $role], 200, ['Cache-Control' => 'no-store']);
                         }
                     }
                 }
