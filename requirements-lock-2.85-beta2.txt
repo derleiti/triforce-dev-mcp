@@ -13,7 +13,7 @@ bcrypt==5.0.0
 beautifulsoup4==4.15.0
 black==26.10.1
 cachetools==7.1.8
-certifi==2026.10.23
+certifi==2026.11.20
 cffi==2.1.1
 charset-normalizer==3.5.2
 click==8.5.0
