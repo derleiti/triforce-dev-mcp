@@ -471,6 +471,7 @@ def verify_wordpress_login(email: str, password: str) -> dict | None:
         method="POST",
         headers={
             "Content-Type": "application/json",
+            "User-Agent": "TriForce-Backend/1.0",
             "X-Nova-Webhook-Secret": secret,
         },
     )
