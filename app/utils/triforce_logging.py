@@ -286,7 +286,7 @@ class TriForceCentralLogger:
         self.flush_threshold = flush_threshold
 
         self._buffer: deque = deque(maxlen=buffer_size)
-        self._pending: List[TriForceLogEntry] = []
+        self._pending: deque = deque(maxlen=buffer_size)  # bounded: flush failure must not grow RAM without limit
         self._websockets: Set[Any] = set()
         self._lock = asyncio.Lock()
         self._flush_task: Optional[asyncio.Task] = None
@@ -297,6 +297,7 @@ class TriForceCentralLogger:
             "total_logged": 0,
             "total_flushed": 0,
             "errors": 0,
+            "dropped_pending": 0,
             "started_at": datetime.now(timezone.utc).isoformat(),
         }
 
@@ -320,10 +321,15 @@ class TriForceCentralLogger:
         await self.force_flush()
         logger.info("TriForce Central Logger stopped")
 
+    def _append_pending(self, entry: TriForceLogEntry):
+        if self._pending.maxlen and len(self._pending) >= self._pending.maxlen:
+            self._stats["dropped_pending"] += 1
+        self._pending.append(entry)
+
     def queue_log(self, entry: TriForceLogEntry):
         """Queue a log entry (thread-safe, sync)"""
         self._buffer.append(entry)
-        self._pending.append(entry)
+        self._append_pending(entry)
         self._stats["total_logged"] += 1
 
     async def log(
@@ -370,7 +376,7 @@ class TriForceCentralLogger:
 
         async with self._lock:
             self._buffer.append(entry)
-            self._pending.append(entry)
+            self._append_pending(entry)
             self._stats["total_logged"] += 1
 
             # Flush if threshold reached
