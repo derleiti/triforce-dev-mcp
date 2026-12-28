@@ -3010,6 +3010,7 @@ async def handle_restart_agent(params: Dict[str, Any]) -> Dict[str, Any]:
 
 
 _MCP_WRITE_FALLBACK_STORE: List[Dict[str, Any]] = []
+_MCP_WRITE_FALLBACK_MAX = 500
 
 
 async def _store_mcp_write_fallback(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -3023,6 +3024,8 @@ async def _store_mcp_write_fallback(payload: Dict[str, Any]) -> Dict[str, Any]:
         "caller": payload.get("caller", "mcp"),
     }
     _MCP_WRITE_FALLBACK_STORE.append(entry)
+    while len(_MCP_WRITE_FALLBACK_STORE) > _MCP_WRITE_FALLBACK_MAX:
+        _MCP_WRITE_FALLBACK_STORE.pop(0)
     mcp_logger.warning("MCP_WRITE_FALLBACK_STORED | %s", entry["tool_name"])
     return {"ok": True, "stored": True, "fallback": entry}
 
@@ -4700,7 +4703,7 @@ def _get_session(session_id: str) -> Dict[str, TypingAny]:
         _mcp_sessions[session_id] = {
             "created": now,
             "last_seen": now,
-            "queue": asyncio.Queue(),
+            "queue": asyncio.Queue(maxsize=1000),  # bounded SSE response queue
             "initialized": False,
         }
     return _mcp_sessions[session_id]
@@ -4735,7 +4738,10 @@ async def _queue_tools_list_changed(session_id: str | None) -> bool:
     queue = session.get("queue")
     if queue is None:
         return False
-    await queue.put({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+    try:
+        queue.put_nowait({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+    except asyncio.QueueFull:
+        return False  # drop stale notification instead of growing RAM / blocking
     return True
 
 
