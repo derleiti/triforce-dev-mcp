@@ -108,19 +108,29 @@ def test_exchange_rejects_foreign_audience_grant():
     assert auth._exchange(code_form(code, resource=auth.RESOURCE)) is None
 
 
-def test_refresh_keeps_audience_and_missing_resource_rejected(caplog):
-    # Entry 341 hardening: missing resource on refresh is fail-closed
-    # (RFC 8707); token is not consumed and retry with resource works.
+def test_refresh_keeps_audience_and_missing_resource_accepted_logged(caplog):
+    # Missing resource on refresh is step A like authorize/code:
+    # accepted, logged, audience stays bound to the grant.
     first = auth._exchange(code_form(seed_code(), resource=auth.RESOURCE))
-    with caplog.at_level(logging.WARNING, logger="ailinux.oauth"):
-        rejected = auth._exchange(dict(grant_type="refresh_token", refresh_token=first["refresh_token"], client_id="tf-test"))
-    assert rejected is None
-    assert "reason=resource_missing" in caplog.text
-    second = auth._exchange(dict(grant_type="refresh_token", refresh_token=first["refresh_token"], client_id="tf-test", resource=auth.RESOURCE))
+    with caplog.at_level(logging.INFO, logger="ailinux.oauth"):
+        second = auth._exchange(dict(grant_type="refresh_token", refresh_token=first["refresh_token"], client_id="tf-test"))
     assert second and second["access_token"] != first["access_token"]
+    assert "oauth_resource_missing endpoint=token client_id=tf-test" in caplog.text
+    assert "reason=rotated" in caplog.text
+    assert first["refresh_token"] not in caplog.text
     stored = {kind: data for kind, data in grants() if kind in ("access", "refresh")}
     assert stored["access"]["aud"] == auth.RESOURCE
     assert stored["refresh"]["aud"] == auth.RESOURCE
+    # Correct resource still works on the rotated token.
+    third = auth._exchange(dict(grant_type="refresh_token", refresh_token=second["refresh_token"], client_id="tf-test", resource=auth.RESOURCE))
+    assert third and third["access_token"]
+
+
+def test_refresh_wrong_resource_rejected_and_family_revoked():
+    first = auth._exchange(code_form(seed_code(), resource=auth.RESOURCE))
+    assert auth._exchange(dict(grant_type="refresh_token", refresh_token=first["refresh_token"], client_id="tf-test", resource="https://evil.example/mcp")) is None
+    # Family revoked: even a correct retry fails.
+    assert auth._exchange(dict(grant_type="refresh_token", refresh_token=first["refresh_token"], client_id="tf-test", resource=auth.RESOURCE)) is None
 
 
 def test_authenticate_accepts_own_audience():

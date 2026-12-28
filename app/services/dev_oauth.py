@@ -253,10 +253,11 @@ def _exchange(form):
         # revocation + alarm log (Mistral A). Codes have no family yet.
         if data["client_id"] != form.get("client_id"):
             return reject("client_mismatch", revoke_family=kind == "refresh")
-        if kind == "refresh" and "resource" not in form:
-            # Hardening (RFC 8707): missing resource on refresh is
-            # fail-closed; the token is not consumed, retry is possible.
-            return reject("resource_missing")
+        # Missing resource is accepted and logged (step A, same as
+        # authorize/code exchange; see log_missing_resource below).
+        # Clients that omit it on refresh (e.g. Muse connector)
+        # must not lose their grant; a wrong value still rejects
+        # with family revocation, and the grant audience is bound.
         if form.get("resource", RESOURCE) != RESOURCE:
             return reject("resource_mismatch", revoke_family=kind == "refresh")
         if data.get("aud", RESOURCE) != RESOURCE:
