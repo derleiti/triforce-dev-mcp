@@ -50,13 +50,15 @@ def test_foreign_resource_revokes_family():
     assert refresh(first["refresh_token"],resource="https://evil.example/mcp") is None
     assert "refresh" not in kinds()
 
-def test_missing_resource_refresh_rejected_not_consumed(caplog):
+def test_missing_resource_refresh_accepted_logged_rotates(caplog):
     first=first_tokens()
     form=dict(grant_type="refresh_token",refresh_token=first["refresh_token"],client_id="tf-test")
-    with caplog.at_level(logging.WARNING,logger="ailinux.oauth"):
-        assert auth._exchange(form) is None
-    assert "reason=resource_missing" in caplog.text
-    assert refresh(first["refresh_token"])  # retry with resource works
+    with caplog.at_level(logging.INFO,logger="ailinux.oauth"):
+        second=auth._exchange(form)
+    assert second and second["access_token"]
+    assert "oauth_resource_missing endpoint=token" in caplog.text
+    assert "reason=rotated" in caplog.text
+    assert refresh(second["refresh_token"])  # family lives, correct resource ok
 
 def test_expired_refresh_clean_rejection():
     token=seed("refresh",dict(client_id="tf-test",identity=IDENTITY,aud=auth.RESOURCE),ttl=-1)
