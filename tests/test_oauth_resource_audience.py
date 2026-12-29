@@ -35,7 +35,7 @@ def seed(kind, data, ttl=600, family="fam"):
 def grants():
     with auth.transaction() as db:
         rows = db.execute("SELECT kind, data FROM grants").fetchall()
-    return [(kind, json.loads(data)) for kind, data in rows]
+    return [(kind, auth.decode(data)) for kind, data in rows]
 
 
 def code_form(code, **overrides):

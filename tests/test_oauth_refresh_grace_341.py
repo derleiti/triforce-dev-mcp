@@ -20,9 +20,9 @@ def kinds():
     with auth.transaction() as db: return [r[0] for r in db.execute("SELECT kind FROM grants")]
 def age_spent(seconds):
     with auth.transaction() as db:
-        row=db.execute("SELECT key,data FROM grants WHERE kind='spent'").fetchone()
-        data=json.loads(row[1]); data["spent_at"]=int(time.time())-seconds
-        db.execute("UPDATE grants SET data=? WHERE key=?",(json.dumps(data),row[0]))
+        row=db.execute("SELECT `key`,data FROM grants WHERE kind='spent'").fetchone()
+        data=auth.decode(row[1]); data["spent_at"]=int(time.time())-seconds
+        db.execute("UPDATE grants SET data=? WHERE `key`=?",(auth.encode(data),row[0]))
 
 def test_reuse_in_grace_ok_and_logged(caplog):
     first=first_tokens(); second=refresh(first["refresh_token"]); assert second

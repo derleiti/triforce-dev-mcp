@@ -91,14 +91,33 @@ add_action('rest_api_init', function () {
         'callback' => function (WP_REST_Request $request) {
             $ticket = $request->get_json_params()['ticket'] ?? '';
             if (is_string($ticket) && preg_match('/^[a-f0-9]{64}$/D', $ticket)) {
-                $key = 'tf_admin_' . hash('sha256', $ticket);
-                // Object-cache transients may return scalar IDs as strings.
-                $uid = (int) get_transient($key);
+                global $wpdb;
+                $hash = hash('sha256', $ticket);
+                $table = $wpdb->prefix . 'triforce_tickets';
+                $row = $wpdb->get_row($wpdb->prepare(
+                    "SELECT uid, expires FROM `{$table}` WHERE ticket_hash = %s", $hash
+                ));
+                if ($wpdb->last_error) {
+                    return new WP_Error('ticket_store', 'Unavailable', ['status' => 503]);
+                }
+                // Compatibility for pre-cutover tickets only. Never extend or recreate them.
+                $legacy = 'tf_admin_' . $hash;
+                $uid = $row ? (int) $row->uid : (int) get_transient($legacy);
+                if ($row && (int) $row->expires <= time()) {
+                    $uid = 0;
+                }
                 $role = $uid > 0 ? triforce_dev_role(get_userdata($uid)) : '';
+                if ($wpdb->last_error) {
+                    return new WP_Error('ticket_store', 'Unavailable', ['status' => 503]);
+                }
                 if ($uid > 0 && $role) {
                     return new WP_REST_Response(['uid' => $uid, 'role' => $role], 200, ['Cache-Control' => 'no-store']);
                 }
-                delete_transient($key);
+                if ($row) {
+                    $wpdb->delete($table, ['ticket_hash' => $hash], ['%s']);
+                } elseif ($uid > 0) {
+                    delete_transient($legacy);
+                }
             }
             return new WP_Error('invalid_ticket', 'Access denied', ['status' => 403]);
         },
@@ -116,10 +135,17 @@ add_action('rest_api_init', function () {
                     $role = triforce_dev_role($user);
                     if ($role) {
                         $ticket = bin2hex(random_bytes(32));
-                        if (set_transient('tf_admin_' . hash('sha256', $ticket), $user->ID, 90 * DAY_IN_SECONDS)) {
-                            return new WP_REST_Response(['state' => $state[0], 'email' => $user->user_email,
-                                'uid' => $user->ID, 'ticket' => $ticket, 'role' => $role], 200, ['Cache-Control' => 'no-store']);
+                        global $wpdb;
+                        $saved = $wpdb->insert($wpdb->prefix . 'triforce_tickets', [
+                            'ticket_hash' => hash('sha256', $ticket),
+                            'uid' => $user->ID,
+                            'expires' => time() + 90 * DAY_IN_SECONDS,
+                        ], ['%s', '%d', '%d']);
+                        if (!$saved) {
+                            return new WP_Error('ticket_store', 'Unavailable', ['status' => 503]);
                         }
+                        return new WP_REST_Response(['state' => $state[0], 'email' => $user->user_email,
+                            'uid' => $user->ID, 'ticket' => $ticket, 'role' => $role], 200, ['Cache-Control' => 'no-store']);
                     }
                 }
             }

@@ -1,9 +1,10 @@
-"""Private, single-issuer OAuth store. Every worker on this host uses one SQLite file."""
+"""Single-issuer OAuth with explicit, coordinated backend selection."""
 
 import base64
 import hashlib
 import json
 import logging
+import os
 import re
 import secrets
 import sqlite3
@@ -14,6 +15,8 @@ from pathlib import Path
 import httpx
 from fastapi import HTTPException
 from starlette.concurrency import run_in_threadpool
+
+from . import dev_oauth_maria as maria
 
 
 async def wordpress(action, payload):
@@ -151,8 +154,27 @@ def pkce(verifier):
     )
 
 
+def using_maria():
+    return os.environ.get("TF_OAUTH_BACKEND", "sqlite") == "mariadb"
+
+
+def encode(data):
+    raw = json.dumps(data)
+    return maria.cipher().encrypt(raw.encode()) if using_maria() else raw
+
+
+def decode(raw):
+    return json.loads(maria.decrypt(raw) if using_maria() else raw)
+
+
 @contextmanager
 def transaction():
+    if using_maria():
+        with maria.transaction() as db:
+            yield db
+        return
+    if os.environ.get("TF_OAUTH_BACKEND", "sqlite") != "sqlite":
+        raise RuntimeError("Unknown OAuth backend")
     DIRECTORY.mkdir(parents=True, mode=0o700, exist_ok=True)
     if DIRECTORY.stat().st_mode & 0o077:
         raise RuntimeError("OAuth state directory must be private")
@@ -160,7 +182,7 @@ def transaction():
     try:
         db.execute("BEGIN IMMEDIATE")
         db.execute("""CREATE TABLE IF NOT EXISTS grants (
-            key TEXT PRIMARY KEY, kind TEXT, family TEXT, expires INTEGER, data TEXT)""")
+            `key` TEXT PRIMARY KEY, kind TEXT, family TEXT, expires INTEGER, data TEXT)""")
         db.execute("CREATE INDEX IF NOT EXISTS expiry ON grants(expires)")
         db.execute("DELETE FROM grants WHERE expires <= ?", (int(time.time()),))
         yield db
@@ -173,26 +195,40 @@ def save(db, kind, data, ttl, family=""):
     token = secrets.token_urlsafe(32)
     db.execute(
         "INSERT INTO grants VALUES (?,?,?,?,?)",
-        (digest(token), kind, family, int(time.time()) + ttl, json.dumps(data)),
+        (digest(token), kind, family, int(time.time()) + ttl, encode(data)),
     )
     return token
+
+
+def issue(kind, data, ttl):
+    with transaction() as db:
+        return save(db, kind, data, ttl)
+
+
+def read_grant(token, kinds):
+    placeholders = ",".join("?" for _ in kinds)
+    with transaction() as db:
+        return db.execute(
+            f"SELECT data FROM grants WHERE `key`=? AND expires>? AND kind IN ({placeholders})",
+            (digest(token), int(time.time()), *kinds),
+        ).fetchone()
 
 
 def consume(token, kind):
     with transaction() as db:
         row = db.execute(
-            "DELETE FROM grants WHERE key=? AND kind=? RETURNING data",
-            (digest(token), kind),
+            "DELETE FROM grants WHERE `key`=? AND kind=? AND expires>? RETURNING data",
+            (digest(token), kind, int(time.time())),
         ).fetchone()
-    if not row:
-        raise HTTPException(403, "Anmeldung abgelaufen. Bitte erneut verbinden.")
-    return json.loads(row[0])
+        if not row:
+            raise HTTPException(403, "Anmeldung abgelaufen. Bitte erneut verbinden.")
+        return decode(row[0])
 
 
 def revoke(token):
     with transaction() as db:
         db.execute(
-            "DELETE FROM grants WHERE family IN (SELECT family FROM grants WHERE key=? AND family!='')",
+            "DELETE FROM grants WHERE family IN (SELECT family FROM grants WHERE `key`=? AND family!='')",
             (digest(token),),
         )
 
@@ -202,16 +238,13 @@ async def exchange(form):
         "code" if form.get("grant_type") == "authorization_code" else "refresh_token",
         "",
     )
-    with transaction() as db:
-        row = db.execute(
-            "SELECT data FROM grants WHERE key=? AND kind IN ('code','refresh','spent')",
-            (digest(token),),
-        ).fetchone()
+    row = await run_in_threadpool(read_grant, token, ("code", "refresh", "spent"))
     if row:
-        data = json.loads(row[0])
+        data = decode(row[0])
         try:
             await check_access(data["identity"])
-        except HTTPException:
+        except HTTPException as exc:
+            logger.warning("oauth_identity_check_failed status=%d", exc.status_code)
             # Entry 341: a valid grant whose WP proof is stale used to
             # 403 here before any outcome log, hiding which client is
             # retrying. Log reason-code only (client_id hashed, never
@@ -235,19 +268,19 @@ def _exchange(form):
     key = digest(form.get("code" if kind == "code" else "refresh_token", ""))
     with transaction() as db:
         row = db.execute(
-            "SELECT kind, family, data FROM grants WHERE key=?", (key,)
+            "SELECT kind, family, data FROM grants WHERE `key`=? AND expires>?"
+            + (" FOR UPDATE" if using_maria() else ""), (key, int(time.time()))
         ).fetchone()
         if not row:
             log_token_outcome(grant, "rejected", "unknown_token", form.get("client_id"))
             return None
         actual, family, raw = row
-        data = json.loads(raw)
+        data = decode(raw)
 
         def reject(reason, revoke_family=False):
             if revoke_family and family:
                 db.execute("DELETE FROM grants WHERE family=?", (family,))
             log_token_outcome(grant, "rejected", reason, form.get("client_id"))
-            return None
 
         # Foreign client/resource on a refresh token: immediate family
         # revocation + alarm log (Mistral A). Codes have no family yet.
@@ -283,12 +316,12 @@ def _exchange(form):
             ):
                 return reject("pkce_mismatch")
             family = secrets.token_urlsafe(24)
-            db.execute("DELETE FROM grants WHERE key=?", (key,))
+            db.execute("DELETE FROM grants WHERE `key`=?", (key,))
         elif not grace:
             data["spent_at"] = int(time.time())
             db.execute(
-                "UPDATE grants SET kind='spent', data=? WHERE key=?",
-                (json.dumps(data), key),
+                "UPDATE grants SET kind='spent', data=? WHERE `key`=?",
+                (encode(data), key),
             )
         if "resource" not in form:
             log_missing_resource("token", data["client_id"])
@@ -320,18 +353,14 @@ def _exchange(form):
 async def authenticate(request):
     headers = request.headers.getlist("authorization")
     match = (
-        re.fullmatch(r"Bearer ([a-zA-Z0-9_-]{43})", headers[0], re.I)
+        re.fullmatch(r"Bearer ([a-zA-Z0-9_-]{43})", headers[0], re.IGNORECASE)
         if len(headers) == 1
         else None
     )
     if match:
-        with transaction() as db:
-            row = db.execute(
-                "SELECT data FROM grants WHERE key=? AND kind='access'",
-                (digest(match[1]),),
-            ).fetchone()
+        row = await run_in_threadpool(read_grant, match[1], ("access",))
         if row:
-            grant = json.loads(row[0])
+            grant = decode(row[0])
             # Audience binding (RFC 8707): a token issued for another
             # resource is rejected here. Legacy grants without aud are
             # treated as Dev-audience so existing sessions survive.

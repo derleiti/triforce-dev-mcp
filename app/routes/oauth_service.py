@@ -16,7 +16,8 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
-from ..services import cimd, dev_oauth as auth
+from ..services import cimd
+from ..services import dev_oauth as auth
 from ..utils.mcp_security import client_ip
 
 logger = logging.getLogger("ailinux.oauth")
@@ -224,18 +225,17 @@ async def authorize(request: Request):
         # Step A: still accepted, only counted for the step-B decision.
         auth.log_missing_resource("authorize", q.get("client_id"))
     nonce = secrets.token_urlsafe(32)
-    data = dict(
-        client_id=client_id,
-        redirect_uri=uri,
-        challenge=challenge,
-        state=q["state"],
-        nonce=nonce,
-        aud=auth.RESOURCE,
-    )
+    data = {
+        "client_id": client_id,
+        "redirect_uri": uri,
+        "challenge": challenge,
+        "state": q["state"],
+        "nonce": nonce,
+        "aud": auth.RESOURCE,
+    }
     if client_name:
         data["client_name"] = client_name
-    with auth.transaction() as db:
-        cookie = auth.save(db, "pending", data, 300)
+    cookie = await run_in_threadpool(auth.issue, "pending", data, 300)
     # Google sign-in is looped through WordPress: the Site Kit
     # "Sign in with Google" client ID is authorized for ailinux.me,
     # not necessarily for this API origin. The WP admin session then
@@ -311,7 +311,7 @@ def origin(request, expected):
 async def login(provider: str, request: Request):
     origin(request, "https://ailinux.me" if provider == "wordpress" else "https://api.ailinux.me")
     form = await request.form()
-    pending = auth.consume(request.cookies.get(COOKIE, ""), "pending")
+    pending = await run_in_threadpool(auth.consume, request.cookies.get(COOKIE, ""), "pending")
     nonce = pending.pop("nonce")
     if provider == "wordpress":
         result = await auth.wordpress("exchange", {"proof": form.get("proof", "")})
@@ -321,13 +321,13 @@ async def login(provider: str, request: Request):
             or not result.get("ticket")
         ):
             raise HTTPException(403, "Ungültige Anmeldung")
-        identity = dict(
-            provider=provider,
-            uid=result["uid"],
-            email=result["email"],
-            ticket=result["ticket"],
-            role=auth.wordpress_role(result),
-        )
+        identity = {
+            "provider": provider,
+            "uid": result["uid"],
+            "email": result["email"],
+            "ticket": result["ticket"],
+            "role": auth.wordpress_role(result),
+        }
     elif provider == "google":
         identity = await run_in_threadpool(
             google_identity, form.get("credential", ""), nonce
@@ -336,10 +336,10 @@ async def login(provider: str, request: Request):
     else:
         raise HTTPException(400, "Unknown provider")
     csrf = secrets.token_urlsafe(32)
-    with auth.transaction() as db:
-        cookie = auth.save(
-            db, "consent", dict(**pending, identity=identity, csrf=csrf, role=identity.get("role")), 300
-        )
+    cookie = await run_in_threadpool(
+        auth.issue, "consent",
+        dict(**pending, identity=identity, csrf=csrf, role=identity.get("role")), 300,
+    )
     from app.services.dev_contributor import is_admin_role
 
     contributor = is_admin_role(identity.get("role"))
@@ -365,13 +365,12 @@ async def login(provider: str, request: Request):
 async def consent(request: Request):
     origin(request, "https://api.ailinux.me")
     form = await request.form()
-    data = auth.consume(request.cookies.get(COOKIE, ""), "consent")
+    data = await run_in_threadpool(auth.consume, request.cookies.get(COOKIE, ""), "consent")
     if form.get("csrf") != data.pop("csrf") or not allowed(data["redirect_uri"]):
         raise HTTPException(403, "Invalid consent")
     query = {"state": data.pop("state"), "iss": auth.ISSUER}
     if form.get("choice") == "allow":
-        with auth.transaction() as db:
-            query["code"] = auth.save(db, "code", data, 60)
+        query["code"] = await run_in_threadpool(auth.issue, "code", data, 60)
     else:
         query["error"] = "access_denied"
     response = RedirectResponse(
@@ -405,5 +404,5 @@ async def revoke(request: Request):
     form = await request.form()
     value = form.get("token", "")
     if isinstance(value, str) and value:
-        auth.revoke(value)
+        await run_in_threadpool(auth.revoke, value)
     return JSONResponse({}, headers=HEADERS)
